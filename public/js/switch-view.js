@@ -233,9 +233,11 @@
         const isSelected = window.SG.inspectedProfile === p.profile;
         const portCode = String(p.portNumber).padStart(2, '0');
         const shortName = esc((p.email || p.profile).split('@')[0]);
+        const isExt = p.type === 'ext_provider' || p.profile.startsWith('ext:');
+        const portTypeLabel = isExt ? 'EXT' : (p.type === 'web_session' ? 'WEB' : p.type);
 
-        let etherClass = 'ether-up';
-        let leftLedClass = 'led-up';
+        let etherClass = isExt ? 'ether-ext' : 'ether-up';
+        let leftLedClass = isExt ? 'led-blue' : 'led-up';
         if (p.isDisabled) {
           etherClass = 'state-down';
           leftLedClass = '';
@@ -264,7 +266,7 @@
           >
             <div class="ether-port-top">
               <span>P${portCode}</span>
-              <span class="ether-proto">${esc(p.type === 'web_session' ? 'WEB' : p.type)}</span>
+              <span class="ether-proto" style="${isExt ? 'background: #0284c7; color: #fff; padding: 1px 4px; border-radius: 4px; font-weight: 700;' : ''}">${esc(portTypeLabel)}</span>
             </div>
 
             <div class="ether-jack" aria-hidden="true">
@@ -273,7 +275,7 @@
               <div class="ether-pins"></div>
             </div>
 
-            <div class="ether-name">${shortName}</div>
+            <div class="ether-name" style="${isExt ? 'color: #38bdf8; font-weight: 600;' : ''}">${shortName}</div>
 
             <div class="ether-tok">
               <span>${fmt(p.totalTokens || 0)}</span>
@@ -337,7 +339,9 @@
     if (titleEl) titleEl.textContent = `Port ${code} · ${(p.email || p.profile).split('@')[0]}`;
     if (subEl) subEl.textContent = p.email || p.profile;
 
+    const isExt = p.type === 'ext_provider' || p.profile.startsWith('ext:');
     let statusBadge = `<span class="badge badge-success">Sẵn sàng (UP)</span>`;
+    if (isExt) statusBadge = `<span class="badge" style="background: rgba(2, 132, 199, 0.2); color: #38bdf8; border: 1px solid rgba(2, 132, 199, 0.4);">Dịch Vụ AI Mở Rộng (UP)</span>`;
     if (p.isDisabled) statusBadge = `<span class="badge badge-neutral">Đã rút cáp (OFF)</span>`;
     else if (p.isBlockedAntigravity && p.type === 'oauth') statusBadge = `<span class="badge badge-danger">Bị chặn Antigravity</span>`;
     else if (p.linkStatus === 'banned') statusBadge = `<span class="badge badge-danger">Banned (TOS)</span>`;
@@ -382,16 +386,28 @@
       <div class="inspector-section-title">Điều khiển cổng</div>
       <div class="inspector-actions">
         ${
+          isExt
+            ? `
+              <button class="btn btn-primary" onclick="goToProviderSettings('${esc(p.profile.replace(/^ext:/, ''))}')" style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                ⚙️ Mở Quản Lý Dịch Vụ Này
+              </button>
+              <button class="btn" onclick="testProviderDirect('${esc(p.profile.replace(/^ext:/, ''))}')">
+                🧪 Test Ping &amp; Kết Nối Live
+              </button>
+            `
+            : ''
+        }
+        ${
           p.isBlockedAntigravity && p.type === 'oauth'
             ? `<button class="btn btn-primary" onclick="upgradeToWebMode(decodeURIComponent('${safeProfile}'))">Chuyển sang Gemini Web Mode</button>`
             : ''
         }
-        <button class="btn btn-primary" onclick="switchActiveProfile(decodeURIComponent('${safeProfile}'))">Đặt làm cổng mặc định</button>
-        <button class="btn" onclick="runPingSingle(decodeURIComponent('${safeProfile}'))">Ping kiểm tra kết nối thực tế</button>
+        <button class="btn ${isExt ? '' : 'btn-primary'}" onclick="switchActiveProfile(decodeURIComponent('${safeProfile}'))">Đặt làm cổng mặc định</button>
+        ${!isExt ? `<button class="btn" onclick="runPingSingle(decodeURIComponent('${safeProfile}'))">Ping kiểm tra kết nối thực tế</button>` : ''}
         <button class="btn" onclick="toggleSwitchPort(decodeURIComponent('${safeProfile}'), ${!p.isDisabled})">
           ${p.isDisabled ? 'Cắm lại cáp (Kích hoạt)' : 'Rút cáp (Tạm ngắt cổng)'}
         </button>
-        <button class="btn btn-danger" onclick="deleteAccount(decodeURIComponent('${safeProfile}'))">Xóa tài khoản khỏi Switch</button>
+        ${!isExt ? `<button class="btn btn-danger" onclick="deleteAccount(decodeURIComponent('${safeProfile}'))">Xóa tài khoản khỏi Switch</button>` : ''}
       </div>
 
       <div class="inspector-section-title">Giao dịch gần đây của cổng</div>
@@ -421,7 +437,19 @@
   }
 
   window.refreshPortInspectorIfOpen = function () {
-    if (window.SG.inspectedProfile) renderPortInspector();
+    if (window.SG && window.SG.inspectedProfile) renderPortInspector();
+  };
+
+  window.goToProviderSettings = function (providerId) {
+    window.closePortInspector?.();
+    if (typeof window.navigateTab === 'function') {
+      window.navigateTab('providers');
+    }
+    setTimeout(() => {
+      if (typeof window.openProviderModal === 'function') {
+        window.openProviderModal(providerId);
+      }
+    }, 150);
   };
 
   /* --- Rack Controls (Single / Dual Tier & Scroll) --- */

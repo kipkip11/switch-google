@@ -35,6 +35,8 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AccountRotator = void 0;
 const tracker_1 = require("../usage/tracker");
+const quotaTracker_1 = require("../services/quotaTracker");
+const externalProviders_1 = require("../services/externalProviders");
 class AccountRotator {
     manager;
     sqlite;
@@ -126,6 +128,10 @@ class AccountRotator {
             lastServedAt: this.lastServedAt
         };
     }
+    setCurrentlyServing(profileName) {
+        this.currentlyServingAccount = profileName;
+        this.lastServedAt = Date.now();
+    }
     toggleProfileDisabled(profileName, state) {
         const isCurrentlyDisabled = this.disabledProfiles.has(profileName);
         const shouldDisable = state !== undefined ? state : !isCurrentlyDisabled;
@@ -154,7 +160,7 @@ class AccountRotator {
         const activeName = this.manager.getActiveProfileName();
         const now = Date.now();
         const usage = tracker_1.usageTracker.getStats();
-        return profiles.map((p, idx) => {
+        const googlePorts = profiles.map((p, idx) => {
             const s = this.stats.get(p.name);
             const isBanned = s?.isBanned || false;
             const isDisabled = this.disabledProfiles.has(p.name);
@@ -189,9 +195,56 @@ class AccountRotator {
                 totalRequests: s?.totalRequests || 0,
                 failedRequests: s?.failedRequests || 0,
                 lastUsedAt: s?.lastUsedAt ? new Date(s.lastUsedAt).toLocaleTimeString() : undefined,
-                totalTokens: accountTokens
+                totalTokens: accountTokens,
+                healthScore: quotaTracker_1.quotaTracker.getHealthScore(p.name)
             };
         });
+        // Tích hợp các Dịch Vụ AI Mở Rộng & Dự Phòng Tự Động đã cấu hình lên các Port tiếp theo của USW-AI-PRO
+        const extProviders = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(this.sqlite);
+        const extPorts = extProviders.map((ep, idx) => {
+            const profileKey = `ext:${ep.id}`;
+            const s = this.stats.get(profileKey);
+            const isBanned = s?.isBanned || false;
+            const isDisabled = this.disabledProfiles.has(profileKey);
+            const isCooldown = (s?.cooldownUntil && s.cooldownUntil > now) || false;
+            const cooldownRemainingSeconds = isCooldown ? Math.ceil((s.cooldownUntil - now) / 1000) : 0;
+            let linkStatus = 'up';
+            if (isDisabled)
+                linkStatus = 'down';
+            else if (isBanned)
+                linkStatus = 'banned';
+            else if (isCooldown)
+                linkStatus = 'cooldown';
+            const accountTokens = usage.tokensByAccount[profileKey] || usage.tokensByAccount[ep.name] || 0;
+            const costVnd = ep.isFree ? 0 : Math.round((accountTokens / 1_000_000) * 9000);
+            return {
+                portNumber: googlePorts.length + idx + 1,
+                profile: profileKey,
+                email: ep.name,
+                type: 'ext_provider',
+                providerId: ep.id,
+                baseUrl: ep.baseUrl,
+                models: ep.models,
+                planTier: `AI Mở Rộng (${ep.models?.[0] || 'Auto'})`,
+                planExpiresAt: ep.isFree ? 'Miễn phí' : 'API Key',
+                costVnd,
+                isActiveDefault: activeName === profileKey,
+                isServingNow: this.currentlyServingAccount === profileKey ||
+                    this.currentlyServingAccount === ep.name ||
+                    (now - this.lastServedAt < 3500 && (this.currentlyServingAccount === profileKey || this.currentlyServingAccount === ep.name)),
+                isDisabled,
+                isBlockedAntigravity: false,
+                isUpgradingWeb: false,
+                linkStatus,
+                cooldownRemainingSeconds,
+                totalRequests: s?.totalRequests || 0,
+                failedRequests: s?.failedRequests || 0,
+                lastUsedAt: s?.lastUsedAt ? new Date(s.lastUsedAt).toLocaleTimeString() : undefined,
+                totalTokens: accountTokens,
+                healthScore: quotaTracker_1.quotaTracker.getHealthScore(profileKey)
+            };
+        });
+        return [...googlePorts, ...extPorts];
     }
     getStrategy() {
         return this.getRotationConfig().strategy;
@@ -237,6 +290,7 @@ class AccountRotator {
             actualDuration = Math.min(300, Math.round(backoff + jitter));
         }
         s.cooldownUntil = Date.now() + actualDuration * 1000;
+        quotaTracker_1.quotaTracker.markThrottled(profileName, actualDuration);
         console.warn(`[Rotator] Tài khoản [${profileName}] cooldown (Jitter Backoff) trong ${actualDuration}s.`);
         // Reset turn nếu tài khoản bị cooldown
         if (this.currentTurnAccount === profileName) {
@@ -308,7 +362,12 @@ class AccountRotator {
                 return false;
             if (p.isBlockedAntigravity && p.type === 'oauth')
                 return false;
-            return !(s?.cooldownUntil && s.cooldownUntil > now);
+            if (s?.cooldownUntil && s.cooldownUntil > now)
+                return false;
+            // Quota Check: Nếu tài khoản đang bị cạn hạn mức (health score = 0), tạm bỏ qua
+            if (quotaTracker_1.quotaTracker.getHealthScore(p.name) <= 0)
+                return false;
+            return true;
         })
             .map((p) => p.name);
         // Ưu tiên số 1: Chỉ xoay vòng trong nhóm tài khoản Direct API (OAuth / Token / API Key) tốc độ cao
@@ -396,10 +455,13 @@ class AccountRotator {
                 targetName = availableNames[0];
             }
             else {
-                // Round-robin
-                this.currentIndex = this.currentIndex % availableNames.length;
-                targetName = availableNames[this.currentIndex];
-                this.currentIndex = (this.currentIndex + 1) % availableNames.length;
+                // Round-robin thông minh có Quota Health Check: Sắp xếp các tài khoản theo Health Score giảm dần
+                const sortedByHealth = [...availableNames].sort((a, b) => {
+                    return quotaTracker_1.quotaTracker.getHealthScore(b) - quotaTracker_1.quotaTracker.getHealthScore(a);
+                });
+                this.currentIndex = this.currentIndex % sortedByHealth.length;
+                targetName = sortedByHealth[this.currentIndex];
+                this.currentIndex = (this.currentIndex + 1) % sortedByHealth.length;
             }
             this.currentTurnAccount = targetName;
             this.currentTurnRequests = 1;

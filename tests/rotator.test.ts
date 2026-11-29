@@ -79,7 +79,8 @@ describe('AccountRotator', () => {
     rotator.toggleProfileDisabled('acc3', true);
 
     const ports = rotator.getPortStatuses();
-    expect(ports).toHaveLength(3);
+    const googlePorts = ports.filter(p => !p.profile.startsWith('ext:'));
+    expect(googlePorts).toHaveLength(3);
 
     const port1 = ports.find(p => p.profile === 'acc1')!;
     const port2 = ports.find(p => p.profile === 'acc2')!;
@@ -104,7 +105,8 @@ describe('AccountRotator', () => {
     rotator.removeAccount('acc2');
 
     const ports = rotator.getPortStatuses();
-    expect(ports).toHaveLength(2);
+    const googlePorts = ports.filter(p => !p.profile.startsWith('ext:'));
+    expect(googlePorts).toHaveLength(2);
     expect(ports.some(p => p.profile === 'acc2')).toBe(false);
 
     // Rotating should only cycle between acc1 and acc3

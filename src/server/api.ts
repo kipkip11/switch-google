@@ -13,6 +13,7 @@ import { DnsManager } from '../mitm/dnsManager';
 import { PortForwardManager } from '../mitm/portForwardManager';
 import { ModelFallbackManager, DEFAULT_MODEL_FALLBACKS } from '../services/modelFallback';
 import { ExternalProviderManager } from '../services/externalProviders';
+import { SmartRouter } from '../services/smartRouter';
 import { TunnelManager } from '../services/tunnelManager';
 import { Agent, setGlobalDispatcher } from 'undici';
 import dns from 'dns';
@@ -428,6 +429,64 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         }
       ];
 
+      // Đưa tự động các Model của Dịch Vụ AI Mở Rộng đã kích hoạt vào Quota Model để theo dõi hạn mức & lưu lượng
+      const extModels = ExternalProviderManager.getAllExternalModels(sqlite);
+      const extColors = ['#0EA5E9', '#8B5CF6', '#EC4899', '#14B8A6', '#F59E0B', '#6366F1'];
+      extModels.forEach((em, idx) => {
+        const providerKey = `ext:${em.providerId}`;
+        const extPorts = portStatuses.filter((p) => p.profile === providerKey || (p.models && p.models.includes(em.id)));
+        const targetPortList = extPorts.length > 0 ? extPorts : portStatuses.filter((p) => p.type === 'external_provider');
+        const singleLimit = em.isFree ? 10000000 : 25000000;
+        const extCap = Math.max(1, targetPortList.length);
+
+        const extAccounts = targetPortList.map((p) => {
+          let usedTokens = 0;
+          let requests = 0;
+          if (recent24hModelAccountMap[em.id]) {
+            const stat1 = recent24hModelAccountMap[em.id][p.profile];
+            const stat2 = p.email ? recent24hModelAccountMap[em.id][p.email] : null;
+            if (stat1) {
+              usedTokens += stat1.totalTokens;
+              requests += stat1.requests;
+            } else if (stat2) {
+              usedTokens += stat2.totalTokens;
+              requests += stat2.requests;
+            }
+          }
+          const remainingTokens = Math.max(0, singleLimit - usedTokens);
+          const pctRemaining = Math.max(0, Math.min(100, 100 - Math.round((usedTokens / singleLimit) * 100)));
+          return {
+            portNumber: p.portNumber,
+            profile: p.profile,
+            email: p.email || em.providerName,
+            type: p.type,
+            linkStatus: p.linkStatus,
+            cooldownRemainingSeconds: p.cooldownRemainingSeconds,
+            isServingNow: p.isServingNow,
+            usedTokens,
+            requests,
+            limitTokens: singleLimit,
+            remainingTokens,
+            pctRemaining
+          };
+        });
+
+        quotaData.push({
+          id: em.id,
+          name: `${em.id} (${em.providerName})`,
+          badge: em.isFree ? 'EXTERNAL FREE' : 'DỊCH VỤ MỞ RỘNG',
+          color: extColors[idx % extColors.length],
+          contextWindow: '128,000+ tokens (OpenAI API)',
+          dailyLimit: extCap * singleLimit,
+          usedToday: recent24hModelMap[em.id] || 0,
+          rpmLimit: extCap * 60,
+          tpmLimit: extCap * 300000,
+          availableAccounts: extCap,
+          status: 'healthy',
+          accounts: extAccounts
+        });
+      });
+
       res.json({
         period,
         totalAllTokens,
@@ -442,60 +501,48 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     }
   });
 
-  // Ping Google API for one or all profiles
+  // Ping Google API or External Provider for one or all profiles
   app.post('/api/ports/ping', async (req: Request, res: Response) => {
     try {
       const { profile } = req.body || {};
       const profiles = manager.listProfiles();
+      const sqlite = manager.getStorage().getSqlite();
+      const extProviders = ExternalProviderManager.getActiveFallbackProviders(sqlite);
+
+      const isExtTarget = profile && profile.startsWith('ext:');
       const targetProfiles = profile 
         ? profiles.filter(p => p.name === profile)
         : profiles;
 
       const results: Record<string, { status: number; ok: boolean; message: string; latencyMs: number }> = {};
 
-      for (const p of targetProfiles) {
-        const t0 = Date.now();
-        try {
-          const creds = await manager.getTokenForProfile(p.name);
-          let fetchRes: any = null;
+      // 1. Ping Google Profiles (nếu không chỉ định đích danh ext provider)
+      if (!isExtTarget) {
+        for (const p of targetProfiles) {
+          const t0 = Date.now();
+          try {
+            const creds = await manager.getTokenForProfile(p.name);
+            let fetchRes: any = null;
 
-          if (creds.type === 'api_key' && creds.apiKey) {
-            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${creds.apiKey}`;
-            fetchRes = await fetch(apiUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
-            });
-          } else if (creds.type === 'web_session') {
-            // Ping Gemini Web Session
-            try {
-              const { getSNlM0eToken } = await import('../services/geminiWebClient');
-              await getSNlM0eToken((creds as any).cookies || '');
-              fetchRes = { ok: true, status: 200 };
-            } catch (wErr: any) {
-              fetchRes = { ok: false, status: 401, errorText: wErr.message };
-            }
-          } else if (creds.type === 'token') {
-            const apiUrl = 'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent';
-            fetchRes = await fetch(apiUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
-                'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
-                'Authorization': `Bearer ${creds.access_token}`
-              },
-              body: JSON.stringify({
-                project: 'aicode-consumers',
-                model: 'gemini-3.8-flash-high',
-                userAgent: 'antigravity',
-                request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
-              })
-            });
-          } else {
-            // OAuth account: thử daily-cloudcode-pa, nếu 403 thử generativelanguage
-            try {
-              fetchRes = await fetch('https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent', {
+            if (creds.type === 'api_key' && creds.apiKey) {
+              const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${creds.apiKey}`;
+              fetchRes = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
+              });
+            } else if (creds.type === 'web_session') {
+              // Ping Gemini Web Session
+              try {
+                const { getSNlM0eToken } = await import('../services/geminiWebClient');
+                await getSNlM0eToken((creds as any).cookies || '');
+                fetchRes = { ok: true, status: 200 };
+              } catch (wErr: any) {
+                fetchRes = { ok: false, status: 401, errorText: wErr.message };
+              }
+            } else if (creds.type === 'token') {
+              const apiUrl = 'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent';
+              fetchRes = await fetch(apiUrl, {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
@@ -510,35 +557,86 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
                   request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
                 })
               });
-            } catch (_) {}
+            } else {
+              // OAuth account: thử daily-cloudcode-pa, nếu 403 thử generativelanguage
+              try {
+                fetchRes = await fetch('https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
+                    'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
+                    'Authorization': `Bearer ${creds.access_token}`
+                  },
+                  body: JSON.stringify({
+                    project: 'aicode-consumers',
+                    model: 'gemini-3.8-flash-high',
+                    userAgent: 'antigravity',
+                    request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
+                  })
+                });
+              } catch (_) {}
 
-            if (!fetchRes || fetchRes.status === 403 || fetchRes.status === 401) {
-              fetchRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'Authorization': `Bearer ${creds.access_token}`
-                },
-                body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
-              });
+              if (!fetchRes || fetchRes.status === 403 || fetchRes.status === 401) {
+                fetchRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${creds.access_token}`
+                  },
+                  body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
+                });
+              }
             }
-          }
 
-          const latencyMs = Date.now() - t0;
-          const status = fetchRes ? fetchRes.status : 500;
-          const ok = fetchRes ? fetchRes.ok : false;
-          let message = ok ? 'Kết nối thành công (200 OK)' : `HTTP ${status}`;
-          if (status === 403) {
-            message = '403: Bị Google giới hạn quyền';
-          } else if (status === 429) {
-            message = '429: Hết Quota / Cooldown';
+            const latencyMs = Date.now() - t0;
+            const status = fetchRes ? fetchRes.status : 500;
+            const ok = fetchRes ? fetchRes.ok : false;
+            let message = ok ? 'Kết nối thành công (200 OK)' : `HTTP ${status}`;
+            if (status === 403) {
+              message = '403: Bị Google giới hạn quyền';
+            } else if (status === 429) {
+              message = '429: Hết Quota / Cooldown';
+            }
+            results[p.name] = { status, ok, message, latencyMs };
+          } catch (err: any) {
+            results[p.name] = {
+              status: 500,
+              ok: false,
+              message: `Lỗi: ${err.message}`,
+              latencyMs: Date.now() - t0
+            };
           }
-          results[p.name] = { status, ok, message, latencyMs };
+        }
+      }
+
+      // 2. Ping External Providers nếu ping all hoặc ping đích danh ext:<id>
+      const targetExtProviders = profile
+        ? extProviders.filter(ep => `ext:${ep.id}` === profile)
+        : extProviders;
+
+      for (const ep of targetExtProviders) {
+        const pKey = `ext:${ep.id}`;
+        const t0 = Date.now();
+        try {
+          const upstreamHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (ep.apiKey) upstreamHeaders['Authorization'] = `Bearer ${ep.apiKey}`;
+          const pingRes = await fetch(`${ep.baseUrl}/models`, {
+            method: 'GET',
+            headers: upstreamHeaders
+          });
+          const latencyMs = Date.now() - t0;
+          results[pKey] = {
+            status: pingRes.status,
+            ok: pingRes.ok,
+            message: pingRes.ok ? `200 OK (${ep.models?.[0] || 'Ready'})` : `HTTP ${pingRes.status}`,
+            latencyMs
+          };
         } catch (err: any) {
-          results[p.name] = {
+          results[pKey] = {
             status: 500,
             ok: false,
-            message: `Lỗi: ${err.message}`,
+            message: `Lỗi kết nối: ${err.message}`,
             latencyMs: Date.now() - t0
           };
         }
@@ -912,10 +1010,70 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     res.json({ combos: manager.getCombos() });
   });
 
+  // Seed / Reset Standard Presets
+  app.post('/api/combos/presets/seed', (req: Request, res: Response) => {
+    const defaultPresets: Array<{ name: string; strategy: 'round-robin' | 'fallback' | 'smart-routing'; models: string[] }> = [
+      {
+        name: 'Smart Coder',
+        strategy: 'smart-routing',
+        models: ['claude-sonnet-5-5-high', 'gemini-4-argon-high', 'gemini-3.8-pro', 'gemini-3.8-flash']
+      },
+      {
+        name: 'Pro Fast',
+        strategy: 'fallback',
+        models: ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-2.5-flash']
+      },
+      {
+        name: 'Claude Chain',
+        strategy: 'smart-routing',
+        models: ['claude-3-7-sonnet', 'claude-sonnet-5-5-high', 'claude-3-5-sonnet', 'gemini-4-argon-high']
+      }
+    ];
+
+    const results = defaultPresets.map((p) => {
+      return manager.createCombo(p.name, p.strategy, p.models);
+    });
+
+    res.json({ success: true, message: 'Đã tạo/cập nhật bộ 3 Presets chuẩn', presets: results });
+  });
+
+  // Reload Daemon Process
+  app.post('/api/system/reload', (req: Request, res: Response) => {
+    res.json({ success: true, message: 'Daemon is restarting...' });
+    setTimeout(() => {
+      process.exit(0);
+    }, 500);
+  });
+
   // External Multi-Providers Endpoints (Dịch Vụ AI Mở Rộng)
   app.get('/api/providers', (req: Request, res: Response) => {
     const sqlite = manager.getStorage().getSqlite();
     res.json({ providers: ExternalProviderManager.getMaskedProviders(sqlite) });
+  });
+
+  // Dynamic Available Models (Google CloudCode + All External Providers Models)
+  app.get('/api/models/available', (req: Request, res: Response) => {
+    const sqlite = manager.getStorage().getSqlite();
+    const externalModels = ExternalProviderManager.getAllExternalModels(sqlite);
+    res.json({
+      google: [
+        'gemini-4-argon-high',
+        'gemini-4-argon',
+        'gemini-3.8-flash-high',
+        'gemini-3.8-flash',
+        'gemini-3.8-pro',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'claude-sonnet-5-5-high',
+        'claude-3-7-sonnet',
+        'claude-3-7-sonnet-thinking',
+        'claude-3-5-sonnet',
+        'gpt-4o',
+        'deepseek-r1',
+        'deepseek-v3'
+      ],
+      external: externalModels
+    });
   });
 
   // Remote & Multi-Device Tunnel Endpoints (Tailscale & Cloudflare)
@@ -925,6 +1083,45 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     try {
       const status = TunnelManager.getNetworkStatus(port);
       res.json(status);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Local Proxy Detector API
+  app.get('/api/network/proxies', async (req: Request, res: Response) => {
+    try {
+      const { ProxyDetector } = await import('../services/proxyDetector');
+      const proxies = await ProxyDetector.scanLocalProxies();
+      const tested = await Promise.all(
+        proxies.map(async (p) => {
+          const test = await ProxyDetector.testProxyLatency(p);
+          return { ...p, ...test };
+        })
+      );
+      res.json({ success: true, proxies: tested });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Quota Status API
+  app.get('/api/quota/status', async (req: Request, res: Response) => {
+    try {
+      const { quotaTracker } = await import('../services/quotaTracker');
+      const profiles = manager.listProfiles();
+      const quotaList = profiles.map((p) => {
+        const q = quotaTracker.getQuota(p.name);
+        return {
+          profile: p.name,
+          email: p.email,
+          healthScore: quotaTracker.getHealthScore(p.name),
+          remainingFraction: q ? q.remainingFraction : 1.0,
+          isThrottled: q ? q.isThrottled : false,
+          resetTimeMs: q ? q.resetTimeMs : 0
+        };
+      });
+      res.json({ success: true, quotas: quotaList });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -949,6 +1146,107 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     const sqlite = manager.getStorage().getSqlite();
     const updated = ExternalProviderManager.updateProvider(sqlite, req.params.id, req.body);
     res.json({ success: true, providers: updated });
+  });
+
+  // Test live connection to an External Provider
+  app.post('/api/providers/test', async (req: Request, res: Response) => {
+    try {
+      const sqlite = manager.getStorage().getSqlite();
+      let { id, baseUrl, apiKey, model } = req.body;
+
+      if (id && (!apiKey || apiKey.includes('••••'))) {
+        const stored = ExternalProviderManager.getProviders(sqlite).find((p) => p.id === id);
+        if (stored) {
+          apiKey = stored.apiKey || apiKey;
+          baseUrl = baseUrl || stored.baseUrl;
+          if (!model && stored.models && stored.models.length > 0) {
+            model = stored.models[0];
+          }
+        }
+      }
+
+      if (!baseUrl) {
+        res.status(400).json({ success: false, error: 'Thiếu baseUrl của nhà cung cấp' });
+        return;
+      }
+
+      const cleanBase = baseUrl.replace(/\/+$/, '');
+      const testModel = model || 'default';
+      const startTime = Date.now();
+
+      // 1. Fetch available models count if endpoint supports /models
+      let modelsCount = 0;
+      let modelListSample: string[] = [];
+      try {
+        const headers: Record<string, string> = { 'Accept': 'application/json' };
+        if (apiKey && apiKey.trim()) headers['Authorization'] = `Bearer ${apiKey.trim()}`;
+        const modelsRes = await fetch(`${cleanBase}/models`, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000)
+        });
+        if (modelsRes.ok) {
+          const mData: any = await modelsRes.json();
+          const items = Array.isArray(mData?.data) ? mData.data : (Array.isArray(mData) ? mData : []);
+          modelsCount = items.length;
+          modelListSample = items.slice(0, 15).map((it: any) => typeof it === 'string' ? it : it.id).filter(Boolean);
+        }
+      } catch (_) {}
+
+      // 2. Test generation (ping)
+      const chatHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      };
+      if (apiKey && apiKey.trim()) chatHeaders['Authorization'] = `Bearer ${apiKey.trim()}`;
+
+      const chatRes = await fetch(`${cleanBase}/chat/completions`, {
+        method: 'POST',
+        headers: chatHeaders,
+        body: JSON.stringify({
+          model: testModel,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 1
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+
+      const latencyMs = Date.now() - startTime;
+
+      if (!chatRes.ok) {
+        const errText = await chatRes.text();
+        let errMsg = `HTTP ${chatRes.status}`;
+        try {
+          const parsed = JSON.parse(errText);
+          errMsg = parsed.error?.message || parsed.message || errMsg;
+        } catch (_) {
+          if (errText) errMsg = `${errMsg}: ${errText.slice(0, 200)}`;
+        }
+        res.status(chatRes.status).json({
+          success: false,
+          statusCode: chatRes.status,
+          latencyMs,
+          modelsCount,
+          modelListSample,
+          error: errMsg
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        statusCode: 200,
+        latencyMs,
+        modelsCount,
+        modelListSample,
+        message: `Kết nối ổn định! Độ trễ ${latencyMs}ms (${modelsCount > 0 ? `${modelsCount} models` : 'Model sẵn sàng'})`
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err.name === 'TimeoutError' ? 'Hết thời gian chờ phản hồi (Timeout > 10s)' : (err.message || 'Lỗi kết nối')
+      });
+    }
   });
 
   app.delete('/api/providers/:id', (req: Request, res: Response) => {
@@ -1046,6 +1344,62 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       return;
     }
     res.json({ success: true, message: 'Model Combo deleted' });
+  });
+
+  // Smart Routing Traces & Simulator API
+  app.get('/api/smart-routing/traces', (req: Request, res: Response) => {
+    const limit = Number(req.query.limit) || 50;
+    res.json({ traces: SmartRouter.getTraces(limit) });
+  });
+
+  app.delete('/api/smart-routing/traces', (req: Request, res: Response) => {
+    SmartRouter.clearTraces();
+    res.json({ success: true, message: 'Đã xóa toàn bộ lịch sử Smart-Routing' });
+  });
+
+  app.post('/api/smart-routing/simulate', (req: Request, res: Response) => {
+    try {
+      const { text, tools, comboId } = req.body;
+      const fakeMessages = [{ role: 'user', content: text || '' }];
+      const analysis = SmartRouter.calculateComplexity(fakeMessages, tools);
+
+      const sqlite = manager.getStorage().getSqlite();
+      const externalModels = ExternalProviderManager.getAllExternalModels(sqlite).map((m) => m.id);
+
+      let prioritizedModels: string[] = [];
+      let comboName = 'Mặc định (Tất cả models + Dịch vụ mở rộng)';
+      let availableModels = Array.from(new Set([
+        'claude-sonnet-5-5-high',
+        'gemini-4-argon-high',
+        'gemini-3.8-flash',
+        'gemini-3.8-pro',
+        'gemini-2.5-flash',
+        'claude-3-7-sonnet',
+        ...externalModels
+      ]));
+
+      if (comboId) {
+        const combo = manager.getCombos().find((c) => c.id === comboId);
+        if (combo && combo.models.length > 0) {
+          comboName = combo.name;
+          availableModels = combo.models;
+        }
+      }
+
+      prioritizedModels = SmartRouter.prioritizeModels(availableModels, analysis.isComplex);
+
+      res.json({
+        success: true,
+        comboName,
+        isComplex: analysis.isComplex,
+        score: analysis.score,
+        reason: analysis.reason,
+        prioritizedModels,
+        recommendedModel: prioritizedModels[0] || null
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   // Mount OpenAI-compatible Gateway (/v1/chat/completions, /v1/models) with account rotation & auto-failover

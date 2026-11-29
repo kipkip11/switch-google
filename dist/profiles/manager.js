@@ -121,6 +121,12 @@ class ProfileManager {
     }
     setActiveProfile(name) {
         const data = this.storage.load();
+        if (name.startsWith('ext:')) {
+            // External Provider Port
+            data.activeProfile = name;
+            this.storage.save(data);
+            return;
+        }
         if (!data.profiles[name]) {
             throw new Error(`Profile '${name}' không tồn tại trong danh sách.`);
         }

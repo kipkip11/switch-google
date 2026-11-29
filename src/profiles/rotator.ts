@@ -1,6 +1,8 @@
 import { ProfileManager } from './manager';
 import { SqliteStorage, RotationConfig } from '../storage/sqliteStorage';
 import { usageTracker } from '../usage/tracker';
+import { quotaTracker } from '../services/quotaTracker';
+import { ExternalProviderManager } from '../services/externalProviders';
 
 export type RotationStrategy = 'round-robin' | 'least-traffic' | 'fallback' | 'fixed';
 
@@ -27,6 +29,9 @@ export interface SwitchPortInfo {
   profile: string;
   email: string;
   type: string;
+  providerId?: string;
+  baseUrl?: string;
+  models?: string[];
   isActiveDefault: boolean;
   isServingNow: boolean;
   isDisabled: boolean;
@@ -43,6 +48,7 @@ export interface SwitchPortInfo {
   totalTokens?: number;
   promptTokens?: number;
   completionTokens?: number;
+  healthScore?: number;
 }
 
 export class AccountRotator {
@@ -144,6 +150,11 @@ export class AccountRotator {
     };
   }
 
+  public setCurrentlyServing(profileName: string): void {
+    this.currentlyServingAccount = profileName;
+    this.lastServedAt = Date.now();
+  }
+
   public toggleProfileDisabled(profileName: string, state?: boolean): boolean {
     const isCurrentlyDisabled = this.disabledProfiles.has(profileName);
     const shouldDisable = state !== undefined ? state : !isCurrentlyDisabled;
@@ -174,7 +185,7 @@ export class AccountRotator {
     const now = Date.now();
     const usage = usageTracker.getStats();
 
-    return profiles.map((p, idx) => {
+    const googlePorts: SwitchPortInfo[] = profiles.map((p, idx) => {
       const s = this.stats.get(p.name);
       const isBanned = s?.isBanned || false;
       const isDisabled = this.disabledProfiles.has(p.name);
@@ -209,9 +220,59 @@ export class AccountRotator {
         totalRequests: s?.totalRequests || 0,
         failedRequests: s?.failedRequests || 0,
         lastUsedAt: s?.lastUsedAt ? new Date(s.lastUsedAt).toLocaleTimeString() : undefined,
-        totalTokens: accountTokens
+        totalTokens: accountTokens,
+        healthScore: quotaTracker.getHealthScore(p.name)
       };
     });
+
+    // Tích hợp các Dịch Vụ AI Mở Rộng & Dự Phòng Tự Động đã cấu hình lên các Port tiếp theo của USW-AI-PRO
+    const extProviders = ExternalProviderManager.getActiveFallbackProviders(this.sqlite);
+    const extPorts: SwitchPortInfo[] = extProviders.map((ep, idx) => {
+      const profileKey = `ext:${ep.id}`;
+      const s = this.stats.get(profileKey);
+      const isBanned = s?.isBanned || false;
+      const isDisabled = this.disabledProfiles.has(profileKey);
+      const isCooldown = (s?.cooldownUntil && s.cooldownUntil > now) || false;
+      const cooldownRemainingSeconds = isCooldown ? Math.ceil((s!.cooldownUntil! - now) / 1000) : 0;
+
+      let linkStatus: 'up' | 'cooldown' | 'banned' | 'down' = 'up';
+      if (isDisabled) linkStatus = 'down';
+      else if (isBanned) linkStatus = 'banned';
+      else if (isCooldown) linkStatus = 'cooldown';
+
+      const accountTokens = usage.tokensByAccount[profileKey] || usage.tokensByAccount[ep.name] || 0;
+      const costVnd = ep.isFree ? 0 : Math.round((accountTokens / 1_000_000) * 9000);
+
+      return {
+        portNumber: googlePorts.length + idx + 1,
+        profile: profileKey,
+        email: ep.name,
+        type: 'ext_provider',
+        providerId: ep.id,
+        baseUrl: ep.baseUrl,
+        models: ep.models,
+        planTier: `AI Mở Rộng (${ep.models?.[0] || 'Auto'})`,
+        planExpiresAt: ep.isFree ? 'Miễn phí' : 'API Key',
+        costVnd,
+        isActiveDefault: activeName === profileKey,
+        isServingNow:
+          this.currentlyServingAccount === profileKey ||
+          this.currentlyServingAccount === ep.name ||
+          (now - this.lastServedAt < 3500 && (this.currentlyServingAccount === profileKey || this.currentlyServingAccount === ep.name)),
+        isDisabled,
+        isBlockedAntigravity: false,
+        isUpgradingWeb: false,
+        linkStatus,
+        cooldownRemainingSeconds,
+        totalRequests: s?.totalRequests || 0,
+        failedRequests: s?.failedRequests || 0,
+        lastUsedAt: s?.lastUsedAt ? new Date(s.lastUsedAt).toLocaleTimeString() : undefined,
+        totalTokens: accountTokens,
+        healthScore: quotaTracker.getHealthScore(profileKey)
+      };
+    });
+
+    return [...googlePorts, ...extPorts];
   }
 
   public getStrategy(): RotationStrategy {
@@ -272,6 +333,7 @@ export class AccountRotator {
     }
 
     s.cooldownUntil = Date.now() + actualDuration * 1000;
+    quotaTracker.markThrottled(profileName, actualDuration);
     console.warn(`[Rotator] Tài khoản [${profileName}] cooldown (Jitter Backoff) trong ${actualDuration}s.`);
     // Reset turn nếu tài khoản bị cooldown
     if (this.currentTurnAccount === profileName) {
@@ -348,7 +410,10 @@ export class AccountRotator {
           const s = this.stats.get(p.name);
           if (s?.isBanned) return false;
           if (p.isBlockedAntigravity && p.type === 'oauth') return false;
-          return !(s?.cooldownUntil && s.cooldownUntil > now);
+          if (s?.cooldownUntil && s.cooldownUntil > now) return false;
+          // Quota Check: Nếu tài khoản đang bị cạn hạn mức (health score = 0), tạm bỏ qua
+          if (quotaTracker.getHealthScore(p.name) <= 0) return false;
+          return true;
         })
         .map((p) => p.name);
 
@@ -444,10 +509,13 @@ export class AccountRotator {
       } else if (config.strategy === 'fallback') {
         targetName = availableNames[0];
       } else {
-        // Round-robin
-        this.currentIndex = this.currentIndex % availableNames.length;
-        targetName = availableNames[this.currentIndex];
-        this.currentIndex = (this.currentIndex + 1) % availableNames.length;
+        // Round-robin thông minh có Quota Health Check: Sắp xếp các tài khoản theo Health Score giảm dần
+        const sortedByHealth = [...availableNames].sort((a, b) => {
+          return quotaTracker.getHealthScore(b) - quotaTracker.getHealthScore(a);
+        });
+        this.currentIndex = this.currentIndex % sortedByHealth.length;
+        targetName = sortedByHealth[this.currentIndex];
+        this.currentIndex = (this.currentIndex + 1) % sortedByHealth.length;
       }
 
       this.currentTurnAccount = targetName;

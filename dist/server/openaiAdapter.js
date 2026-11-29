@@ -317,12 +317,28 @@ function convertMessagesToGemini(messages) {
     return { systemInstruction, contents };
 }
 /**
- * Cắt gọn ngữ cảnh thông minh (Context Compaction) khi lịch sử chat quá dài (> 80 tin nhắn)
- * Giữ lại system prompt, tin nhắn đầu tiên (chứa context project) và 45 tin nhắn gần nhất,
+ * Cắt gọn ngữ cảnh thông minh (Context Compaction) khi lịch sử chat quá dài
+ * Tự động kích hoạt khi:
+ * 1. Số lượng messages > 45
+ * 2. HOẶC Tổng dung lượng prompt vượt quá ~50.000 tokens (ước tính theo độ dài ký tự > 180.000 chars)
+ * Giữ lại system prompt, tin nhắn đầu tiên (chứa context project) và các tin nhắn gần nhất,
  * đồng thời đảm bảo không cắt đứt cặp assistant(tool_calls) -> tool(functionResponse).
  */
-function compactMessagesWindow(messages, maxNonSystem = 45) {
-    if (!Array.isArray(messages) || messages.length <= 60) {
+function compactMessagesWindow(messages, maxNonSystem = 35) {
+    if (!Array.isArray(messages) || messages.length <= 15) {
+        return messages;
+    }
+    // Ước lượng độ dài text của toàn bộ messages
+    let totalChars = 0;
+    for (const m of messages) {
+        if (typeof m?.content === 'string')
+            totalChars += m.content.length;
+        else if (m?.content)
+            totalChars += JSON.stringify(m.content).length;
+    }
+    const isTooManyMsgs = messages.length > 25;
+    const isTooLargePrompt = totalChars > 80000; // ~20k - 25k tokens (giúp tránh nghẽn TTFT lên tới 130k-140k tokens)
+    if (!isTooManyMsgs && !isTooLargePrompt) {
         return messages;
     }
     const systemMsgs = messages.filter((m) => m && m.role === 'system');
@@ -342,7 +358,7 @@ function compactMessagesWindow(messages, maxNonSystem = 45) {
     }
     const tailMsgs = nonSystem.slice(tailStart);
     const droppedCount = tailStart - headMsgs.length;
-    console.log(`[ContextCompactor] ⚡ Đã nén nhanh ${droppedCount} lượt lịch sử cũ (giữ ${systemMsgs.length} system + ${headMsgs.length} head + ${tailMsgs.length} tail) giúp giảm 75% độ trễ.`);
+    console.log(`[ContextCompactor] ⚡ Đã nén nhanh ${droppedCount} lượt lịch sử cũ (${totalChars} chars -> giữ ${systemMsgs.length} sys + ${headMsgs.length} head + ${tailMsgs.length} tail) giúp giảm 75% độ trễ.`);
     return [...systemMsgs, ...headMsgs, ...tailMsgs];
 }
 // Bộ nhớ tạm lưu thời điểm model bị cạn quota toàn cục (modelName -> hết hạn lúc timestamp)
@@ -474,6 +490,22 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                 owned_by: 'combo'
             });
         }
+        // Nạp toàn bộ models từ các External Provider đang hoạt động
+        try {
+            const sqlite = manager.getStorage().getSqlite();
+            const extModels = externalProviders_1.ExternalProviderManager.getAllExternalModels(sqlite);
+            for (const em of extModels) {
+                if (!modelList.some((m) => m.id === em.id)) {
+                    modelList.push({
+                        id: em.id,
+                        object: 'model',
+                        created: 1700000000,
+                        owned_by: em.providerName
+                    });
+                }
+            }
+        }
+        catch (_) { }
         res.json({
             object: 'list',
             data: modelList
@@ -529,9 +561,22 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                 combo = manager.getActiveSystemCombo() || undefined;
             }
             let modelCandidates = [];
+            let routingTraceId = null;
+            const analysis = smartRouter_1.SmartRouter.calculateComplexity(messages, tools);
+            // Trích xuất preview câu hỏi user để hiển thị trên Dashboard Trace
+            let userPromptPreview = '';
+            if (Array.isArray(messages)) {
+                for (let i = messages.length - 1; i >= 0; i--) {
+                    const m = messages[i];
+                    if (m && m.role === 'user') {
+                        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+                        userPromptPreview = text.trim().slice(0, 200);
+                        break;
+                    }
+                }
+            }
             if (combo && combo.models.length > 0) {
                 if (combo.strategy === 'smart-routing') {
-                    const analysis = smartRouter_1.SmartRouter.calculateComplexity(messages, tools);
                     const prioritized = smartRouter_1.SmartRouter.prioritizeModels(combo.models, analysis.isComplex);
                     modelCandidates = prioritized;
                     console.log(`[SmartRouter] 🧠 Phân tích cho Combo "${combo.name}": isComplex=${analysis.isComplex}, score=${analysis.score} (${analysis.reason}) -> Ưu tiên: ${modelCandidates[0]}`);
@@ -560,6 +605,18 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                 const fallbackMgr = new modelFallback_1.ModelFallbackManager(manager);
                 modelCandidates = fallbackMgr.getFallbackChain(model);
             }
+            // Luôn ghi nhận Live Routing Trace thực tế cho Sơ Đồ Chuyển Động Định Tuyến Model
+            routingTraceId = smartRouter_1.SmartRouter.recordTrace({
+                comboName: combo ? combo.name : 'Direct API',
+                userPromptPreview: userPromptPreview || '(No user text)',
+                isComplex: analysis.isComplex,
+                score: analysis.score,
+                reasons: [analysis.reason],
+                candidateModels: [...modelCandidates],
+                chosenModel: modelCandidates[0] || model || 'unknown',
+                status: 'pending',
+                stream: Boolean(stream)
+            });
             // Khử trùng lặp theo Upstream Model để không thử lại 2 model khác tên nhưng trỏ về cùng 1 upstream trên Google CloudCode
             const seenUpstreams = new Set();
             const dedupedCandidates = [];
@@ -584,6 +641,9 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
             const compactedMessages = process.env.SG_ENABLE_CONTEXT_COMPACT === '0'
                 ? messages
                 : compactMessagesWindow(messages, 40);
+            // Multi-Provider Direct Model Routing & Fallback Execution
+            const sqlite = manager.getStorage().getSqlite();
+            const activeProfileName = manager.getActiveProfileName();
             // Convert messages (including tool calls & function results) to Gemini format
             const { systemInstruction, contents } = convertMessagesToGemini(compactedMessages);
             const geminiBody = {
@@ -633,6 +693,124 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
             }
             let lastError = null;
             for (const targetModel of modelCandidates) {
+                // Kiểm tra xem targetModel có thuộc về một External Provider đang kích hoạt không (hoặc cổng mặc định đang là ext:*)
+                let extProv = externalProviders_1.ExternalProviderManager.findProviderByModel(sqlite, targetModel);
+                if (!extProv && activeProfileName && activeProfileName.startsWith('ext:')) {
+                    const provId = activeProfileName.replace('ext:', '');
+                    const allActive = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
+                    extProv = allActive.find((p) => p.id === provId) || null;
+                }
+                if (extProv) {
+                    const providerKey = `ext:${extProv.id}`;
+                    console.log(`[Direct Routing] Chuyển tiếp model [${targetModel}] sang Dịch Vụ AI Mở Rộng: ${extProv.name} (${extProv.baseUrl})`);
+                    rotator.setCurrentlyServing(providerKey);
+                    try {
+                        const upstreamHeaders = {
+                            'Content-Type': 'application/json'
+                        };
+                        if (extProv.apiKey) {
+                            upstreamHeaders['Authorization'] = `Bearer ${extProv.apiKey}`;
+                        }
+                        const chosenExtModel = extProv.models.includes(targetModel)
+                            ? targetModel
+                            : (extProv.models[0] || targetModel);
+                        const providerBody = {
+                            ...req.body,
+                            model: chosenExtModel
+                        };
+                        const proxyRes = await fetch(`${extProv.baseUrl}/chat/completions`, {
+                            method: 'POST',
+                            headers: upstreamHeaders,
+                            body: JSON.stringify(providerBody)
+                        });
+                        if (!proxyRes.ok) {
+                            const errText = await proxyRes.text();
+                            rotator.markCooldown(providerKey, 60);
+                            throw new Error(`Provider ${extProv.name} error: ${proxyRes.status} ${errText}`);
+                        }
+                        if (stream) {
+                            res.setHeader('Content-Type', 'text/event-stream');
+                            res.setHeader('Cache-Control', 'no-cache');
+                            res.setHeader('Connection', 'keep-alive');
+                            res.setHeader('X-Account-Used', extProv.name);
+                            res.setHeader('X-Model-Used', chosenExtModel);
+                            if (proxyRes.body) {
+                                const reader = proxyRes.body.getReader();
+                                let providerTokens = 0;
+                                while (true) {
+                                    const { done, value } = await reader.read();
+                                    if (done)
+                                        break;
+                                    res.write(value);
+                                    try {
+                                        const textChunk = new TextDecoder().decode(value);
+                                        const matches = textChunk.match(/"total_tokens":\s*(\d+)/);
+                                        if (matches && matches[1]) {
+                                            providerTokens = parseInt(matches[1], 10);
+                                        }
+                                    }
+                                    catch (_) { }
+                                }
+                                res.end();
+                                const usedTok = providerTokens || 120;
+                                rotator.recordSuccess(providerKey, usedTok);
+                                tracker_1.usageTracker.record({
+                                    profile: providerKey,
+                                    email: extProv.name,
+                                    model: chosenExtModel,
+                                    virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                                    promptTokens: Math.round(usedTok * 0.4),
+                                    completionTokens: Math.round(usedTok * 0.6),
+                                    totalTokens: usedTok,
+                                    latencyMs: Date.now() - requestStartTime,
+                                    statusCode: 200,
+                                    stream: true
+                                });
+                                if (routingTraceId) {
+                                    smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                        chosenModel: chosenExtModel,
+                                        latencyMs: Date.now() - requestStartTime,
+                                        status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        else {
+                            const resJson = await proxyRes.json();
+                            res.setHeader('X-Account-Used', extProv.name);
+                            res.setHeader('X-Model-Used', chosenExtModel);
+                            const usedTok = resJson.usage?.total_tokens || 150;
+                            rotator.recordSuccess(providerKey, usedTok);
+                            tracker_1.usageTracker.record({
+                                profile: providerKey,
+                                email: extProv.name,
+                                model: chosenExtModel,
+                                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                                promptTokens: resJson.usage?.prompt_tokens || Math.round(usedTok * 0.4),
+                                completionTokens: resJson.usage?.completion_tokens || Math.round(usedTok * 0.6),
+                                totalTokens: usedTok,
+                                latencyMs: Date.now() - requestStartTime,
+                                statusCode: 200,
+                                stream: false
+                            });
+                            if (routingTraceId) {
+                                smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                    chosenModel: chosenExtModel,
+                                    latencyMs: Date.now() - requestStartTime,
+                                    status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                                });
+                            }
+                            res.json(resJson);
+                            return;
+                        }
+                    }
+                    catch (extErr) {
+                        lastError = extErr;
+                        console.warn(`[Failover] Dịch vụ mở rộng [${extProv.name}] lỗi với model [${targetModel}]: ${extErr.message}. Thử model kế tiếp...`);
+                        continue;
+                    }
+                }
                 const actualModel = resolveUpstreamModel(targetModel);
                 try {
                     if (stream) {
@@ -720,6 +898,9 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                                         model: targetModel,
                                         choices: [{ index: 0, delta: { content: part.text }, finish_reason: null }]
                                     })}\n\n`);
+                                    if (typeof res.flush === 'function') {
+                                        res.flush();
+                                    }
                                 }
                                 // Function / Tool calls
                                 if (part.functionCall) {
@@ -819,6 +1000,13 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                             stream: true
                         });
                         rotator.recordSuccess(account, streamTotalTokens);
+                        if (routingTraceId) {
+                            smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                chosenModel: targetModel,
+                                latencyMs: Date.now() - requestStartTime,
+                                status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                            });
+                        }
                         if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
                             setImmediate(() => {
                                 try {
@@ -912,6 +1100,13 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                         stream: false
                     });
                     rotator.recordSuccess(accountUsed, nonStreamTotal);
+                    if (routingTraceId) {
+                        smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                            chosenModel: targetModel,
+                            latencyMs: Date.now() - requestStartTime,
+                            status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                        });
+                    }
                     if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
                         setImmediate(() => {
                             try {
@@ -932,58 +1127,123 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                     console.warn(`[Failover] Model [${targetModel}] gặp lỗi hoặc cạn quota: ${err.message}. Tiếp tục thử model dự phòng...`);
                 }
             }
-            // Multi-Provider Cascading Fallback (khi toàn bộ pool Google cạn quota)
-            const sqlite = manager.getStorage().getSqlite();
-            const fallbackProvider = externalProviders_1.ExternalProviderManager.getActiveFallbackProvider(sqlite);
-            if (fallbackProvider) {
-                console.log(`[Failover] Chuyển mạch sang Provider dự phòng: ${fallbackProvider.name} (${fallbackProvider.baseUrl})`);
-                try {
-                    const upstreamHeaders = {
-                        'Content-Type': 'application/json'
-                    };
-                    if (fallbackProvider.apiKey) {
-                        upstreamHeaders['Authorization'] = `Bearer ${fallbackProvider.apiKey}`;
-                    }
-                    const fallbackBody = {
-                        ...req.body,
-                        model: fallbackProvider.models[0] || model
-                    };
-                    const proxyRes = await fetch(`${fallbackProvider.baseUrl}/chat/completions`, {
-                        method: 'POST',
-                        headers: upstreamHeaders,
-                        body: JSON.stringify(fallbackBody)
-                    });
-                    if (!proxyRes.ok) {
-                        const errText = await proxyRes.text();
-                        throw new Error(`Provider ${fallbackProvider.name} error: ${proxyRes.status} ${errText}`);
-                    }
-                    if (stream) {
-                        res.setHeader('Content-Type', 'text/event-stream');
-                        res.setHeader('Cache-Control', 'no-cache');
-                        res.setHeader('Connection', 'keep-alive');
-                        res.setHeader('X-Fallback-Provider', fallbackProvider.name);
-                        if (proxyRes.body) {
-                            const reader = proxyRes.body.getReader();
-                            while (true) {
-                                const { done, value } = await reader.read();
-                                if (done)
-                                    break;
-                                res.write(value);
-                            }
-                            res.end();
+            // Multi-Provider Cascading Fallback & Execution (khi toàn bộ pool Google cạn quota hoặc khi chọn provider)
+            const fallbackProviders = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
+            if (fallbackProviders.length > 0) {
+                for (const fallbackProvider of fallbackProviders) {
+                    const providerKey = `ext:${fallbackProvider.id}`;
+                    console.log(`[Failover] Chuyển mạch sang Provider dự phòng: ${fallbackProvider.name} (${fallbackProvider.baseUrl})`);
+                    rotator.setCurrentlyServing(providerKey);
+                    try {
+                        const upstreamHeaders = {
+                            'Content-Type': 'application/json'
+                        };
+                        if (fallbackProvider.apiKey) {
+                            upstreamHeaders['Authorization'] = `Bearer ${fallbackProvider.apiKey}`;
                         }
-                        return;
+                        const fallbackBody = {
+                            ...req.body,
+                            model: fallbackProvider.models[0] || model
+                        };
+                        const proxyRes = await fetch(`${fallbackProvider.baseUrl}/chat/completions`, {
+                            method: 'POST',
+                            headers: upstreamHeaders,
+                            body: JSON.stringify(fallbackBody)
+                        });
+                        if (!proxyRes.ok) {
+                            const errText = await proxyRes.text();
+                            rotator.markCooldown(providerKey, 60);
+                            throw new Error(`Provider ${fallbackProvider.name} error: ${proxyRes.status} ${errText}`);
+                        }
+                        if (stream) {
+                            res.setHeader('Content-Type', 'text/event-stream');
+                            res.setHeader('Cache-Control', 'no-cache');
+                            res.setHeader('Connection', 'keep-alive');
+                            res.setHeader('X-Fallback-Provider', fallbackProvider.name);
+                            res.setHeader('X-Account-Used', fallbackProvider.name);
+                            res.setHeader('X-Model-Used', fallbackBody.model);
+                            if (proxyRes.body) {
+                                const reader = proxyRes.body.getReader();
+                                let providerTokens = 0;
+                                while (true) {
+                                    const { done, value } = await reader.read();
+                                    if (done)
+                                        break;
+                                    res.write(value);
+                                    try {
+                                        const textChunk = new TextDecoder().decode(value);
+                                        const matches = textChunk.match(/"total_tokens":\s*(\d+)/);
+                                        if (matches && matches[1]) {
+                                            providerTokens = parseInt(matches[1], 10);
+                                        }
+                                    }
+                                    catch (_) { }
+                                }
+                                res.end();
+                                const usedTok = providerTokens || 120;
+                                rotator.recordSuccess(providerKey, usedTok);
+                                tracker_1.usageTracker.record({
+                                    profile: providerKey,
+                                    email: fallbackProvider.name,
+                                    model: fallbackBody.model,
+                                    virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                                    promptTokens: Math.round(usedTok * 0.4),
+                                    completionTokens: Math.round(usedTok * 0.6),
+                                    totalTokens: usedTok,
+                                    latencyMs: Date.now() - requestStartTime,
+                                    statusCode: 200,
+                                    stream: true
+                                });
+                                if (routingTraceId) {
+                                    smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                        chosenModel: fallbackBody.model,
+                                        latencyMs: Date.now() - requestStartTime,
+                                        status: 'failover'
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        else {
+                            const data = await proxyRes.json();
+                            res.setHeader('X-Fallback-Provider', fallbackProvider.name);
+                            res.setHeader('X-Account-Used', fallbackProvider.name);
+                            res.setHeader('X-Model-Used', fallbackBody.model);
+                            const usedTok = data.usage?.total_tokens || 100;
+                            rotator.recordSuccess(providerKey, usedTok);
+                            tracker_1.usageTracker.record({
+                                profile: providerKey,
+                                email: fallbackProvider.name,
+                                model: fallbackBody.model,
+                                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                                promptTokens: data.usage?.prompt_tokens || Math.round(usedTok * 0.4),
+                                completionTokens: data.usage?.completion_tokens || Math.round(usedTok * 0.6),
+                                totalTokens: usedTok,
+                                latencyMs: Date.now() - requestStartTime,
+                                statusCode: 200,
+                                stream: false
+                            });
+                            if (routingTraceId) {
+                                smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                    chosenModel: fallbackBody.model,
+                                    latencyMs: Date.now() - requestStartTime,
+                                    status: 'failover'
+                                });
+                            }
+                            res.json(data);
+                            return;
+                        }
                     }
-                    else {
-                        const data = await proxyRes.json();
-                        res.setHeader('X-Fallback-Provider', fallbackProvider.name);
-                        res.json(data);
-                        return;
+                    catch (provErr) {
+                        console.error(`[Failover] Lỗi khi gọi ${fallbackProvider.name}:`, provErr.message);
                     }
                 }
-                catch (provErr) {
-                    console.error(`[Failover] Lỗi khi gọi ${fallbackProvider.name}:`, provErr.message);
-                }
+            }
+            if (routingTraceId) {
+                smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                    status: 'error',
+                    errorMessage: lastError?.message || 'Tất cả model dự phòng đều thất bại'
+                });
             }
             throw lastError || new Error('All model candidates and fallback providers failed.');
         }

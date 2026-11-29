@@ -56,13 +56,74 @@
      ======================================================================== */
   window.fetchCombos = async function () {
     try {
+      // 1. Nạp danh sách model từ /api/models/available trước khi render
+      await loadAvailableExternalModels();
+
       const res = await fetch('/api/combos');
       if (!res.ok) return;
       const data = await res.json();
-      window.SG.cachedCombosList = data.combos || [];
-      renderCombosDeck(window.SG.cachedCombosList);
+      const combosList = data.combos || [];
+      if (window.SG) window.SG.cachedCombosList = combosList;
+      window.SG_ALL_COMBOS = combosList;
+      renderCombosDeck(combosList);
     } catch (_) { }
   };
+
+  async function loadAvailableExternalModels() {
+    try {
+      const res = await fetch('/api/models/available');
+      if (!res.ok) return;
+      const data = await res.json();
+      const extModels = data.external || [];
+      
+      // Cập nhật vào mảng AVAILABLE_MODELS cho dropdown / picker
+      const extGroupIdx = AVAILABLE_MODELS.findIndex(g => g.group.includes('Dịch Vụ AI Mở Rộng') || g.group.includes('AI Mở Rộng'));
+      if (extModels.length > 0) {
+        const newGroup = {
+          group: '🌐 Dịch Vụ AI Mở Rộng & Dự Phòng',
+          models: extModels.map(m => ({
+            id: m.id,
+            label: `${m.id} (${m.providerName})`
+          }))
+        };
+        if (extGroupIdx >= 0) {
+          AVAILABLE_MODELS[extGroupIdx] = newGroup;
+        } else {
+          AVAILABLE_MODELS.push(newGroup);
+        }
+      } else if (extGroupIdx >= 0) {
+        AVAILABLE_MODELS.splice(extGroupIdx, 1);
+      }
+
+      // Render danh sách chip cho khối tạo Combo nhanh phía trên
+      renderExternalModelChips(extModels);
+    } catch (_) {}
+  }
+
+  function renderExternalModelChips(extModels) {
+    const rowEl = document.getElementById('external-models-chips-row');
+    const container = document.getElementById('external-models-chips-container');
+    if (!rowEl || !container) return;
+
+    if (!extModels || extModels.length === 0) {
+      rowEl.style.display = 'none';
+      container.innerHTML = '';
+      return;
+    }
+
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+    rowEl.style.display = 'flex';
+    container.innerHTML = extModels
+      .map((m) => {
+        return `
+          <span class="model-toggle-chip" onclick="toggleModelChip(this)" title="${esc(m.providerName)}">
+            <span>${esc(m.id)}</span>
+            <input type="checkbox" value="${esc(m.id)}" class="combo-box" hidden />
+          </span>
+        `;
+      })
+      .join('');
+  }
 
   function getModelTagColor(model) {
     if (!model) return 'var(--brand)';
@@ -215,6 +276,7 @@
 
   window.applySmartPreset = function (presetKey) {
     const titleInput = document.getElementById('combo-title');
+    const modeSelect = document.getElementById('combo-mode');
     const chips = document.querySelectorAll('.model-toggle-chip');
     chips.forEach((chip) => {
       const cb = chip.querySelector('.combo-box');
@@ -224,14 +286,17 @@
 
     let targetModels = [];
     if (presetKey === 'smart-pro') {
-      if (titleInput) titleInput.value = 'AI';
-      targetModels = ['gemini-3.8-flash', 'gemini-3.8-pro', 'claude-3-7-sonnet'];
+      if (titleInput) titleInput.value = 'Smart Coder';
+      if (modeSelect) modeSelect.value = 'smart-routing';
+      targetModels = ['claude-sonnet-5-5-high', 'gemini-4-argon-high', 'gemini-3.8-pro', 'gemini-3.8-flash'];
     } else if (presetKey === 'fast-pro') {
-      if (titleInput) titleInput.value = 'pro-fast';
-      targetModels = ['gemini-3.8-flash', 'gemini-2.5-flash'];
+      if (titleInput) titleInput.value = 'Pro Fast';
+      if (modeSelect) modeSelect.value = 'fallback';
+      targetModels = ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-2.5-flash'];
     } else if (presetKey === 'claude') {
-      if (titleInput) titleInput.value = 'claude-chain';
-      targetModels = ['claude-3-7-sonnet', 'claude-3-5-sonnet', 'gemini-3.8-flash'];
+      if (titleInput) titleInput.value = 'Claude Chain';
+      if (modeSelect) modeSelect.value = 'smart-routing';
+      targetModels = ['claude-3-7-sonnet', 'claude-sonnet-5-5-high', 'claude-3-5-sonnet', 'gemini-4-argon-high'];
     }
 
     chips.forEach((chip) => {
@@ -1154,5 +1219,438 @@
         window.fetchLocalSnapshots();
       }
     } catch (_) {}
+  };
+
+  /* ========================================================================
+     SMART ROUTING TRACES & SIMULATOR
+     ======================================================================== */
+  /* ========================================================================
+     ANIMATED SMART ROUTING TOPOLOGY (REAL-TIME TRAFFIC DRIVEN)
+     ======================================================================== */
+  window.renderSmartRoutingTopology = function (activeState) {
+    const stage = document.getElementById('smart-topo-stage-container');
+    const modelsList = document.getElementById('smart-topo-models-list');
+    const pathsGroup = document.getElementById('smart-svg-paths-group');
+    const decisionBadge = document.getElementById('smart-topo-decision-badge');
+    const reasonSummary = document.getElementById('smart-topo-reason-summary');
+    const comboNameEl = document.getElementById('smart-topo-combo-name');
+    const activeBadgeEl = document.getElementById('smart-topo-active-badge');
+    const callerCard = document.getElementById('smart-caller-card');
+    const callerPin = document.getElementById('smart-caller-pin');
+    const hubPinLeft = document.getElementById('smart-hub-pin-left');
+    const hubPinRight = document.getElementById('smart-hub-pin-right');
+
+    if (!stage || !modelsList || !pathsGroup) return;
+
+    // Gộp danh sách model từ combo hiện tại + các model Dịch Vụ AI Mở Rộng đã kết nối
+    const combo = window.SG_ALL_COMBOS?.find((c) => c.strategy === 'smart-routing') || window.SG_ALL_COMBOS?.[0];
+    const extModelIds = Array.isArray(window.SG_EXTERNAL_MODELS) ? window.SG_EXTERNAL_MODELS.map((em) => em.id) : [];
+    const baseModels = (activeState?.models && activeState.models.length > 0)
+      ? activeState.models
+      : (combo?.models && combo.models.length > 0
+          ? combo.models
+          : ['gemini-3.8-flash', 'gemini-3.8-pro', 'gemini-4-argon-high', 'claude-sonnet-5-5-high']);
+
+    const models = Array.from(new Set([...baseModels, ...extModelIds]));
+    if (activeState?.targetModel && !models.includes(activeState.targetModel)) {
+      models.unshift(activeState.targetModel);
+    }
+
+    const isTransmitting = Boolean(activeState?.isTransmitting);
+    const isSimulated = Boolean(activeState?.isSimulated);
+    const targetModel = activeState?.targetModel || models[0];
+    const isComplex = activeState?.isComplex ?? false;
+    const score = activeState?.score ?? (isComplex ? 45 : 0);
+    const reason = activeState?.reason || (isTransmitting
+      ? (isComplex ? 'Đang truyền tải yêu cầu phức tạp...' : 'Đang truyền tải tác vụ nhanh...')
+      : 'Chờ tín hiệu request thực tế từ /v1/chat/completions...');
+    const comboName = activeState?.comboName || combo?.name || 'AI';
+
+    if (comboNameEl) comboNameEl.textContent = `${comboName} (Smart-Routing)`;
+    if (activeBadgeEl) {
+      if (isTransmitting && !isSimulated) {
+        activeBadgeEl.className = 'badge badge-success';
+        activeBadgeEl.innerHTML = `<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#10B981;margin-right:4px;box-shadow:0 0 8px #10B981;"></span>⚡ ĐANG TRUYỀN TẢI REAL-TIME`;
+      } else if (isSimulated) {
+        activeBadgeEl.className = 'badge badge-warning';
+        activeBadgeEl.textContent = '🧪 ĐANG MÔ PHỎNG LUỒNG';
+      } else {
+        activeBadgeEl.className = 'badge badge-neutral';
+        activeBadgeEl.textContent = '⏸ STANDBY (Chờ Request)';
+      }
+    }
+
+    if (callerCard) callerCard.classList.toggle('active-target', isTransmitting);
+    if (callerPin) callerPin.classList.toggle('active', isTransmitting);
+    if (hubPinLeft) hubPinLeft.classList.toggle('active', isTransmitting);
+    if (hubPinRight) hubPinRight.classList.toggle('active', isTransmitting);
+
+    if (decisionBadge) {
+      if (!activeState?.targetModel && !isTransmitting) {
+        decisionBadge.className = 'badge badge-neutral';
+        decisionBadge.textContent = '⏸ Chờ lưu lượng';
+      } else if (isComplex) {
+        decisionBadge.className = 'badge badge-warning';
+        decisionBadge.textContent = `🔥 Smart Tier (${score}đ)`;
+      } else {
+        decisionBadge.className = 'badge badge-success';
+        decisionBadge.textContent = `⚡ Fast Tier (${score}đ)`;
+      }
+    }
+    if (reasonSummary) reasonSummary.textContent = reason;
+
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+
+    // Render danh sách nodes model bên phải với phong cách UniFi OS / Cyberpunk HUD
+    let modelsHtml = `<div style="font-size: 0.72rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 2px;">2. Phân Tuyến Model (${models.length} Nodes)</div>`;
+    models.forEach((m, idx) => {
+      const isTarget = m === targetModel;
+      const isLiveNode = isTarget && isTransmitting;
+      const extObj = Array.isArray(window.SG_EXTERNAL_MODELS) ? window.SG_EXTERNAL_MODELS.find((em) => em.id === m) : null;
+      const tagColor = typeof getModelTagColor === 'function' ? getModelTagColor(m) : 'var(--brand)';
+      modelsHtml += `
+        <div class="smart-node-card ${isLiveNode ? 'active-target' : (isTarget ? '' : 'bypassed')}" id="smart-node-m-${idx}" style="${isTarget && !isLiveNode ? 'border-color: rgba(20, 212, 182, 0.45); opacity: 0.92;' : ''}">
+          <div class="smart-pin-socket pin-left ${isLiveNode ? 'active' : ''}" id="smart-node-pin-${idx}"></div>
+          <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+            <span style="font-size: 0.95rem; flex-shrink: 0;">${isLiveNode ? '🟢' : (isTarget ? '🔵' : '⚪')}</span>
+            <div style="min-width: 0; flex: 1;">
+              <div style="font-size: 0.78rem; font-family: var(--font-mono); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: ${tagColor};" title="${esc(m)}">
+                ${esc(m)}
+              </div>
+              <div style="font-size: 0.65rem; color: var(--text-muted); font-family: var(--font-mono); display: flex; align-items: center; gap: 4px;">
+                <span>${extObj ? `🌐 ${esc(extObj.providerId)}` : `Priority #${idx + 1}`}</span>
+                <span>·</span>
+                <span>${isLiveNode ? '⚡ Transmitting' : (isTarget ? 'Last Routed' : 'Standby')}</span>
+              </div>
+            </div>
+          </div>
+          ${isLiveNode
+            ? '<span class="badge badge-success" style="font-size: 0.62rem; padding: 2px 6px; font-weight: 700; flex-shrink: 0;">⚡ LIVE</span>'
+            : (isTarget
+                ? '<span class="badge badge-primary" style="font-size: 0.6rem; padding: 2px 5px; flex-shrink: 0;">LAST</span>'
+                : `<span class="badge badge-neutral" style="font-size: 0.6rem; padding: 1px 4px; flex-shrink: 0;">#${idx + 1}</span>`)}
+        </div>
+      `;
+    });
+    modelsList.innerHTML = modelsHtml;
+
+    // Vẽ cáp quang laser từ Client -> Hub và từ Hub -> Models theo đúng trạng thái thực tế
+    setTimeout(() => {
+      drawSmartTopologyLaserCables(models, targetModel, isTransmitting);
+    }, 40);
+  };
+
+  function drawSmartTopologyLaserCables(models, targetModel, isTransmitting = false) {
+    const wrapRight = document.getElementById('smart-topo-cables-right-wrap');
+    const pathsRightGroup = document.getElementById('smart-svg-paths-group');
+    const wrapLeft = document.getElementById('smart-topo-cables-left-wrap');
+    const pathsLeftGroup = document.getElementById('smart-svg-left-paths-group');
+
+    // 1. Vẽ cáp quang bên trái: Client Caller -> Hub Left Pin
+    if (wrapLeft && pathsLeftGroup) {
+      const wrapLeftRect = wrapLeft.getBoundingClientRect();
+      const clientPin = document.getElementById('smart-caller-pin');
+      const hubLeftPin = document.getElementById('smart-hub-pin-left');
+      if (clientPin && hubLeftPin && wrapLeftRect.width > 0) {
+        const cPinRect = clientPin.getBoundingClientRect();
+        const hPinRect = hubLeftPin.getBoundingClientRect();
+
+        const startX = 0;
+        const startY = (cPinRect.top + cPinRect.height / 2) - wrapLeftRect.top;
+        const endX = wrapLeftRect.width;
+        const endY = (hPinRect.top + hPinRect.height / 2) - wrapLeftRect.top;
+
+        const cp1X = endX * 0.45;
+        const cp2X = endX * 0.55;
+        const d = `M ${startX},${startY} C ${cp1X},${startY} ${cp2X},${endY} ${endX},${endY}`;
+
+        if (isTransmitting) {
+          pathsLeftGroup.innerHTML = `
+            <path d="${d}" stroke="rgba(20, 212, 182, 0.18)" stroke-width="7" fill="none" />
+            <path d="${d}" class="smart-cable-laser" stroke="url(#grad-laser-flow)" stroke-width="3.2" />
+          `;
+        } else {
+          pathsLeftGroup.innerHTML = `
+            <path d="${d}" class="smart-cable-dim" stroke="rgba(148, 163, 184, 0.25)" stroke-width="2" fill="none" />
+          `;
+        }
+      }
+    }
+
+    // 2. Vẽ cáp quang bên phải: Hub Right Pin -> Target Model Node Left Pin
+    if (!wrapRight || !pathsRightGroup) return;
+
+    const wrapRect = wrapRight.getBoundingClientRect();
+    const width = wrapRect.width || 120;
+    const hubRightPin = document.getElementById('smart-hub-pin-right');
+    const startY = hubRightPin
+      ? (hubRightPin.getBoundingClientRect().top + hubRightPin.getBoundingClientRect().height / 2) - wrapRect.top
+      : (wrapRect.height / 2);
+
+    let pathsSvg = '';
+    let floatingBadges = '';
+
+    models.forEach((m, idx) => {
+      const pinEl = document.getElementById(`smart-node-pin-${idx}`);
+      if (!pinEl) return;
+      const pinRect = pinEl.getBoundingClientRect();
+      const endY = (pinRect.top + pinRect.height / 2) - wrapRect.top;
+      const isTarget = m === targetModel;
+
+      const cp1X = width * 0.45;
+      const cp2X = width * 0.55;
+      const d = `M 0,${startY} C ${cp1X},${startY} ${cp2X},${endY} ${width},${endY}`;
+
+      if (isTarget && isTransmitting) {
+        pathsSvg += `
+          <path d="${d}" stroke="rgba(20, 212, 182, 0.24)" stroke-width="8" fill="none" />
+          <path d="${d}" class="smart-cable-laser" stroke="url(#grad-laser-flow)" stroke-width="3.4" />
+        `;
+
+        // HUD Floating Badge trên đường cáp đang truyền dữ liệu thực tế
+        const midX = width * 0.5;
+        const midY = (startY + endY) / 2;
+        floatingBadges += `
+          <g transform="translate(${midX - 36}, ${midY - 11})">
+            <rect width="72" height="20" rx="5" fill="#0B132B" stroke="#14d4b6" stroke-width="1.3" />
+            <text x="36" y="10.5" font-family="var(--font-mono)" font-size="9.2px" font-weight="700" fill="#14d4b6" text-anchor="middle" dominant-baseline="middle">⚡ ROUTING</text>
+          </g>
+        `;
+      } else if (isTarget && !isTransmitting) {
+        // Đường dẫn của request gần nhất ở trạng thái tĩnh (Standby route)
+        pathsSvg += `
+          <path d="${d}" stroke="rgba(20, 212, 182, 0.35)" stroke-width="2" stroke-dasharray="4 4" fill="none" />
+        `;
+        const midX = width * 0.5;
+        const midY = (startY + endY) / 2;
+        floatingBadges += `
+          <g transform="translate(${midX - 32}, ${midY - 10})">
+            <rect width="64" height="18" rx="4" fill="rgba(15, 23, 42, 0.85)" stroke="rgba(148, 163, 184, 0.4)" stroke-width="1" />
+            <text x="32" y="9.5" font-family="var(--font-mono)" font-size="8.5px" font-weight="600" fill="#94a3b8" text-anchor="middle" dominant-baseline="middle">STANDBY</text>
+          </g>
+        `;
+      } else {
+        pathsSvg += `
+          <path d="${d}" class="smart-cable-dim" />
+        `;
+      }
+    });
+
+    pathsRightGroup.innerHTML = pathsSvg + floatingBadges;
+  }
+
+  window.addEventListener('resize', () => {
+    if (document.getElementById('smart-topo-stage-container')) {
+      window.renderSmartRoutingTopology();
+    }
+  });
+
+  window.fetchSmartRoutingTraces = async function () {
+    const tbody = document.getElementById('smart-traces-table-body');
+    const badge = document.getElementById('smart-trace-count-badge');
+    if (!tbody) return;
+
+    try {
+      const res = await fetch('/api/smart-routing/traces?limit=30');
+      if (!res.ok) return;
+      const data = await res.json();
+      const traces = data.traces || [];
+
+      if (badge) {
+        badge.textContent = `${traces.length} requests`;
+      }
+
+      // Render sơ đồ chuyển động theo đúng trạng thái thực tế thời gian thực (Real-time traffic)
+      if (traces.length > 0) {
+        const latest = traces[0];
+        const ageMs = Date.now() - (latest.timestamp || 0);
+        const isLiveActive = latest.status === 'pending' || ageMs <= 8000;
+        window.renderSmartRoutingTopology({
+          targetModel: latest.chosenModel,
+          models: latest.candidateModels,
+          isComplex: latest.isComplex,
+          score: latest.score,
+          reason: (latest.reasons || []).join(' | '),
+          comboName: latest.comboName,
+          isTransmitting: isLiveActive,
+          isSimulated: false
+        });
+      } else {
+        window.renderSmartRoutingTopology({ isTransmitting: false });
+      }
+
+      if (traces.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="table-empty">Chưa có luồng Smart-Routing nào được ghi nhận. Hãy gửi yêu cầu qua OpenAI Gateway để xem trace.</td></tr>`;
+        return;
+      }
+
+      const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+
+      tbody.innerHTML = traces
+        .map((t) => {
+          const timeStr = new Date(t.timestamp).toLocaleTimeString('vi-VN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+          });
+
+          const isComplexBadge = t.isComplex
+            ? `<span class="badge badge-warning" style="font-size: 0.7rem; font-weight: 700;">🔥 Phức Tạp (${t.score}đ)</span>`
+            : `<span class="badge badge-success" style="font-size: 0.7rem; font-weight: 700;">⚡ Nhanh / Thường (${t.score}đ)</span>`;
+
+          let statusBadge = '<span class="badge badge-neutral">Đang xử lý</span>';
+          if (t.status === 'success') {
+            statusBadge = '<span class="badge badge-success">✓ Thành công</span>';
+          } else if (t.status === 'failover') {
+            statusBadge = '<span class="badge badge-warning">⚠️ Failover</span>';
+          } else if (t.status === 'error') {
+            statusBadge = `<span class="badge badge-danger" title="${esc(t.errorMessage || '')}">❌ Thất bại</span>`;
+          }
+
+          const latencyStr = t.latencyMs ? `${(t.latencyMs / 1000).toFixed(2)}s` : '...';
+          const promptShort = esc(t.userPromptPreview || '').replace(/"/g, '&quot;');
+
+          return `
+            <tr>
+              <td style="font-size: 0.75rem; color: var(--text-muted); font-family: var(--font-mono);">${timeStr}</td>
+              <td style="font-weight: 600; font-size: 0.8rem;">${esc(t.comboName)}</td>
+              <td>${isComplexBadge}</td>
+              <td style="font-size: 0.78rem;">
+                <div style="font-weight: 500; color: var(--text-primary); margin-bottom: 2px;">${esc((t.reasons || []).join(' | ') || 'N/A')}</div>
+                <div style="font-size: 0.72rem; color: var(--text-muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px;" title="${promptShort}">
+                  "${promptShort}"
+                </div>
+              </td>
+              <td>
+                <span style="font-family: var(--font-mono); font-size: 0.8rem; font-weight: 700; color: ${getModelTagColor(t.chosenModel)};">
+                  ${esc(t.chosenModel)}
+                </span>
+              </td>
+              <td style="font-size: 0.78rem; font-family: var(--font-mono);">${latencyStr}</td>
+              <td>${statusBadge}</td>
+            </tr>
+          `;
+        })
+        .join('');
+    } catch (_) {
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="7" class="table-empty" style="color: var(--danger);">Lỗi kết nối khi tải lịch sử Smart-Routing</td></tr>`;
+      }
+    }
+  };
+
+  window.clearSmartRoutingTraces = async function () {
+    try {
+      const res = await fetch('/api/smart-routing/traces', { method: 'DELETE' });
+      if (res.ok) {
+        window.SG.toast('Đã xóa toàn bộ nhật ký Smart-Routing');
+        window.fetchSmartRoutingTraces();
+      }
+    } catch (_) {
+      window.SG.toast('Lỗi khi xóa logs', 'error');
+    }
+  };
+
+  window.runSmartRoutingSimulation = async function () {
+    const inputEl = document.getElementById('smart-simulate-input');
+    const comboEl = document.getElementById('smart-simulate-combo-select');
+    const toolsEl = document.getElementById('smart-simulate-tools');
+    const resBox = document.getElementById('smart-simulate-result');
+
+    const text = inputEl ? inputEl.value.trim() : '';
+    if (!text) {
+      return window.SG.toast('Vui lòng nhập nội dung câu hỏi hoặc code để phân tích', 'error');
+    }
+
+    const comboId = comboEl ? comboEl.value : '';
+    const hasTools = toolsEl ? toolsEl.checked : true;
+    const fakeTools = hasTools ? [{ type: 'function', function: { name: 'read_file' } }] : [];
+
+    try {
+      const res = await fetch('/api/smart-routing/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, comboId, tools: fakeTools })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return window.SG.toast(data.error || 'Lỗi khi mô phỏng', 'error');
+      }
+
+      if (resBox) {
+        resBox.style.display = 'block';
+        const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+        const complexityBadge = data.isComplex
+          ? `<span class="badge badge-warning" style="font-size: 0.75rem; font-weight: 700;">🔥 TÁC VỤ PHỨC TẠP (${data.score} điểm)</span>`
+          : `<span class="badge badge-success" style="font-size: 0.75rem; font-weight: 700;">⚡ TÁC VỤ NHANH / ĐIỀU PHỐI (${data.score} điểm)</span>`;
+
+        const modelsPills = (data.prioritizedModels || [])
+          .map((m, idx) => {
+            const isTop = idx === 0;
+            return `
+              <span style="display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; font-family: var(--font-mono); background: ${isTop ? 'var(--brand)' : 'var(--bg-subtle, rgba(0,0,0,0.05))'}; color: ${isTop ? '#fff' : 'var(--text-primary)'}; font-weight: ${isTop ? '700' : 'normal'};">
+                ${isTop ? '🥇 ' : `${idx + 1}. `}${esc(m)}
+              </span>
+            `;
+          })
+          .join(' ');
+
+        resBox.innerHTML = `
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              ${complexityBadge}
+              <span style="font-size: 0.78rem; color: var(--text-muted);">Combo: <strong>${esc(data.comboName)}</strong></span>
+            </div>
+            <div style="font-size: 0.78rem;">
+              Model khuyên dùng ưu tiên 1: <strong style="color: ${getModelTagColor(data.recommendedModel)}; font-family: var(--font-mono);">${esc(data.recommendedModel || 'N/A')}</strong>
+            </div>
+          </div>
+          <div style="font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 10px;">
+            <strong>Lý do đánh giá:</strong> ${esc(data.reason || 'N/A')}
+          </div>
+          <div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 6px;">
+            <strong>Thứ tự ưu tiên gọi model (Fallback Chain):</strong>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+            ${modelsPills}
+          </div>
+        `;
+
+        // Cập nhật luôn sơ đồ chuyển động theo kết quả giả lập trong 6 giây rồi tự quay lại trạng thái thực tế
+        window.renderSmartRoutingTopology({
+          targetModel: data.recommendedModel,
+          models: data.prioritizedModels,
+          isComplex: data.isComplex,
+          score: data.score,
+          reason: data.reason,
+          comboName: data.comboName,
+          isTransmitting: true,
+          isSimulated: true
+        });
+        setTimeout(() => {
+          window.fetchSmartRoutingTraces?.();
+        }, 6000);
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  // Cập nhật danh sách combo vào dropdown simulator khi tải combo
+  const originFetchCombos = window.fetchCombos;
+  window.fetchCombos = async function () {
+    if (originFetchCombos) await originFetchCombos();
+    const select = document.getElementById('smart-simulate-combo-select');
+    if (select && window.SG_ALL_COMBOS) {
+      const currentVal = select.value;
+      let opts = '<option value="">(Tất cả Models)</option>';
+      window.SG_ALL_COMBOS.forEach((c) => {
+        opts += `<option value="${window.SG.encodeArg(c.id)}">${window.SG.escapeHtml(c.name)} (${c.strategy})</option>`;
+      });
+      select.innerHTML = opts;
+      if (currentVal) select.value = currentVal;
+    }
+    // Tự động tải trace luôn khi tải combos
+    window.fetchSmartRoutingTraces();
   };
 })();

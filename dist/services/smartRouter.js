@@ -2,15 +2,43 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SmartRouter = void 0;
 class SmartRouter {
-    static COMPLEX_PATTERNS = [
-        // Lập trình, cú pháp & Kỹ thuật
+    static traces = [];
+    static MAX_TRACES = 100;
+    static recordTrace(trace) {
+        const id = `srt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const fullTrace = {
+            ...trace,
+            id,
+            timestamp: Date.now()
+        };
+        this.traces.unshift(fullTrace);
+        if (this.traces.length > this.MAX_TRACES) {
+            this.traces.pop();
+        }
+        return id;
+    }
+    static updateTrace(id, updates) {
+        const trace = this.traces.find((t) => t.id === id);
+        if (trace) {
+            Object.assign(trace, updates);
+        }
+    }
+    static getTraces(limit = 50) {
+        return this.traces.slice(0, limit);
+    }
+    static clearTraces() {
+        this.traces = [];
+    }
+    // Bộ từ điển nhận diện theo cụm ý định (Intent Clusters)
+    static CODE_PATTERNS = [
         /```[\s\S]*?```/,
-        /\b(function|class|interface|import|export|const|let|var|return|def|fn|async|await|struct|enum|impl|pub)\b/,
+        /\b(function|class|interface|import|export|const|let|var|return|def|fn|async|await|struct|enum|impl|pub|type|typedef)\b/,
         /\b(algorithm|refactor|optimize|architecture|database|mutex|deadlock|concurrency|race condition|memory leak|pointer|polymorphism|unit test|benchmark|stacktrace|syntaxerror|typeerror|uncaught|exception|panic)\b/i,
-        /\b(lập trình|thuật toán|tối ưu|kiến trúc|cơ sở dữ liệu|bộ nhớ|sửa lỗi|bắt lỗi|ngoại lệ|hàm|lớp|đối tượng|phân tích lỗi|sửa bug|refactor|viết test|kiểm thử)\b/i,
-        // Tư duy logic & Suy luận
-        /\b(reasoning|step[- ]by[- ]step|prove|proof|deduce|derivation|analyze deeply|chain of thought|root cause|tradeoff)\b/i,
-        /\b(suy luận|chứng minh|từng bước|phân tích logic|phân tích sâu|tại sao|nguyên nhân gốc|giải thích chi tiết|đánh giá rủi ro|so sánh|ưu nhược điểm)\b/i
+        /\b(lập trình|thuật toán|tối ưu|kiến trúc|cơ sở dữ liệu|bộ nhớ|sửa lỗi|bắt lỗi|ngoại lệ|hàm|lớp|đối tượng|phân tích lỗi|sửa bug|refactor|viết test|kiểm thử|code|debug|sửa code|viết code)\b/i
+    ];
+    static REASONING_PLANNING_PATTERNS = [
+        /\b(reasoning|step[- ]by[- ]step|prove|proof|deduce|derivation|analyze deeply|chain of thought|root cause|tradeoff|architect|architecture|design pattern)\b/i,
+        /\b(suy luận|chứng minh|từng bước|phân tích logic|phân tích sâu|tại sao|nguyên nhân gốc|giải thích chi tiết|đánh giá rủi ro|so sánh|ưu nhược điểm|kế hoạch|phân tích dự án|lên kế hoạch|độ chính xác|chính xác cao|logic cao|thiết kế hệ thống)\b/i
     ];
     static isSmartModel(modelName) {
         const m = modelName.toLowerCase();
@@ -22,15 +50,18 @@ class SmartRouter {
             m.includes('reasoning') ||
             m.includes('thinking') ||
             m.includes('o1') ||
-            m.includes('o3'));
+            m.includes('o3') ||
+            m.includes('claude'));
     }
     static isFastModel(modelName) {
         const m = modelName.toLowerCase();
+        // Tránh nhầm lẫn 'gemini' chứa 'mini'
         return (m.includes('flash') ||
-            m.includes('mini') ||
             m.includes('haiku') ||
             m.includes('nano') ||
-            m.includes('turbo'));
+            m.includes('turbo') ||
+            /\bmini\b/.test(m) ||
+            m.endsWith('-mini'));
     }
     static calculateComplexity(messages, tools) {
         let score = 0;
@@ -65,19 +96,42 @@ class SmartRouter {
             targetText = targetText.slice(markerIdx);
         }
         if (targetText) {
-            let patternMatches = 0;
-            for (const pattern of this.COMPLEX_PATTERNS) {
+            let codeMatches = 0;
+            for (const pattern of this.CODE_PATTERNS) {
                 if (pattern.test(targetText)) {
-                    patternMatches++;
+                    codeMatches++;
                 }
             }
-            if (patternMatches >= 2) {
+            let planMatches = 0;
+            for (const pattern of this.REASONING_PLANNING_PATTERNS) {
+                if (pattern.test(targetText)) {
+                    planMatches++;
+                }
+            }
+            if (planMatches > 0 && codeMatches > 0) {
+                score += 55;
+                reasons.push('Yêu cầu Phân tích dự án / Kế hoạch & Code logic cao');
+            }
+            else if (planMatches > 0) {
+                score += 40;
+                reasons.push('Chứa mẫu Suy luận logic / Lập kế hoạch sâu');
+            }
+            else if (codeMatches >= 2) {
                 score += 45;
                 reasons.push('Chứa mẫu logic & code nâng cao');
             }
-            else if (patternMatches === 1) {
+            else if (codeMatches === 1) {
                 score += 25;
                 reasons.push('Chứa từ khóa kỹ thuật');
+            }
+            // Đánh giá thêm nếu tin nhắn gần đây có chứa kết quả gọi Tool hoặc block code
+            if (Array.isArray(messages) && messages.length > 2) {
+                const recentMessages = messages.slice(-4);
+                const hasToolActivity = recentMessages.some((m) => m && (m.role === 'tool' || (m.role === 'assistant' && m.tool_calls)));
+                if (hasToolActivity && (codeMatches > 0 || planMatches > 0)) {
+                    score += 15;
+                    reasons.push('Đang trong quy trình thực thi Tool/Code liên hoàn');
+                }
             }
             if (targetText.length > 2000) {
                 score += 25;
@@ -87,9 +141,9 @@ class SmartRouter {
                 score += 15;
             }
         }
-        // 2. Chỉ cộng điểm Tools khi bản thân yêu cầu đã có dấu hiệu kỹ thuật (tránh việc mọi câu chat đơn giản trong IDE đều bị đẩy vào model nặng)
-        if (tools && tools.length > 0 && score >= 25) {
-            score += 10;
+        // 2. Chỉ cộng điểm Tools khi bản thân yêu cầu đã có dấu hiệu kỹ thuật hoặc suy luận
+        if (tools && tools.length > 0 && score >= 20) {
+            score += 15;
             reasons.push(`${tools.length} Tools tích hợp`);
         }
         // Ngưỡng phân loại thông minh: score >= 35 là tác vụ phức tạp cần model reasoning/code cao cấp
@@ -109,7 +163,7 @@ class SmartRouter {
             return 95;
         if (m.includes('argon') || m.includes('opus') || m.includes('r1'))
             return 90;
-        if (m.includes('pro') || m.includes('sonnet') || m.includes('o1') || m.includes('o3'))
+        if (m.includes('pro') || m.includes('sonnet') || m.includes('o1') || m.includes('o3') || m.includes('ernie-5') || m.includes('deepseek-r1') || m.includes('qwen-max'))
             return 80;
         return 50;
     }
@@ -119,7 +173,7 @@ class SmartRouter {
             return 100;
         if (m.includes('2.5-flash'))
             return 95;
-        if (m.includes('flash') || m.includes('haiku') || m.includes('mini'))
+        if (m.includes('flash') || m.includes('haiku') || m.includes('mini') || m.includes('turbo') || m.includes('ernie-speed') || m.includes('preview:free'))
             return 85;
         return 50;
     }
@@ -144,7 +198,7 @@ class SmartRouter {
         smartModels.sort((a, b) => this.getSmartTierScore(b) - this.getSmartTierScore(a));
         fastModels.sort((a, b) => this.getFastTierScore(b) - this.getFastTierScore(a));
         if (isComplex) {
-            // Ưu tiên mô hình thông minh & tốc độ code nhanh nhất trước
+            // Ưu tiên mô hình thông minh & chất lượng cao trước, các mô hình nhanh chỉ đóng vai trò dự phòng sau cùng
             return [...smartModels, ...neutralModels, ...fastModels];
         }
         else {

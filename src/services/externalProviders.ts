@@ -226,9 +226,62 @@ export class ExternalProviderManager {
     return this.getMaskedProviders(sqlite);
   }
 
-  public static getActiveFallbackProvider(sqlite: any): ExternalProvider | null {
+  public static getActiveFallbackProviders(sqlite: any): ExternalProvider[] {
     const list = this.getProviders(sqlite);
-    const active = list.filter((p) => p.enabled && (p.isFree || (p.apiKey && p.apiKey.trim().length > 0)));
+    return list
+      .filter((p) => p.enabled && (p.isFree || (p.apiKey && p.apiKey.trim().length > 0)))
+      .sort((a, b) => (a.priority || 99) - (b.priority || 99));
+  }
+
+  public static getActiveFallbackProvider(sqlite: any): ExternalProvider | null {
+    const active = this.getActiveFallbackProviders(sqlite);
     return active.length > 0 ? active[0] : null;
+  }
+
+  /**
+   * Tìm Provider thích hợp nhất phục vụ một Model cụ thể
+   */
+  public static findProviderByModel(sqlite: any, modelName: string): ExternalProvider | null {
+    if (!modelName) return null;
+    const clean = modelName.trim().toLowerCase();
+    const activeList = this.getActiveFallbackProviders(sqlite);
+    // 1. Khớp chính xác model trong mảng models
+    for (const p of activeList) {
+      if ((p.models || []).some((m) => m.toLowerCase() === clean)) {
+        return p;
+      }
+    }
+    // 2. Khớp theo prefix hoặc chứa tên model (nếu model có dạng provider/model hoặc đặc thù)
+    for (const p of activeList) {
+      if ((p.models || []).some((m) => clean.includes(m.toLowerCase()) || m.toLowerCase().includes(clean))) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Lấy toàn bộ danh sách Model từ các External Provider đang kích hoạt
+   */
+  public static getAllExternalModels(sqlite: any): Array<{ id: string; label: string; providerName: string; providerId: string; isFree: boolean }> {
+    const activeList = this.getActiveFallbackProviders(sqlite);
+    const result: Array<{ id: string; label: string; providerName: string; providerId: string; isFree: boolean }> = [];
+    const seen = new Set<string>();
+
+    for (const p of activeList) {
+      for (const m of p.models || []) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          result.push({
+            id: m,
+            label: `${m} (${p.name}${p.isFree ? ' - Miễn phí' : ''})`,
+            providerName: p.name,
+            providerId: p.id,
+            isFree: Boolean(p.isFree)
+          });
+        }
+      }
+    }
+    return result;
   }
 }

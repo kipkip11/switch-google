@@ -14,6 +14,8 @@
       const data = await res.json();
       providersCache = data.providers || [];
       renderProvidersCatalog(providersCache);
+      if (typeof window.fetchCombos === 'function') window.fetchCombos();
+      if (typeof window.loadDetailedAnalytics === 'function') window.loadDetailedAnalytics();
     } catch (e) {
       container.innerHTML = `<div class="card" style="color: var(--color-danger); padding: 20px;">Lỗi tải danh sách dịch vụ: ${e.message}</div>`;
     }
@@ -83,7 +85,10 @@
                 <button class="btn btn-secondary btn-sm" style="flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px;" onclick="openProviderModal('${p.id}')">
                   ⚙️ Cấu Hình
                 </button>
-                <button class="btn btn-ghost btn-sm" style="color: var(--color-danger); padding: 0 10px;" onclick="deleteProvider('${p.id}')" title="Xóa dịch vụ">
+                <button class="btn btn-secondary btn-sm" style="display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 10px;" onclick="testProviderDirect('${p.id}')" title="Test kết nối thực tế tới ${escapeHtml(p.name)}">
+                  🧪 Test Live
+                </button>
+                <button class="btn btn-ghost btn-sm" style="color: var(--color-danger); padding: 0 8px;" onclick="deleteProvider('${p.id}')" title="Xóa dịch vụ">
                   🗑️
                 </button>
               </div>
@@ -120,6 +125,14 @@
     document.getElementById('modal-provider-free').checked = p ? Boolean(p.isFree) : false;
     document.getElementById('modal-provider-models').value = p ? (p.models || []).join(', ') : 'default';
 
+    const testBox = document.getElementById('modal-provider-test-result');
+    if (testBox) {
+      testBox.style.display = 'none';
+      testBox.textContent = '';
+    }
+    const hintBox = document.getElementById('modal-provider-models-hint');
+    if (hintBox) hintBox.textContent = '';
+
     document.getElementById('modal-provider-title').textContent = p ? `Cấu Hình Dịch Vụ: ${p.name}` : 'Thêm Dịch Vụ AI Mới';
     modal.style.display = 'flex';
   };
@@ -127,6 +140,118 @@
   window.closeProviderModal = function () {
     const modal = document.getElementById('provider-config-modal');
     if (modal) modal.style.display = 'none';
+  };
+
+  window.testProviderFromModal = async function () {
+    const id = document.getElementById('modal-provider-id').value;
+    const baseUrl = document.getElementById('modal-provider-url').value.trim();
+    const apiKey = document.getElementById('modal-provider-key').value.trim();
+    const rawModels = document.getElementById('modal-provider-models').value.trim();
+    const firstModel = rawModels.split(',')[0]?.trim() || '';
+
+    const testBox = document.getElementById('modal-provider-test-result');
+    const btn = document.getElementById('btn-test-provider-modal');
+    if (!testBox || !btn) return;
+
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang test...';
+    testBox.style.display = 'block';
+    testBox.style.background = 'rgba(56, 189, 248, 0.1)';
+    testBox.style.border = '1px solid rgba(56, 189, 248, 0.3)';
+    testBox.style.color = 'var(--text-main)';
+    testBox.innerHTML = `Đang kết nối tới <code>${baseUrl}</code> và kiểm tra suy luận...`;
+
+    try {
+      const res = await fetch('/api/providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, baseUrl, apiKey, model: firstModel })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        testBox.style.background = 'rgba(34, 197, 94, 0.15)';
+        testBox.style.border = '1px solid rgba(34, 197, 94, 0.4)';
+        testBox.style.color = '#15803d';
+        testBox.innerHTML = `<strong>✓ KẾT NỐI ỔN ĐỊNH:</strong> ${data.message} | HTTP ${data.statusCode} (Độ trễ: ${data.latencyMs}ms)`;
+        if (window.SG && window.SG.toast) window.SG.toast(`✓ Kết nối ổn định: ${data.latencyMs}ms`);
+      } else {
+        testBox.style.background = 'rgba(239, 68, 68, 0.15)';
+        testBox.style.border = '1px solid rgba(239, 68, 68, 0.4)';
+        testBox.style.color = '#b91c1c';
+        testBox.innerHTML = `<strong>⚠️ KẾT NỐI THẤT BẠI:</strong> ${data.error || 'Không phản hồi'} (Mã lỗi: ${data.statusCode || 500})`;
+      }
+    } catch (err) {
+      testBox.style.background = 'rgba(239, 68, 68, 0.15)';
+      testBox.style.border = '1px solid rgba(239, 68, 68, 0.4)';
+      testBox.style.color = '#b91c1c';
+      testBox.innerHTML = `<strong>⚠️ LỖI:</strong> ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🧪 Kiểm Tra Kết Nối';
+    }
+  };
+
+  window.fetchModelsForCurrentModal = async function () {
+    const id = document.getElementById('modal-provider-id').value;
+    const baseUrl = document.getElementById('modal-provider-url').value.trim();
+    const apiKey = document.getElementById('modal-provider-key').value.trim();
+    const hintBox = document.getElementById('modal-provider-models-hint');
+    const inputModels = document.getElementById('modal-provider-models');
+
+    if (!baseUrl) {
+      alert('Vui lòng nhập Endpoint Base URL trước.');
+      return;
+    }
+
+    if (hintBox) hintBox.textContent = '⏳ Đang quét danh sách model từ endpoint...';
+
+    try {
+      const res = await fetch('/api/providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, baseUrl, apiKey, model: 'test' })
+      });
+      const data = await res.json();
+      if (data.modelListSample && data.modelListSample.length > 0) {
+        if (hintBox) {
+          hintBox.innerHTML = `✓ Phát hiện <strong>${data.modelsCount}</strong> models. Đã nạp danh sách mẫu vào ô bên dưới.`;
+        }
+        // Gợi ý danh sách model tiêu biểu
+        inputModels.value = data.modelListSample.join(', ');
+        if (window.SG && window.SG.toast) window.SG.toast(`Đã nạp ${data.modelsCount} models từ API`);
+      } else {
+        if (hintBox) hintBox.textContent = '⚠️ Không lấy được danh sách model tự động từ /models, vui lòng nhập model bằng tay.';
+      }
+    } catch (e) {
+      if (hintBox) hintBox.textContent = `Lỗi: ${e.message}`;
+    }
+  };
+
+  window.testProviderDirect = async function (providerId) {
+    const p = providersCache.find(x => x.id === providerId);
+    if (!p) return;
+    if (window.SG && window.SG.toast) window.SG.toast(`⏳ Đang kiểm tra kết nối tới ${p.name}...`);
+    try {
+      const res = await fetch('/api/providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: p.id, baseUrl: p.baseUrl, model: p.models?.[0] })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (window.SG && window.SG.toast) {
+          window.SG.toast(`✓ [${p.name}] Hoạt động tốt! Độ trễ ${data.latencyMs}ms`);
+        } else {
+          alert(`✓ [${p.name}] Hoạt động tốt! Độ trễ ${data.latencyMs}ms`);
+        }
+      } else {
+        const msg = `⚠️ [${p.name}] Lỗi: ${data.error || 'Thất bại'}`;
+        if (window.SG && window.SG.toast) window.SG.toast(msg, 'error');
+        else alert(msg);
+      }
+    } catch (e) {
+      alert(`Lỗi kiểm tra kết nối: ${e.message}`);
+    }
   };
 
   window.saveProviderFromModal = async function () {

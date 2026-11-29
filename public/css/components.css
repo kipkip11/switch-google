@@ -729,6 +729,147 @@
   dominant-baseline: middle;
 }
 
+/* ========================================================================
+   SMART ROUTING TOPOLOGY ANIMATED DIAGRAM (HIGH-END CYBERPUNK / UNIFI OS)
+   ======================================================================== */
+.smart-topo-stage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 340px;
+  position: relative;
+  background-color: var(--topo-bg);
+  background-image: radial-gradient(var(--topo-dot) 1.2px, transparent 1.2px);
+  background-size: 20px 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 20px 22px;
+  margin-bottom: 22px;
+  overflow: visible;
+}
+
+.smart-topo-client-col {
+  width: 255px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 2;
+}
+
+.smart-topo-hub-col {
+  width: 235px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 2;
+  background: var(--topo-hub-bg);
+  border: 1px solid var(--brand-border);
+  border-radius: var(--radius-lg);
+  padding: 18px 16px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+}
+
+.smart-topo-models-col {
+  width: 285px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 2;
+}
+
+.smart-topo-cables-wrap {
+  flex: 1;
+  min-width: 70px;
+  height: 320px;
+  position: relative;
+}
+
+.smart-topo-svg-cables {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.smart-node-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  position: relative;
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.smart-node-card:hover {
+  border-color: var(--brand-border);
+  transform: translateY(-1px);
+}
+
+.smart-node-card.active-target {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 16px rgba(20, 212, 182, 0.3);
+}
+
+.smart-node-card.bypassed {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+/* Pins (Jack cắm kết nối cáp quang chuẩn UniFi OS) */
+.smart-pin-socket {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  border: 2px solid var(--topo-bg);
+  box-shadow: 0 0 4px rgba(0,0,0,0.5);
+  z-index: 3;
+}
+
+.smart-pin-socket.pin-right {
+  right: -5px;
+}
+
+.smart-pin-socket.pin-left {
+  left: -5px;
+}
+
+.smart-pin-socket.active {
+  background: var(--brand);
+  box-shadow: 0 0 8px var(--brand);
+}
+
+.smart-cable-laser {
+  fill: none;
+  stroke-dasharray: 12, 8;
+  animation: cableFlow 0.55s linear infinite;
+}
+
+.smart-cable-dim {
+  fill: none;
+  stroke: var(--cable-idle);
+  stroke-width: 1.3;
+  stroke-dasharray: 4, 6;
+  opacity: 0.5;
+}
+
 .topo-hub {
   width: 204px;
   flex-shrink: 0;

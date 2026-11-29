@@ -380,8 +380,11 @@
       if (window.SG.currentTab === 'switch' || window.SG.currentTab === 'analytics') {
         window.fetchAuditLogs?.();
       }
-      if (window.SG.currentTab === 'analytics') {
+      if (window.SG.currentTab === 'analytics' || window.SG.currentTab === 'quotas') {
         window.fetchAnalyticsData?.();
+      }
+      if (window.SG.currentTab === 'combos') {
+        window.fetchSmartRoutingTraces?.();
       }
     }, 2000);
 

@@ -685,16 +685,175 @@
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>deepseek-r1</span><input type="checkbox" value="deepseek-r1" class="combo-box" hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>deepseek-v3</span><input type="checkbox" value="deepseek-v3" class="combo-box" hidden /></span>
                 </div>
+
+                <!-- Dynamic External Provider Models Row -->
+                <div class="chips-group-row" id="external-models-chips-row" style="display: none;">
+                  <span class="chips-group-title" style="color: #0284c7; font-weight: 700;">🌐 AI Mở Rộng</span>
+                  <div id="external-models-chips-container" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
+                </div>
               </div>
             </div>
 
             <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 20px; flex-wrap: wrap; gap: 8px;">
-              <h3 style="font-size: 0.9rem; font-weight: 700;">Danh Sách Combos Đang Hoạt Động</h3>
+              <h3 style="font-size: 0.9rem; font-weight: 700;">Danh Sách Model Combos</h3>
               <span style="font-size: 0.75rem; color: var(--text-muted);">Tự động đồng bộ với OpenAI Gateway (/v1/chat/completions)</span>
             </div>
 
             <div class="combos-grid" id="combos-grid-deck">
               <div style="color: var(--text-muted); font-size: 0.82rem;">Đang tải danh sách Combos...</div>
+            </div>
+          </div>
+
+          <!-- ============================================================ -->
+          <!-- SUB-CARD: SMART-ROUTING LIVE INSPECTOR & SIMULATOR           -->
+          <!-- ============================================================ -->
+          <div class="card" style="margin-top: 24px; border: 1px solid var(--border-color); border-radius: 12px;">
+            <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+              <div class="card-title-group">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <span style="font-size: 1.15rem; font-weight: 700;">🧠 Smart-Routing Live Inspector &amp; Simulator</span>
+                  <span class="badge badge-primary" style="font-size: 0.7rem; font-weight: 700;">Real-Time Tracing</span>
+                </div>
+                <p class="card-desc">Quan sát trực tiếp luồng phân tích độ phức tạp, điểm số logic và chuỗi ưu tiên model của từng request gửi đến.</p>
+              </div>
+              <div class="card-actions" style="display: flex; gap: 8px; align-items: center;">
+                <button class="btn btn-sm" onclick="fetchSmartRoutingTraces()" title="Làm mới lịch sử trace">🔄 Làm mới</button>
+                <button class="btn btn-sm btn-ghost" onclick="clearSmartRoutingTraces()" title="Xóa lịch sử trace">🗑️ Xóa logs</button>
+              </div>
+            </div>
+
+            <!-- SIMULATOR SANDBOX -->
+            <div style="background: var(--bg-subtle, rgba(0,0,0,0.02)); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 14px 16px; margin-bottom: 20px;">
+              <div style="font-size: 0.82rem; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
+                <span>🧪 Sandbox Thử Nghiệm Phân Tuyến</span>
+                <span style="font-size: 0.72rem; font-weight: normal; color: var(--text-muted);">(Nhập câu hỏi hoặc đoạn code mẫu để xem SmartRouter chấm điểm mà không tốn token thật)</span>
+              </div>
+              <div style="display: flex; gap: 10px; flex-direction: column;">
+                <textarea id="smart-simulate-input" class="input-control" rows="2" style="font-family: var(--font-mono); font-size: 0.82rem; resize: vertical;" placeholder="Ví dụ: Phân tích nguyên nhân memory leak trong hàm sau và lên kế hoạch refactor..."></textarea>
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                  <div style="display: flex; gap: 8px; align-items: center;">
+                    <label style="font-size: 0.76rem; color: var(--text-muted);">Combo thử nghiệm:</label>
+                    <select id="smart-simulate-combo-select" class="input-control input-sm" style="min-width: 160px;">
+                      <option value="">(Tất cả Models)</option>
+                    </select>
+                    <label style="font-size: 0.76rem; color: var(--text-muted); display: flex; align-items: center; gap: 4px; cursor: pointer;">
+                      <input type="checkbox" id="smart-simulate-tools" checked /> Kèm giả lập Tools
+                    </label>
+                  </div>
+                  <button class="btn btn-primary btn-sm" onclick="runSmartRoutingSimulation()">⚡ Kiểm Tra Phân Tuyến</button>
+                </div>
+              </div>
+
+              <!-- SIMULATOR RESULT BOX -->
+              <div id="smart-simulate-result" style="display: none; margin-top: 14px; padding: 12px; background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 6px;">
+                <!-- Dynamically populated by JS -->
+              </div>
+            </div>
+
+            <!-- ANIMATED SMART-ROUTING TOPOLOGY STAGE -->
+            <div style="margin-bottom: 22px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <h3 style="font-size: 0.88rem; font-weight: 700; display: flex; align-items: center; gap: 6px;">
+                  <span>⚡ Sơ Đồ Chuyển Động Định Tuyến Model (Dynamic Routing Topology)</span>
+                  <span id="smart-topo-active-badge" class="badge badge-primary" style="font-size: 0.68rem;">Live Auto-Route</span>
+                </h3>
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Tia laser quang học mô phỏng luồng chuyển mạch thời gian thực</span>
+              </div>
+
+              <div class="smart-topo-stage" id="smart-topo-stage-container">
+                <!-- Cột 1: Client / IDE caller -->
+                <div class="smart-topo-client-col">
+                  <div style="font-size: 0.72rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 2px;">1. Client / IDE Gọi Đến</div>
+                  <div class="smart-node-card active-target" id="smart-caller-card">
+                    <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                      <span style="font-size: 1.25rem; flex-shrink: 0;">💻</span>
+                      <div style="min-width: 0;">
+                        <div style="font-size: 0.82rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" id="smart-caller-name">Coding Assistant</div>
+                        <div style="font-size: 0.68rem; color: var(--text-muted); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" id="smart-caller-endpoint">/v1/chat/completions</div>
+                      </div>
+                    </div>
+                    <span class="badge badge-success" style="font-size: 0.62rem; padding: 2px 6px; font-weight: 700; flex-shrink: 0;">ACTIVE</span>
+                    <div class="smart-pin-socket pin-right active" id="smart-caller-pin"></div>
+                  </div>
+
+                  <div class="smart-node-card" style="opacity: 0.85;">
+                    <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                      <span style="font-size: 1.25rem; flex-shrink: 0;">🎯</span>
+                      <div style="min-width: 0;">
+                        <div style="font-size: 0.78rem; font-weight: 600;">Chiến Lược Định Tuyến</div>
+                        <div style="font-size: 0.7rem; color: var(--brand-text); font-weight: 700; font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" id="smart-topo-combo-name">AI (Smart-Routing)</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cáp quang 1: Client -> Engine -->
+                <div class="smart-topo-cables-wrap" id="smart-topo-cables-left-wrap">
+                  <svg class="smart-topo-svg-cables" id="smart-svg-cable-left" aria-hidden="true">
+                    <g id="smart-svg-left-paths-group"></g>
+                  </svg>
+                </div>
+
+                <!-- Cột 2: Smart Routing Core Engine -->
+                <div class="smart-topo-hub-col" id="smart-topo-hub-box">
+                  <div class="smart-pin-socket pin-left active" id="smart-hub-pin-left"></div>
+                  <div class="hub-orb" style="background: linear-gradient(135deg, #14d4b6 0%, #38bdf8 100%); width: 52px; height: 52px; border-radius: 16px; box-shadow: 0 0 20px rgba(20, 212, 182, 0.45);">
+                    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <circle cx="12" cy="12" r="3" />
+                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                    </svg>
+                  </div>
+                  <div style="font-size: 0.84rem; font-weight: 800; margin-top: 8px; letter-spacing: 0.05em; color: var(--text-primary);">SMART ROUTER</div>
+                  <div id="smart-topo-decision-badge" class="badge badge-success" style="margin-top: 5px; font-size: 0.72rem; font-weight: 700; padding: 3px 8px;">⚡ Flash Tier (0đ)</div>
+                  <div style="font-size: 0.7rem; color: var(--text-muted); text-align: center; margin-top: 6px; line-height: 1.35; max-width: 200px;" id="smart-topo-reason-summary">
+                    Tác vụ nhanh / điều phối cơ bản
+                  </div>
+                  <div class="smart-pin-socket pin-right active" id="smart-hub-pin-right"></div>
+                </div>
+
+                <!-- Cáp quang 2: Engine -> Models (Multi Laser Paths) -->
+                <div class="smart-topo-cables-wrap" id="smart-topo-cables-right-wrap">
+                  <svg class="smart-topo-svg-cables" id="smart-svg-cables-right" aria-hidden="true">
+                    <g id="smart-svg-paths-group"></g>
+                  </svg>
+                </div>
+
+                <!-- Cột 3: Models Target Pool -->
+                <div class="smart-topo-models-col" id="smart-topo-models-list">
+                  <div style="font-size: 0.72rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 2px;">2. Phân Tuyến Model</div>
+                  <!-- Dynamically populated by renderSmartRoutingTopology() -->
+                </div>
+              </div>
+            </div>
+
+            <!-- LIVE ROUTING TRACE FEED -->
+            <div>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                <h3 style="font-size: 0.88rem; font-weight: 700; display: flex; align-items: center; gap: 6px;">
+                  <span>📋 Nhật Ký Luồng Xử Lý Thực Tế (Live Requests)</span>
+                  <span id="smart-trace-count-badge" class="badge badge-neutral" style="font-size: 0.68rem;">0 request</span>
+                </h3>
+                <span style="font-size: 0.72rem; color: var(--text-muted);">Tự động ghi nhận khi coding assistant hoặc Cursor gọi /v1/chat/completions</span>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 130px;">Thời Gian</th>
+                      <th style="width: 110px;">Combo</th>
+                      <th style="width: 130px;">Độ Phức Tạp</th>
+                      <th>Lý Do Phân Luồng</th>
+                      <th style="width: 170px;">Model Được Chọn</th>
+                      <th style="width: 90px;">Độ Trễ</th>
+                      <th style="width: 90px;">Trạng Thái</th>
+                    </tr>
+                  </thead>
+                  <tbody id="smart-traces-table-body">
+                    <tr><td colspan="7" class="table-empty">Chưa có luồng Smart-Routing nào được ghi nhận. Hãy gửi yêu cầu qua OpenAI Gateway để xem trace.</td></tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </section>
@@ -1391,13 +1550,27 @@ coding-agent --model gemini-3.8-flash</pre>
       </div>
 
       <div class="field-group" style="margin-bottom: 20px;">
-        <label class="field-label" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; color: var(--text-main);">Danh Sách Models (Phân cách bằng dấu phẩy)</label>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+          <label class="field-label" style="font-weight: 600; font-size: 0.85rem; color: var(--text-main); margin-bottom: 0;">Danh Sách Models (Phân cách bằng dấu phẩy)</label>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="fetchModelsForCurrentModal()" style="font-size: 0.76rem; padding: 2px 8px; color: var(--brand);" title="Tự động gọi endpoint /models để lấy danh sách model thực tế">
+            🔄 Nạp Models Tự Động
+          </button>
+        </div>
         <input type="text" id="modal-provider-models" class="input-control" placeholder="deepseek-chat, deepseek-coder" style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-color); padding: 0 12px; font-size: 0.88rem;" />
+        <div id="modal-provider-models-hint" style="font-size: 0.74rem; color: var(--text-muted); margin-top: 4px;"></div>
       </div>
 
-      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 16px;">
-        <button class="btn btn-secondary" onclick="closeProviderModal()" style="padding: 8px 18px; border-radius: 8px;">Hủy Bỏ</button>
-        <button class="btn btn-primary" onclick="saveProviderFromModal()" style="padding: 8px 20px; border-radius: 8px;">Lưu Cấu Hình</button>
+      <!-- Test Connection Feedback Box -->
+      <div id="modal-provider-test-result" style="display: none; padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.82rem; line-height: 1.4;"></div>
+
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 16px;">
+        <button type="button" class="btn btn-secondary" id="btn-test-provider-modal" onclick="testProviderFromModal()" style="padding: 8px 16px; border-radius: 8px; display: flex; align-items: center; gap: 6px;">
+          🧪 Kiểm Tra Kết Nối
+        </button>
+        <div style="display: flex; gap: 8px;">
+          <button class="btn btn-secondary" onclick="closeProviderModal()" style="padding: 8px 18px; border-radius: 8px;">Hủy Bỏ</button>
+          <button class="btn btn-primary" onclick="saveProviderFromModal()" style="padding: 8px 20px; border-radius: 8px;">Lưu Cấu Hình</button>
+        </div>
       </div>
     </div>
   </div>
