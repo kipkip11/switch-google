@@ -1820,6 +1820,16 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       const status = mitm.getStatus();
       const dnsEnabled = DnsManager.isEnabled();
       const targetMitmPort = (status.port && status.port !== 443) ? status.port : 8443;
+      const isWin = process.platform === 'win32';
+      const winOneClickAdminCmd = isWin
+        ? `powershell -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit', '-Command', \\\"${[
+            DnsManager.getEnableCommand().replace(/"/g, '`"'),
+            CertManager.getTrustCommand().replace(/"/g, '`"'),
+            targetMitmPort !== 443 ? `netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport=${targetMitmPort} connectaddress=127.0.0.1` : '',
+            'Write-Host \\`"Hoan tat kich hoat Direct Link cho Windows!\\`" -ForegroundColor Green'
+          ].filter(Boolean).join('; ')}\\\""`
+        : '';
+
       res.json({
         running: status.running,
         port: status.port,
@@ -1827,6 +1837,8 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         needsPortForward: status.port !== 443,
         certTrusted: status.certTrusted,
         dnsEnabled,
+        platform: process.platform,
+        winOneClickAdminCmd,
         trustCommand: CertManager.getTrustCommand(),
         enableDnsCommand: DnsManager.getEnableCommand(),
         disableDnsCommand: DnsManager.getDisableCommand(),

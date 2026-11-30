@@ -106,8 +106,8 @@ class MitmServer {
             return new Promise((resolve, reject) => {
                 const onError = (err) => {
                     this.server.removeListener('listening', onListening);
-                    if (err.code === 'EACCES' && listenPort === 443) {
-                        console.warn(`[MitmServer] Cổng 443 yêu cầu quyền root/sudo (EACCES). Tự động fallback sang cổng 8443...`);
+                    if ((err.code === 'EACCES' || err.code === 'EADDRINUSE') && listenPort === 443) {
+                        console.warn(`[MitmServer] Cổng 443 không khả dụng (${err.code}). Tự động fallback sang cổng 8443...`);
                         this.port = 8443;
                         tryListen(8443).then(resolve).catch(reject);
                         return;

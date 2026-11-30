@@ -37,7 +37,7 @@ exports.CertManager = void 0;
 const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
 const os = __importStar(require("os"));
-const child_process_1 = require("child_process");
+const forge = __importStar(require("node-forge"));
 class CertManager {
     static mitmDir = path.join(os.homedir(), '.config', 'switch-google', 'mitm');
     static caKeyPath = path.join(CertManager.mitmDir, 'rootCA.key');
@@ -58,18 +58,19 @@ class CertManager {
         // để tương thích tuyệt đối với Go crypto/x509 trên Antigravity IDE
         if (!needGenerateCA) {
             try {
-                const certText = (0, child_process_1.execSync)(`openssl x509 -text -noout -in "${this.caCertPath}"`, {
-                    encoding: 'utf8',
-                    stdio: ['pipe', 'pipe', 'ignore']
-                });
-                if (!certText.includes('CA:TRUE') || !certText.includes('Certificate Sign')) {
-                    console.warn('[CertManager] Phát hiện Root CA cũ là X509v1 hoặc thiếu basicConstraints CA:TRUE. Đang tự động tái tạo chuẩn X509v3...');
+                const certPem = fs.readFileSync(this.caCertPath, 'utf8');
+                const cert = forge.pki.certificateFromPem(certPem);
+                const bc = cert.getExtension('basicConstraints');
+                const ku = cert.getExtension('keyUsage');
+                const isCa = bc && (bc.cA === true || bc.value?.indexOf('CA:TRUE') !== -1);
+                const canSign = ku && (ku.keyCertSign === true || ku.value?.indexOf('Certificate Sign') !== -1);
+                if (!isCa || !canSign) {
+                    console.warn('[CertManager] Phát hiện Root CA cũ không đạt chuẩn CA:TRUE hoặc thiếu keyCertSign. Đang tự động tái tạo...');
                     needGenerateCA = true;
                     if (fs.existsSync(this.caKeyPath))
                         fs.unlinkSync(this.caKeyPath);
                     if (fs.existsSync(this.caCertPath))
                         fs.unlinkSync(this.caCertPath);
-                    // Xóa bỏ các domain cert cũ đã ký bởi CA cũ để đảm bảo tính nhất quán chuỗi chứng chỉ
                     if (fs.existsSync(this.certsDir)) {
                         fs.rmSync(this.certsDir, { recursive: true, force: true });
                         fs.mkdirSync(this.certsDir, { recursive: true, mode: 0o700 });
@@ -81,36 +82,31 @@ class CertManager {
             }
         }
         if (needGenerateCA) {
-            const caCnfPath = path.join(this.mitmDir, 'rootCA.cnf');
-            const caCnfContent = `
-[ req ]
-distinguished_name = req_dn
-x509_extensions = v3_ca
-prompt = no
-
-[ req_dn ]
-CN = Switch Google Root CA
-O = SwitchGoogle
-OU = LocalProxy
-
-[ v3_ca ]
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always,issuer
-basicConstraints = critical, CA:true
-keyUsage = critical, digitalSignature, cRLSign, keyCertSign
-`;
-            fs.writeFileSync(caCnfPath, caCnfContent);
-            try {
-                // Sinh Root CA chuẩn X509v3 với CA:TRUE và keyCertSign (chuẩn RFC 5280)
-                (0, child_process_1.execSync)(`openssl req -x509 -new -newkey rsa:2048 -nodes -keyout "${this.caKeyPath}" -out "${this.caCertPath}" -days 3650 -config "${caCnfPath}" -extensions v3_ca`, { stdio: 'pipe' });
-                fs.chmodSync(this.caKeyPath, 0o600);
-                fs.chmodSync(this.caCertPath, 0o644);
-            }
-            finally {
-                if (fs.existsSync(caCnfPath)) {
-                    fs.unlinkSync(caCnfPath);
-                }
-            }
+            const pki = forge.pki;
+            const keys = pki.rsa.generateKeyPair(2048);
+            const cert = pki.createCertificate();
+            cert.publicKey = keys.publicKey;
+            cert.serialNumber = '01' + forge.util.bytesToHex(forge.random.getBytesSync(16));
+            cert.validity.notBefore = new Date();
+            cert.validity.notAfter = new Date();
+            cert.validity.notAfter.setFullYear(cert.validity.notBefore.getFullYear() + 10);
+            const attrs = [
+                { name: 'commonName', value: 'Switch Google Root CA' },
+                { name: 'organizationName', value: 'SwitchGoogle' },
+                { shortName: 'OU', value: 'LocalProxy' }
+            ];
+            cert.setSubject(attrs);
+            cert.setIssuer(attrs);
+            cert.setExtensions([
+                { name: 'basicConstraints', cA: true, critical: true },
+                { name: 'keyUsage', keyCertSign: true, cRLSign: true, digitalSignature: true, critical: true },
+                { name: 'subjectKeyIdentifier' }
+            ]);
+            cert.sign(keys.privateKey, forge.md.sha256.create());
+            const pemCert = pki.certificateToPem(cert);
+            const pemKey = pki.privateKeyToPem(keys.privateKey);
+            fs.writeFileSync(this.caKeyPath, pemKey, { encoding: 'utf8', mode: 0o600 });
+            fs.writeFileSync(this.caCertPath, pemCert, { encoding: 'utf8', mode: 0o644 });
         }
         return {
             key: fs.readFileSync(this.caKeyPath),
@@ -118,42 +114,49 @@ keyUsage = critical, digitalSignature, cRLSign, keyCertSign
         };
     }
     static getCertForDomain(domain) {
-        this.ensureRootCA();
+        const root = this.ensureRootCA();
         const domainKey = path.join(this.certsDir, `${domain}.key`);
         const domainCert = path.join(this.certsDir, `${domain}.crt`);
-        const domainCsr = path.join(this.certsDir, `${domain}.csr`);
-        const domainExt = path.join(this.certsDir, `${domain}.ext`);
         if (fs.existsSync(domainKey) && fs.existsSync(domainCert)) {
             return {
                 key: fs.readFileSync(domainKey),
                 cert: fs.readFileSync(domainCert)
             };
         }
-        // Tạo SAN config cho OpenSSL
-        const extContent = `
-authorityKeyIdentifier=keyid,issuer
-basicConstraints=CA:FALSE
-keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
-subjectAltName = @alt_names
-
-[alt_names]
-DNS.1 = ${domain}
-DNS.2 = *.${domain}
-DNS.3 = localhost
-IP.1 = 127.0.0.1
-`;
-        fs.writeFileSync(domainExt, extContent);
-        // Sinh cert domain
-        (0, child_process_1.execSync)(`openssl req -new -nodes -newkey rsa:2048 -keyout "${domainKey}" -out "${domainCsr}" -subj "/CN=${domain}/O=SwitchGoogle"`, { stdio: 'pipe' });
-        (0, child_process_1.execSync)(`openssl x509 -req -in "${domainCsr}" -CA "${this.caCertPath}" -CAkey "${this.caKeyPath}" -CAcreateserial -out "${domainCert}" -days 825 -extfile "${domainExt}"`, { stdio: 'pipe' });
-        // Clean up temporary files
-        try {
-            if (fs.existsSync(domainCsr))
-                fs.unlinkSync(domainCsr);
-            if (fs.existsSync(domainExt))
-                fs.unlinkSync(domainExt);
-        }
-        catch { }
+        const pki = forge.pki;
+        const caCert = pki.certificateFromPem(root.cert.toString('utf8'));
+        const caKey = pki.privateKeyFromPem(root.key.toString('utf8'));
+        const keys = pki.rsa.generateKeyPair(2048);
+        const cert = pki.createCertificate();
+        cert.publicKey = keys.publicKey;
+        cert.serialNumber = '02' + forge.util.bytesToHex(forge.random.getBytesSync(16));
+        cert.validity.notBefore = new Date();
+        cert.validity.notAfter = new Date();
+        cert.validity.notAfter.setDate(cert.validity.notBefore.getDate() + 825);
+        const domainAttrs = [
+            { name: 'commonName', value: domain },
+            { name: 'organizationName', value: 'SwitchGoogle' }
+        ];
+        cert.setSubject(domainAttrs);
+        cert.setIssuer(caCert.subject.attributes);
+        cert.setExtensions([
+            { name: 'basicConstraints', cA: false },
+            { name: 'keyUsage', digitalSignature: true, keyEncipherment: true, dataEncipherment: true },
+            {
+                name: 'subjectAltName',
+                altNames: [
+                    { type: 2, value: domain },
+                    { type: 2, value: `*.${domain}` },
+                    { type: 2, value: 'localhost' },
+                    { type: 7, ip: '127.0.0.1' }
+                ]
+            }
+        ]);
+        cert.sign(caKey, forge.md.sha256.create());
+        const pemCert = pki.certificateToPem(cert);
+        const pemKey = pki.privateKeyToPem(keys.privateKey);
+        fs.writeFileSync(domainKey, pemKey, { encoding: 'utf8', mode: 0o600 });
+        fs.writeFileSync(domainCert, pemCert, { encoding: 'utf8', mode: 0o644 });
         return {
             key: fs.readFileSync(domainKey),
             cert: fs.readFileSync(domainCert)
@@ -162,7 +165,8 @@ IP.1 = 127.0.0.1
     static isCertTrusted() {
         if (process.platform === 'darwin') {
             try {
-                const out = (0, child_process_1.execSync)(`security dump-trust-settings -d 2>/dev/null || true`, { encoding: 'utf8' });
+                const { execSync } = require('child_process');
+                const out = execSync(`security dump-trust-settings -d 2>/dev/null || true`, { encoding: 'utf8' });
                 return out.includes('Switch Google Root CA');
             }
             catch {
@@ -179,6 +183,7 @@ IP.1 = 127.0.0.1
         if (platform === 'linux') {
             return `sudo cp "${this.caCertPath}" /usr/local/share/ca-certificates/switch-google.crt && sudo update-ca-certificates`;
         }
+        // Windows: Sử dụng certutil (yêu cầu quyền Admin)
         return `certutil -addstore -f "ROOT" "${this.caCertPath}"`;
     }
 }

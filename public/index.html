@@ -1060,6 +1060,13 @@
             </div>
 
             <div class="mitm-commands">
+              <div class="command-row" id="win-oneclick-row" style="display: none; background: rgba(37, 99, 235, 0.08); border-left: 3px solid var(--primary);">
+                <div>
+                  <span style="font-weight: 600; color: var(--primary);">Kích hoạt 1-Click cho Windows (Run as Admin)</span>
+                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Tự động cấu hình Hosts + Cài SSL Root CA + Portproxy chỉ với 1 lệnh PowerShell</small>
+                </div>
+                <button class="btn btn-primary btn-sm" onclick="copyWinOneClickCommand()">Copy lệnh Windows 1-Click</button>
+              </div>
               <div class="command-row">
                 <span>1. Lệnh tin cậy chứng chỉ Root CA nội bộ (chạy 1 lần)</span>
                 <button class="btn btn-sm" onclick="copyTrustCommand()">Copy lệnh SSL</button>

@@ -661,11 +661,17 @@
           portBadge.style.display = 'none';
         }
       }
+
+      const winRow = document.getElementById('win-oneclick-row');
+      if (winRow) {
+        winRow.style.display = info.platform === 'win32' ? 'flex' : 'none';
+      }
     } catch (_) { }
   };
 
   window.toggleMitmDirectLink = async function () {
-    const willEnable = !window.SG.mitmInfo.running;
+    const isCurrentlyRunning = !!(window.SG.mitmInfo && window.SG.mitmInfo.running);
+    const willEnable = !isCurrentlyRunning;
     try {
       const res = await fetch('/api/mitm/toggle', {
         method: 'POST',
@@ -675,12 +681,12 @@
       const data = await res.json();
       if (data.success) {
         window.SG.toast(willEnable ? 'Đã kích hoạt Antigravity Direct Link' : 'Đã dừng Direct Link');
-        window.checkMitmStatus();
+        await window.checkMitmStatus();
       } else {
         window.SG.toast(data.error || 'Không thể đổi trạng thái Direct Link', 'error');
       }
-    } catch (_) {
-      window.SG.toast('Lỗi kết nối máy chủ', 'error');
+    } catch (err) {
+      window.SG.toast('Lỗi kết nối máy chủ: ' + (err.message || err), 'error');
     }
   };
 
@@ -709,6 +715,15 @@
     const defaultCmd = 'sudo pfctl -a com.apple/switchgoogle -F all';
     const cmd = window.SG.mitmInfo.disablePortForwardCommand || defaultCmd;
     window.SG.copyText(cmd, 'Đã sao chép lệnh hủy Port Forwarding');
+  };
+
+  window.copyWinOneClickCommand = function () {
+    const cmd = (window.SG.mitmInfo && window.SG.mitmInfo.winOneClickAdminCmd) || '';
+    if (cmd) {
+      window.SG.copyText(cmd, 'Đã sao chép lệnh PowerShell kích hoạt 1-Click cho Windows');
+    } else {
+      window.SG.toast('Chỉ khả dụng trên hệ điều hành Windows', 'warning');
+    }
   };
 
   /* ========================================================================
