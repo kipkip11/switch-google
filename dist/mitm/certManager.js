@@ -170,9 +170,24 @@ class CertManager {
                     return false;
                 const currentSha = execSync(`openssl x509 -in "${this.caCertPath}" -noout -fingerprint -sha256 2>/dev/null || true`, { encoding: 'utf8' }).trim();
                 const sysCerts = execSync(`security find-certificate -a -c "Switch Google Root CA" -p /Library/Keychains/System.keychain 2>/dev/null || true`, { encoding: 'utf8' });
-                if (!sysCerts)
+                if (!sysCerts || !sysCerts.includes('BEGIN CERTIFICATE'))
                     return false;
-                return sysCerts.includes('BEGIN CERTIFICATE') && execSync(`security verify-cert -c "${this.caCertPath}" -p ssl 2>&1 || true`, { encoding: 'utf8' }).includes('...certificate verification successful');
+                // Check fingerprint match between current caCert and system keychain certs
+                const matchesFingerprint = sysCerts.split('-----END CERTIFICATE-----').some((block) => {
+                    if (!block.includes('-----BEGIN CERTIFICATE-----'))
+                        return false;
+                    try {
+                        const certText = `${block.trim()}\n-----END CERTIFICATE-----`;
+                        const fp = execSync(`echo "${certText}" | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true`, { encoding: 'utf8' }).trim();
+                        return fp && fp === currentSha;
+                    }
+                    catch {
+                        return false;
+                    }
+                });
+                if (!matchesFingerprint)
+                    return false;
+                return execSync(`security verify-cert -c "${this.caCertPath}" -p ssl 2>&1 || true`, { encoding: 'utf8' }).includes('...certificate verification successful');
             }
             catch {
                 return false;
