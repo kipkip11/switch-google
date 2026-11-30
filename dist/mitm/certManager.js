@@ -166,8 +166,13 @@ class CertManager {
         if (process.platform === 'darwin') {
             try {
                 const { execSync } = require('child_process');
-                const out = execSync(`security dump-trust-settings -d 2>/dev/null || true`, { encoding: 'utf8' });
-                return out.includes('Switch Google Root CA');
+                if (!fs.existsSync(this.caCertPath))
+                    return false;
+                const currentSha = execSync(`openssl x509 -in "${this.caCertPath}" -noout -fingerprint -sha256 2>/dev/null || true`, { encoding: 'utf8' }).trim();
+                const sysCerts = execSync(`security find-certificate -a -c "Switch Google Root CA" -p /Library/Keychains/System.keychain 2>/dev/null || true`, { encoding: 'utf8' });
+                if (!sysCerts)
+                    return false;
+                return sysCerts.includes('BEGIN CERTIFICATE') && execSync(`security verify-cert -c "${this.caCertPath}" -p ssl 2>&1 || true`, { encoding: 'utf8' }).includes('...certificate verification successful');
             }
             catch {
                 return false;
