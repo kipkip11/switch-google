@@ -862,6 +862,44 @@
   animation: cableFlow 0.55s linear infinite;
 }
 
+/* Photon Data Packets (Hạt photon chuyển động bay dọc đường cáp) */
+.smart-data-packet {
+  fill: #ffffff;
+  filter: drop-shadow(0 0 5px #38bdf8) drop-shadow(0 0 10px #14d4b6);
+}
+
+.smart-pulse-wave {
+  animation: smartPulseRadar 1.8s ease-out infinite;
+}
+
+@keyframes smartPulseRadar {
+  0% {
+    r: 4;
+    opacity: 0.9;
+    stroke-width: 2.5;
+  }
+  100% {
+    r: 16;
+    opacity: 0;
+    stroke-width: 0.5;
+  }
+}
+
+.smart-cable-laser-pulse {
+  animation: smartCableGlow 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes smartCableGlow {
+  0% {
+    stroke-opacity: 0.7;
+    filter: drop-shadow(0 0 2px rgba(20, 212, 182, 0.4));
+  }
+  100% {
+    stroke-opacity: 1;
+    filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.95)) drop-shadow(0 0 14px rgba(20, 212, 182, 0.7));
+  }
+}
+
 .smart-cable-dim {
   fill: none;
   stroke: var(--cable-idle);
@@ -1225,7 +1263,7 @@
   font-family: var(--font-mono);
   font-size: 0.65rem;
   font-weight: 800;
-  background: var(--bg-card);
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   padding: 2px 5px;
   border-radius: 4px;
@@ -1626,6 +1664,188 @@
 .setting-desc {
   font-size: 0.76rem;
   color: var(--text-muted);
+}
+
+/* ==========================================================================
+   MULTI-PROVIDERS UI & INTERACTIVE INSPECTOR (UniFi OS Studio)
+   ========================================================================== */
+
+.providers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 18px;
+}
+
+.provider-card {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.provider-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--brand-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+
+.provider-card--enabled {
+  border-color: var(--brand-border);
+  border-left: 4px solid var(--brand);
+}
+
+.provider-card--selected {
+  border-color: var(--brand) !important;
+  box-shadow: var(--brand-glow), 0 8px 28px rgba(0, 0, 0, 0.28) !important;
+}
+
+.provider-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.provider-card-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.provider-card-logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: rgba(20, 212, 182, 0.08);
+  color: var(--brand);
+  border: 1px solid var(--brand-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1.2rem;
+  flex-shrink: 0;
+}
+
+.provider-card-title {
+  font-weight: 600;
+  font-size: 1.05rem;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.provider-endpoint-box {
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  font-size: 0.82rem;
+}
+
+.provider-endpoint-url {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  word-break: break-all;
+  font-size: 0.78rem;
+  margin-top: 3px;
+}
+
+.provider-models-box {
+  margin-bottom: 16px;
+}
+
+.provider-models-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.provider-model-chip {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.76rem;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.provider-card-footer {
+  display: flex;
+  gap: 8px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+  margin-top: 8px;
+}
+
+/* Dedicated Inspector Panel */
+.provider-inspector {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--brand-border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25), var(--brand-glow);
+  padding: 22px 24px;
+  margin-bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  animation: fadeIn 0.2s ease;
+}
+
+.provider-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.provider-chip-interactive {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+}
+
+.provider-chip-interactive:hover {
+  border-color: var(--brand);
+}
+
+.provider-chip-remove {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  font-weight: bold;
+  line-height: 1;
+}
+
+.provider-chip-remove:hover {
+  color: var(--status-err);
 }
 
 /* ==========================================================================

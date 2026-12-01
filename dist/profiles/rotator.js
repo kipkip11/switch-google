@@ -483,6 +483,7 @@ class AccountRotator {
         const maxAttempts = Math.max(1, validAvailable.length);
         const triedAccounts = [];
         let lastError = null;
+        let notFoundCount = 0;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             let creds;
             try {
@@ -517,10 +518,22 @@ class AccountRotator {
                 if (err.status === 400 && (errMsg.includes('invalid_request') || errMsg.includes('INVALID_ARGUMENT'))) {
                     throw err;
                 }
-                // Nếu lỗi HTTP 404 (Requested entity was not found -> Model không tồn tại trên Google CloudCode),
-                // quăng lỗi ra ngay để vòng lặp bên ngoài chuyển sang model tiếp theo ngay lập tức, KHÔNG phạt cooldown tài khoản!
+                // Nếu lỗi HTTP 404 (Requested entity was not found):
+                // Có thể do tài khoản cụ thể chưa được onboard/hỗ trợ trên project CloudCode, HOẶC do model không tồn tại.
+                // Do đó chỉ ngắt sớm sang model tiếp theo khi có >= 2 tài khoản khác nhau cùng báo 404;
+                // ở tài khoản đầu tiên gặp 404, đặt cooldown ngắn (đồng thời giải phóng currentTurnAccount) và thử sang tài khoản kế tiếp.
                 if (err.status === 404 || errMsg.includes('Requested entity was not found')) {
-                    throw err;
+                    notFoundCount += 1;
+                    if (this.currentTurnAccount === creds.profile) {
+                        this.currentTurnAccount = null;
+                        this.currentTurnRequests = 0;
+                        this.currentTurnTokens = 0;
+                    }
+                    if (notFoundCount >= 2 || attempt >= maxAttempts - 1) {
+                        throw err;
+                    }
+                    this.markCooldown(creds.profile, 120);
+                    continue;
                 }
                 // Nếu tài khoản web_session bị lỗi HTTP 302 Cookie hết hạn, phạt cooldown dài 30 phút để không làm chậm các request sau
                 if (errMsg.includes('HTTP 302') || errMsg.includes('kiểm tra lại Cookie')) {

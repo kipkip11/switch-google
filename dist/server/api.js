@@ -1792,8 +1792,16 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     dnsManager_1.DnsManager.registerExitRollback();
     app.get('/api/mitm/status', (req, res) => {
         try {
+            try {
+                certManager_1.CertManager.ensureCombinedCaBundle();
+                certManager_1.CertManager.injectAntigravityIdeSettings();
+                certManager_1.CertManager.syncSystemSslCertPem();
+                manager.exportActiveSessionToAntigravityKeychain();
+            }
+            catch (_) { }
             const status = mitm.getStatus();
             const dnsEnabled = dnsManager_1.DnsManager.isEnabled();
+            const certSyncInfo = certManager_1.CertManager.checkKeychainSyncStatus();
             const targetMitmPort = (status.port && status.port !== 443) ? status.port : 8443;
             const isWin = process.platform === 'win32';
             const winOneClickAdminCmd = isWin
@@ -1810,7 +1818,14 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
                 isFallback: status.isFallback,
                 needsPortForward: status.port !== 443,
                 certTrusted: status.certTrusted,
+                certSynced: certSyncInfo.synced,
+                certMismatch: !certSyncInfo.synced,
+                diskFingerprint: certSyncInfo.diskFingerprint,
+                keychainFingerprint: certSyncInfo.keychainFingerprint,
                 dnsEnabled,
+                directLinkModel: status.directLinkModel,
+                effectiveModel: status.effectiveModel,
+                allowedModels: mitmServer_1.ALLOWED_DIRECT_LINK_MODELS,
                 platform: process.platform,
                 winOneClickAdminCmd,
                 trustCommand: certManager_1.CertManager.getTrustCommand(),
@@ -1824,11 +1839,59 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             res.status(500).json({ error: err.message });
         }
     });
+    app.get('/api/mitm/model', (req, res) => {
+        try {
+            res.json({
+                directLinkModel: mitm.getDirectLinkModel(),
+                effectiveModel: mitm.getEffectiveDirectLinkModel(),
+                allowedModels: mitmServer_1.ALLOWED_DIRECT_LINK_MODELS
+            });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    app.post('/api/mitm/model', (req, res) => {
+        try {
+            const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+            if (!rawModel) {
+                return res.status(400).json({ error: 'Thiếu tham số model' });
+            }
+            const savedModel = mitm.setDirectLinkModel(rawModel);
+            res.json({
+                success: true,
+                directLinkModel: savedModel,
+                effectiveModel: mitm.getEffectiveDirectLinkModel()
+            });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    app.post('/api/mitm/cert/sync', (req, res) => {
+        try {
+            const result = certManager_1.CertManager.syncRootCAToKeychain();
+            try {
+                manager.exportActiveSessionToAntigravityKeychain();
+            }
+            catch (_) { }
+            res.json(result);
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
     app.post('/api/mitm/toggle', async (req, res) => {
         try {
             const { enabled, port: mitmPort = 443 } = req.body;
             if (enabled) {
                 await mitm.start(mitmPort);
+                try {
+                    certManager_1.CertManager.syncSystemSslCertPem();
+                    certManager_1.CertManager.injectAntigravityIdeSettings();
+                    manager.exportActiveSessionToAntigravityKeychain();
+                }
+                catch (_) { }
             }
             else {
                 await mitm.stop();

@@ -9,12 +9,105 @@ import { ModelFallbackManager, normalizeDisplayModel, resolveUpstreamModel } fro
 import { SmartRouter } from '../services/smartRouter';
 import { usageTracker } from '../usage/tracker';
 
+export const MANAGEMENT_ENDPOINTS = [
+  '/v1internal:loadCodeAssist',
+  '/v1internal:fetchUserInfo',
+  '/v1internal:fetchAvailableModels',
+  '/v1internal:listExperiments',
+  '/v1internal:retrieveUserQuota',
+  '/v1internal:recordFeedback'
+];
+
+export const ALLOWED_DIRECT_LINK_MODELS = [
+  'ide-default',
+  'smart-routing',
+  'gemini-3.8-flash-high',
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-4-argon-high',
+  'gemini-4-argon',
+  'gemini-3.8-pro',
+  'claude-sonnet-5-5-high',
+  'claude-3-7-sonnet',
+  'claude-3-5-sonnet'
+];
+
+/**
+ * Kiểm tra xem model có phải là model native hợp lệ trên Google CloudCode (cloudcode-pa.googleapis.com) hay không.
+ * Lọc bỏ 100% các model bên thứ 3 (OpenRouter, Baidu Ernie, DeepSeek, OpenAI GPT, Qwen, Llama, Mistral...).
+ */
+export function isCloudCodeNativeModel(model: string): boolean {
+  if (!model || typeof model !== 'string') return false;
+  const m = model.trim().toLowerCase();
+  if (!m) return false;
+  if (
+    m.includes('/') ||
+    m.includes(':free') ||
+    m.includes('deepseek') ||
+    m.includes('ernie') ||
+    m.includes('baidu') ||
+    m.includes('openrouter') ||
+    m.includes('gpt-') ||
+    m.startsWith('o1') ||
+    m.startsWith('o3') ||
+    m.includes('qwen') ||
+    m.includes('llama') ||
+    m.includes('mistral') ||
+    m.includes('grok')
+  ) {
+    return false;
+  }
+  return m.startsWith('gemini-') || m.startsWith('claude-') || m === 'flash' || m === 'argon';
+}
+
+export function formatGoogleRpcError(statusCode: number, message: string, statusText?: string): string {
+  const defaultStatusMap: Record<number, string> = {
+    400: 'INVALID_ARGUMENT',
+    401: 'UNAUTHENTICATED',
+    403: 'PERMISSION_DENIED',
+    404: 'NOT_FOUND',
+    429: 'RESOURCE_EXHAUSTED',
+    500: 'INTERNAL',
+    502: 'UNAVAILABLE',
+    503: 'UNAVAILABLE',
+    504: 'DEADLINE_EXCEEDED'
+  };
+  const resolvedStatus = statusText || defaultStatusMap[statusCode] || 'INTERNAL';
+  return JSON.stringify({
+    error: {
+      code: statusCode,
+      message: message || 'Fast-Pipe upstream error',
+      status: resolvedStatus,
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'SWITCH_GOOGLE_MITM_ERROR',
+          domain: 'switch-google.local'
+        }
+      ]
+    }
+  });
+}
+
 export class MitmServer {
   private static instance: MitmServer | null = null;
   private server: https.Server | null = null;
   private isRunning: boolean = false;
   private port: number = 443;
   private certCache: Map<string, tls.SecureContext> = new Map();
+  private upstreamAgent: https.Agent = new https.Agent({ keepAlive: true, maxSockets: 50 });
+  private upstreamDnsCache: Map<string, { addresses: string[]; expiresAt: number }> = new Map();
+  private static readonly DNS_CACHE_TTL_MS = 300_000;
+  private httpsRequest: typeof https.request = https.request;
+
+  public setHttpsRequestForTesting(customRequest: typeof https.request): void {
+    this.httpsRequest = customRequest;
+  }
+
+  public resetHttpsRequestForTesting(): void {
+    this.httpsRequest = https.request;
+  }
 
   private constructor(
     private profileManager: ProfileManager,
@@ -27,16 +120,51 @@ export class MitmServer {
         throw new Error('ProfileManager and AccountRotator required to initialize MitmServer');
       }
       MitmServer.instance = new MitmServer(profileManager, rotator);
+    } else if (profileManager && rotator) {
+      MitmServer.instance.profileManager = profileManager;
+      MitmServer.instance.rotator = rotator;
     }
     return MitmServer.instance;
   }
 
-  public getStatus(): { running: boolean; port: number; certTrusted: boolean; isFallback: boolean } {
+  public getDirectLinkModel(): string {
+    return this.profileManager.getDirectLinkModel();
+  }
+
+  public setDirectLinkModel(model: string): string {
+    return this.profileManager.setDirectLinkModel(model);
+  }
+
+  public getEffectiveDirectLinkModel(): string {
+    const mode = this.getDirectLinkModel();
+    if (mode.startsWith('combo:')) {
+      const comboId = mode.slice(6);
+      const combo = this.profileManager.getCombos().find((c) => c.id === comboId);
+      if (combo) {
+        return `Combo: ${combo.name} (${combo.activeModel || combo.models[0] || combo.strategy})`;
+      }
+    }
+    if (mode !== 'ide-default') {
+      return mode;
+    }
+    return 'ide-default (Theo Antigravity IDE)';
+  }
+
+  public getStatus(): {
+    running: boolean;
+    port: number;
+    certTrusted: boolean;
+    isFallback: boolean;
+    directLinkModel: string;
+    effectiveModel: string;
+  } {
     return {
       running: this.isRunning,
       port: this.port,
       certTrusted: CertManager.isCertTrusted(),
-      isFallback: this.port !== 443
+      isFallback: this.port !== 443,
+      directLinkModel: this.getDirectLinkModel(),
+      effectiveModel: this.getEffectiveDirectLinkModel()
     };
   }
 
@@ -49,6 +177,10 @@ export class MitmServer {
     this.port = port;
 
     const rootCA = CertManager.ensureRootCA();
+    try {
+      CertManager.syncSystemSslCertPem();
+      this.profileManager.exportActiveSessionToAntigravityKeychain();
+    } catch (_) {}
 
     const options: https.ServerOptions = {
       key: rootCA.key,
@@ -120,213 +252,538 @@ export class MitmServer {
     });
   }
 
+  private resolveTargetHost(req: IncomingMessage): string {
+    const rawHost = (req.headers.host || 'cloudcode-pa.googleapis.com').split(':')[0].trim().toLowerCase();
+    return rawHost === 'daily-cloudcode-pa.googleapis.com'
+      ? 'daily-cloudcode-pa.googleapis.com'
+      : 'cloudcode-pa.googleapis.com';
+  }
+
+  private isGenerationEndpoint(urlPath: string): boolean {
+    if (!urlPath) return false;
+    if (MANAGEMENT_ENDPOINTS.some((ep) => urlPath.includes(ep))) {
+      return false;
+    }
+    return urlPath.includes('streamGenerateContent') || urlPath.includes('generateContent');
+  }
+
+  public createUpstreamLookup(customResolver?: { resolve4: (hostname: string, cb: (err: any, addresses: string[]) => void) => void }) {
+    return (hostname: string, opts: any, cb?: (err: any, address?: any, family?: number) => void) => {
+      const callback = typeof opts === 'function' ? opts : cb;
+      const isAll = typeof opts === 'object' && opts?.all;
+      const now = Date.now();
+      const cached = this.upstreamDnsCache.get(hostname);
+
+      const deliver = (addresses: string[]) => {
+        const ip = addresses[Math.floor(Math.random() * addresses.length)];
+        if (isAll) {
+          callback!(null, [{ address: ip, family: 4 }]);
+        } else {
+          callback!(null, ip, 4);
+        }
+      };
+
+      const fetchAndCache = (notifyCallback: boolean) => {
+        const resolver = customResolver || (() => {
+          const r = new dns.Resolver();
+          r.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4']);
+          return r;
+        })();
+
+        resolver.resolve4(hostname, (err, addresses) => {
+          if (!err && addresses && addresses.length > 0) {
+            this.upstreamDnsCache.set(hostname, {
+              addresses,
+              expiresAt: Date.now() + MitmServer.DNS_CACHE_TTL_MS
+            });
+            if (notifyCallback) {
+              deliver(addresses);
+            }
+            return;
+          }
+          if (notifyCallback) {
+            if (cached && cached.addresses.length > 0) {
+              deliver(cached.addresses);
+            } else {
+              callback!(err || new Error(`Cannot resolve upstream IP for ${hostname}`));
+            }
+          }
+        });
+      };
+
+      if (cached && cached.addresses.length > 0) {
+        if (now < cached.expiresAt) {
+          return deliver(cached.addresses);
+        }
+        // Stale-while-revalidate: trả ngay IP cache và làm mới ngầm
+        deliver(cached.addresses);
+        fetchAndCache(false);
+        return;
+      }
+
+      fetchAndCache(true);
+    };
+  }
+
   /**
-   * Zero-Translation Fast-Pipe Handler:
-   * Giữ nguyên 100% request body và telemetry headers gốc của Antigravity IDE,
-   * chỉ hoán đổi Authorization token bằng tài khoản đang xoay tua trong pool,
-   * stream thẳng lên Google qua kết nối socket TLS Keep-Alive (< 5ms latency).
+   * Chọn token cố định cho các request Auth & Management (Pipeline A):
+   * - Ưu tiên Active Profile nếu là loại 'oauth' hoặc 'token' và không bị isBlockedAntigravity.
+   * - Nếu không, chọn cố định tài khoản 'oauth' / 'token' hợp lệ đầu tiên trong pool.
+   * - Nếu pool rỗng hoặc không có tài khoản hợp lệ, trả về null để giữ nguyên header Authorization gốc từ IDE.
+   */
+  public async resolveStableManagementAuthHeader(
+    originalAuthHeader?: string | string[]
+  ): Promise<string | undefined> {
+    const fallbackOriginal = Array.isArray(originalAuthHeader) ? originalAuthHeader[0] : originalAuthHeader;
+    try {
+      const profiles = this.profileManager.listProfiles();
+      const activeName = this.profileManager.getActiveProfileName();
+
+      let targetProfileName: string | null = null;
+
+      if (activeName && !activeName.startsWith('ext:')) {
+        const activeSummary = profiles.find((p) => p.name === activeName);
+        if (
+          activeSummary &&
+          (activeSummary.type === 'oauth' || activeSummary.type === 'token') &&
+          !activeSummary.isBlockedAntigravity
+        ) {
+          targetProfileName = activeSummary.name;
+        }
+      }
+
+      if (!targetProfileName) {
+        const firstValid = profiles.find(
+          (p) => (p.type === 'oauth' || p.type === 'token') && !p.isBlockedAntigravity
+        );
+        if (firstValid) {
+          targetProfileName = firstValid.name;
+        }
+      }
+
+      if (targetProfileName) {
+        const creds = await this.profileManager.getTokenForProfile(targetProfileName);
+        if (
+          creds &&
+          (creds.type === 'oauth' || creds.type === 'token') &&
+          creds.access_token &&
+          creds.access_token !== 'web_session_cookie'
+        ) {
+          return `Bearer ${creds.access_token}`;
+        }
+      }
+    } catch (e: any) {
+      console.warn(`[MitmFastPipe] Không lấy được token cố định cho Management API (${e.message}), dùng header gốc.`);
+    }
+
+    return fallbackOriginal;
+  }
+
+  /**
+   * Zero-Translation Fast-Pipe Dispatcher:
+   * Phân tách rõ ràng 2 Pipeline:
+   * - Pipeline A (handleManagementRequest): Passthrough 100% raw body cho Auth & Management APIs.
+   * - Pipeline B (handleGenerationRequest): SmartRouter, Model Fallback & Quota Rotation cho AI Generation.
    */
   private async handleFastPipe(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       const rawBodyBuffer = Buffer.concat(chunks);
-      let parsedBody: any = null;
-      try {
-        parsedBody = JSON.parse(rawBodyBuffer.toString('utf8'));
-      } catch (_) {}
+      const urlPath = req.url || '/';
 
-      const originalModel = parsedBody?.model || 'gemini-3.8-flash-high';
-      const fallbackMgr = new ModelFallbackManager(this.profileManager);
-
-      // Kiểm tra nếu có Model Combo đang kích hoạt trên toàn hệ thống
-      const activeCombo = this.profileManager.getActiveSystemCombo();
-      let modelCandidates: string[] = [];
-
-      if (activeCombo && activeCombo.models.length > 0) {
-        if (activeCombo.strategy === 'smart-routing') {
-          const contentsOrMessages = parsedBody?.contents || parsedBody?.messages || [];
-          const tools = parsedBody?.tools || [];
-          const analysis = SmartRouter.calculateComplexity(contentsOrMessages, tools);
-          console.log(`[MitmFastPipe] 🧠 SmartRouter phân tích: isComplex=${analysis.isComplex}, score=${analysis.score} (${analysis.reason})`);
-          const prioritized = SmartRouter.prioritizeModels(activeCombo.models, analysis.isComplex);
-          
-          let orderedModels = prioritized;
-          if (activeCombo.activeModel && activeCombo.models.includes(activeCombo.activeModel)) {
-            const isChosenSmart = SmartRouter.isSmartModel(activeCombo.activeModel);
-            const isChosenFast = SmartRouter.isFastModel(activeCombo.activeModel);
-            if ((analysis.isComplex && isChosenSmart) || (!analysis.isComplex && isChosenFast)) {
-              orderedModels = [activeCombo.activeModel, ...prioritized.filter(m => m !== activeCombo.activeModel)];
-            }
-          }
-          modelCandidates = Array.from(new Set(orderedModels.map(m => resolveUpstreamModel(m))));
-          console.log(`[MitmFastPipe] ⚡ Áp dụng Smart-Routing [${activeCombo.name}]: Model ưu tiên hàng đầu [${orderedModels[0]}] -> ${modelCandidates[0]}`);
-        } else {
-          const chosen = activeCombo.activeModel || activeCombo.models[0];
-          const primaryUpstream = resolveUpstreamModel(chosen);
-          const otherUpstreams = activeCombo.models
-            .filter((m) => m !== chosen)
-            .map((m) => resolveUpstreamModel(m));
-          modelCandidates = Array.from(new Set([primaryUpstream, ...otherUpstreams]));
-          console.log(`[MitmFastPipe] ⚡ Áp dụng System Combo [${activeCombo.name}]: Model đã chọn [${chosen}] (${primaryUpstream})`);
-        }
+      if (!this.isGenerationEndpoint(urlPath)) {
+        await this.handleManagementRequest(req, res, rawBodyBuffer);
       } else {
-        modelCandidates = fallbackMgr.getUpstreamFallbackChain(originalModel);
+        await this.handleGenerationRequest(req, res, rawBodyBuffer);
       }
-
-      let lastError: any = null;
-
-      for (const targetModel of modelCandidates) {
-        let currentBodyBuffer = rawBodyBuffer;
-        if (parsedBody && parsedBody.model !== targetModel) {
-          const modified = { ...parsedBody, model: targetModel };
-          currentBodyBuffer = Buffer.from(JSON.stringify(modified), 'utf8');
-          console.log(`[MitmFastPipe] 🚀 Model [${originalModel}] cạn quota trên mọi tài khoản. Tự động chuyển tiếp sang model dự phòng [${targetModel}] cho Antigravity IDE...`);
-        }
-
-        try {
-          await this.rotator.executeWithFailover(async (creds) => {
-            return new Promise<void>((resolve, reject) => {
-              // Chuẩn bị headers upstream giữ nguyên vẹn 100% telemetry gốc của IDE
-              const upstreamHeaders: Record<string, string | string[]> = {};
-              for (const [k, v] of Object.entries(req.headers)) {
-                if (!v) continue;
-                const lk = k.toLowerCase();
-                // Bỏ hop-by-hop headers
-                if (lk === 'host' || lk === 'connection' || lk === 'content-length') continue;
-                upstreamHeaders[k] = v;
-              }
-
-              // Tráo đổi Bearer token của tài khoản trong pool
-              upstreamHeaders['authorization'] = `Bearer ${creds.access_token}`;
-              upstreamHeaders['host'] = 'daily-cloudcode-pa.googleapis.com';
-              upstreamHeaders['content-length'] = String(currentBodyBuffer.length);
-
-              const targetHost = 'daily-cloudcode-pa.googleapis.com';
-              const targetPath = req.url || '/v1internal:streamGenerateContent';
-
-              // Custom lookup để bỏ qua /etc/hosts (tránh loopback MITM)
-              const upstreamLookup = (hostname: string, opts: any, cb?: (err: any, address?: any, family?: number) => void) => {
-                const callback = typeof opts === 'function' ? opts : cb;
-                const isAll = typeof opts === 'object' && opts?.all;
-                const resolver = new dns.Resolver();
-                resolver.setServers(['8.8.8.8', '1.1.1.1', '8.8.4.4']);
-                resolver.resolve4(hostname, (err, addresses) => {
-                  if (err || !addresses || addresses.length === 0) {
-                    return callback(err || new Error(`Cannot resolve upstream IP for ${hostname}`));
-                  }
-                  const ip = addresses[Math.floor(Math.random() * addresses.length)];
-                  if (isAll) {
-                    callback(null, [{ address: ip, family: 4 }]);
-                  } else {
-                    callback(null, ip, 4);
-                  }
-                });
-              };
-
-              // Gửi thẳng request lên Google Cloud Code upstream (Zero-Translation)
-              const proxyReq = https.request(
-                {
-                  host: targetHost,
-                  port: 443,
-                  path: targetPath,
-                  method: req.method || 'POST',
-                  headers: upstreamHeaders,
-                  lookup: upstreamLookup as any,
-                  agent: new https.Agent({ keepAlive: true, maxSockets: 50 })
-                },
-                (proxyRes) => {
-                  const reqStartTime = Date.now();
-                  let promptTokens = 0;
-                  let completionTokens = 0;
-                  let totalTokens = 0;
-                  const statusCode = proxyRes.statusCode || 200;
-
-                  if (statusCode === 429) {
-                    return reject({ status: 429, message: 'Google CloudCode rate limit 429' });
-                  }
-
-                  if (statusCode >= 400 && statusCode !== 404) {
-                    // Buffer body để log nếu có lỗi
-                    const errChunks: Buffer[] = [];
-                    proxyRes.on('data', (c) => errChunks.push(c));
-                    proxyRes.on('end', () => {
-                      const errMsg = Buffer.concat(errChunks).toString('utf8');
-                      reject({ status: statusCode, message: errMsg });
-                    });
-                    return;
-                  }
-
-                  // Forward status code và headers
-                  const resHeaders: Record<string, any> = {};
-                  for (const [hk, hv] of Object.entries(proxyRes.headers)) {
-                    if (hv) resHeaders[hk] = hv;
-                  }
-
-                  res.writeHead(statusCode, resHeaders);
-
-                  // Thu thập usage telemetry từ SSE chunks không làm chậm pipeline
-                  proxyRes.on('data', (chunk: Buffer) => {
-                    const str = chunk.toString('utf8');
-                    const pMatch = str.match(/"promptTokenCount"\s*:\s*(\d+)/);
-                    if (pMatch) promptTokens = parseInt(pMatch[1], 10);
-                    const cMatch = str.match(/"candidatesTokenCount"\s*:\s*(\d+)/);
-                    if (cMatch) completionTokens = parseInt(cMatch[1], 10);
-                    const tMatch = str.match(/"totalTokenCount"\s*:\s*(\d+)/);
-                    if (tMatch) totalTokens = parseInt(tMatch[1], 10);
-                  });
-
-                  // Pipe trực tiếp data stream từ Google về Antigravity IDE (Zero-Lag)
-                  proxyRes.pipe(res);
-                  proxyRes.on('end', () => {
-                    const latencyMs = Date.now() - reqStartTime;
-                    let finalTokens = totalTokens || (promptTokens + completionTokens);
-                    if (finalTokens === 0) finalTokens = Math.max(1, Math.round(currentBodyBuffer.length / 4));
-                    const displayModel = normalizeDisplayModel(targetModel);
-
-                    usageTracker.record({
-                      profile: creds.profile,
-                      email: creds.email,
-                      model: displayModel,
-                      virtualKey: 'direct-link',
-                      promptTokens,
-                      completionTokens,
-                      totalTokens: finalTokens,
-                      latencyMs,
-                      statusCode,
-                      stream: true
-                    });
-                    this.rotator.recordSuccess(creds.profile, finalTokens);
-                    if (activeCombo && activeCombo.strategy === 'smart-routing' && activeCombo.activeModel !== displayModel) {
-                      setImmediate(() => {
-                        try {
-                          this.profileManager.setActiveModelInCombo(activeCombo.id, displayModel);
-                        } catch (_) {}
-                      });
-                    }
-                    resolve();
-                  });
-                }
-              );
-
-              proxyReq.on('error', (e) => reject(e));
-              proxyReq.end(currentBodyBuffer);
-            });
-          });
-
-          // Thành công
-          return;
-        } catch (err: any) {
-          lastError = err;
-          this.rotator.clearCooldowns();
-          console.warn(`[MitmFastPipe] Model [${targetModel}] gặp lỗi/hết quota (${err.status || ''} ${err.message || ''}). Thử model kế tiếp...`);
-        }
-      }
-
-      if (!res.headersSent) {
-        res.writeHead(lastError?.status || 500, { 'Content-Type': 'application/json' });
-      }
-      res.end(JSON.stringify({ error: { message: lastError?.message || 'Fast-Pipe upstream error' } }));
     });
+  }
+
+  /**
+   * Pipeline A: Passthrough Management & Auth Pipeline
+   * - Giữ nguyên 100% raw request body (KHÔNG parse/chèn trường "model").
+   * - Giữ nguyên target host theo đúng header gốc (cloudcode-pa.googleapis.com hoặc daily-cloudcode-pa.googleapis.com).
+   * - Sử dụng token cố định (Active Profile hoặc OAuth/Token hợp lệ đầu tiên, hoặc fallback nguyên vẹn header gốc).
+   */
+  private async handleManagementRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawBodyBuffer: Buffer
+  ): Promise<void> {
+    const targetHost = this.resolveTargetHost(req);
+    const targetPath = req.url || '/';
+
+    const upstreamHeaders: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!v) continue;
+      const lk = k.toLowerCase();
+      if (lk === 'host' || lk === 'connection' || lk === 'content-length') continue;
+      upstreamHeaders[k] = v;
+    }
+
+    const resolvedAuth = await this.resolveStableManagementAuthHeader(req.headers['authorization']);
+    if (resolvedAuth) {
+      upstreamHeaders['authorization'] = resolvedAuth;
+    }
+
+    upstreamHeaders['host'] = targetHost;
+    upstreamHeaders['content-length'] = String(rawBodyBuffer.length);
+
+    return new Promise<void>((resolve) => {
+      const proxyReq = https.request(
+        {
+          host: targetHost,
+          port: 443,
+          path: targetPath,
+          method: req.method || 'POST',
+          headers: upstreamHeaders,
+          lookup: this.createUpstreamLookup() as any,
+          agent: this.upstreamAgent
+        },
+        (proxyRes) => {
+          const statusCode = proxyRes.statusCode || 200;
+          const resHeaders: Record<string, any> = {};
+          for (const [hk, hv] of Object.entries(proxyRes.headers)) {
+            if (hv) resHeaders[hk] = hv;
+          }
+          res.writeHead(statusCode, resHeaders);
+          proxyRes.pipe(res);
+          proxyRes.on('end', () => resolve());
+        }
+      );
+
+      proxyReq.on('error', (err: any) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+        }
+        res.end(formatGoogleRpcError(502, err.message || 'Upstream connection failed', 'UNAVAILABLE'));
+        resolve();
+      });
+
+      proxyReq.end(rawBodyBuffer);
+    });
+  }
+
+  /**
+   * Tính toán chuỗi model candidates cho Pipeline B theo cấu hình direct_link_model:
+   * - Chỉ cho phép các model native hợp lệ trên Google CloudCode (isCloudCodeNativeModel).
+   * - Khi directLinkModel === 'ide-default': Giữ nguyên 100% originalModel từ Antigravity IDE làm candidate số 1 (index 0),
+   *   TUYỆT ĐỐI KHÔNG bị activeSystemCombo của OpenAI Gateway ghi đè.
+   * - Khi directLinkModel là smart-routing, combo:<id>, hoặc model đơn lẻ: Lọc qua isCloudCodeNativeModel và luôn nối
+   *   originalModel của IDE ở cuối chuỗi làm chốt cứu sinh.
+   */
+  public resolveGenerationModelCandidates(parsedBody: any): {
+    modelCandidates: string[];
+    activeCombo: any;
+  } {
+    const rawOriginalModel = parsedBody?.model || 'gemini-3.8-flash-high';
+    const originalModel = isCloudCodeNativeModel(rawOriginalModel)
+      ? rawOriginalModel
+      : 'gemini-3.8-flash-high';
+    const fallbackMgr = new ModelFallbackManager(this.profileManager);
+    const directLinkModel = this.getDirectLinkModel();
+
+    const sanitizeCandidates = (list: string[]): string[] => {
+      const valid = list
+        .filter((m) => isCloudCodeNativeModel(m))
+        .map((m) => resolveUpstreamModel(m))
+        .filter((m) => isCloudCodeNativeModel(m));
+      // Luôn đảm bảo originalModel của IDE nằm trong danh sách (ưu tiên giữ tên gốc của IDE nếu hợp lệ)
+      if (isCloudCodeNativeModel(rawOriginalModel) && !valid.includes(rawOriginalModel)) {
+        valid.push(rawOriginalModel);
+      }
+      if (valid.length === 0) {
+        valid.push(originalModel, 'gemini-3.8-flash-high');
+      }
+      return Array.from(new Set(valid));
+    };
+
+    const applyComboStrategy = (combo: any): string[] => {
+      const cloudCodeModels = (combo.models || []).filter((m: string) => isCloudCodeNativeModel(m));
+      if (cloudCodeModels.length === 0) {
+        return sanitizeCandidates([originalModel, ...fallbackMgr.getUpstreamFallbackChain(originalModel)]);
+      }
+
+      if (combo.strategy === 'smart-routing') {
+        const contentsOrMessages = parsedBody?.contents || parsedBody?.messages || parsedBody?.request?.contents || [];
+        const tools = parsedBody?.tools || parsedBody?.request?.tools || [];
+        const analysis = SmartRouter.calculateComplexity(contentsOrMessages, tools);
+        console.log(`[MitmFastPipe] 🧠 SmartRouter phân tích: isComplex=${analysis.isComplex}, score=${analysis.score} (${analysis.reason})`);
+        const prioritized = SmartRouter.prioritizeModels(cloudCodeModels, analysis.isComplex);
+
+        let orderedModels = prioritized;
+        if (combo.activeModel && cloudCodeModels.includes(combo.activeModel)) {
+          const isChosenSmart = SmartRouter.isSmartModel(combo.activeModel);
+          const isChosenFast = SmartRouter.isFastModel(combo.activeModel);
+          if ((analysis.isComplex && isChosenSmart) || (!analysis.isComplex && isChosenFast)) {
+            orderedModels = [combo.activeModel, ...prioritized.filter((m) => m !== combo.activeModel)];
+          }
+        }
+        const candidates = sanitizeCandidates(orderedModels);
+        console.log(`[MitmFastPipe] ⚡ Áp dụng Smart-Routing [${combo.name}]: Model ưu tiên hàng đầu [${orderedModels[0]}] -> ${candidates[0]}`);
+        return candidates;
+      }
+
+      const chosen =
+        combo.activeModel && isCloudCodeNativeModel(combo.activeModel)
+          ? combo.activeModel
+          : cloudCodeModels[0];
+      const otherModels = cloudCodeModels.filter((m: string) => m !== chosen);
+      const candidates = sanitizeCandidates([chosen, ...otherModels]);
+      console.log(`[MitmFastPipe] ⚡ Áp dụng Combo [${combo.name}]: Model đã chọn [${chosen}] (${candidates[0]})`);
+      return candidates;
+    };
+
+    if (directLinkModel && directLinkModel !== 'ide-default') {
+      if (directLinkModel === 'smart-routing') {
+        const contentsOrMessages = parsedBody?.contents || parsedBody?.messages || parsedBody?.request?.contents || [];
+        const tools = parsedBody?.tools || parsedBody?.request?.tools || [];
+        const analysis = SmartRouter.calculateComplexity(contentsOrMessages, tools);
+        const defaultPool = ['gemini-3.8-flash-high', 'gemini-4-argon-high', 'claude-sonnet-5-5-high'];
+        const prioritized = SmartRouter.prioritizeModels(defaultPool, analysis.isComplex);
+        const candidates = sanitizeCandidates(prioritized);
+        console.log(`[MitmFastPipe] 🧠 Direct Link Smart-Routing: isComplex=${analysis.isComplex}, score=${analysis.score} -> Ưu tiên [${candidates[0]}]`);
+        return { modelCandidates: candidates, activeCombo: null };
+      }
+
+      if (directLinkModel.startsWith('combo:')) {
+        const comboId = directLinkModel.slice(6);
+        const targetCombo = this.profileManager.getCombos().find((c) => c.id === comboId);
+        if (targetCombo && targetCombo.models.length > 0) {
+          return { modelCandidates: applyComboStrategy(targetCombo), activeCombo: targetCombo };
+        }
+      }
+
+      if (isCloudCodeNativeModel(directLinkModel)) {
+        const forcedUpstream = resolveUpstreamModel(directLinkModel);
+        const candidates = sanitizeCandidates(fallbackMgr.getUpstreamFallbackChain(forcedUpstream));
+        console.log(`[MitmFastPipe] 🎯 Direct Link Model Override: [${directLinkModel}] -> [${candidates[0]}]`);
+        return { modelCandidates: candidates, activeCombo: null };
+      }
+    }
+
+    // MAC-12: Khi directLinkModel === 'ide-default', TUYỆT ĐỐI giữ nguyên originalModel của Antigravity IDE ở vị trí số 1 (index 0)
+    const fallbackChain = fallbackMgr
+      .getUpstreamFallbackChain(originalModel)
+      .filter((m) => isCloudCodeNativeModel(m));
+    const ideDefaultCandidates = Array.from(new Set([originalModel, ...fallbackChain]));
+    return {
+      modelCandidates: ideDefaultCandidates,
+      activeCombo: null
+    };
+  }
+
+  /**
+   * Pipeline B: AI Generation Fast-Pipe Pipeline
+   * - Áp dụng Direct Link Model Override, SmartRouter, Model Combo, Fallback Candidates và AccountRotator failover.
+   * - Hỗ trợ failover tự động khi gặp HTTP 404 Not Found (MAC-13) và chốt cứu sinh Native IDE Session Fallback (MAC-15).
+   */
+  public async handleGenerationRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawBodyBuffer: Buffer
+  ): Promise<void> {
+    let parsedBody: any = null;
+    try {
+      parsedBody = JSON.parse(rawBodyBuffer.toString('utf8'));
+    } catch (_) {}
+
+    const originalModel = parsedBody?.model || 'gemini-3.8-flash-high';
+    const { modelCandidates, activeCombo } = this.resolveGenerationModelCandidates(parsedBody);
+
+    const targetHost = this.resolveTargetHost(req);
+    const targetPath = req.url || '/v1internal:streamGenerateContent';
+    let lastError: any = null;
+
+    const sendUpstreamGenerationRequest = (
+      bodyBuf: Buffer,
+      authHeaderValue: string | undefined,
+      profileLabel: string,
+      emailLabel: string,
+      modelLabel: string
+    ): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        const upstreamHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (!v) continue;
+          const lk = k.toLowerCase();
+          if (lk === 'host' || lk === 'connection' || lk === 'content-length') continue;
+          upstreamHeaders[k] = v;
+        }
+
+        if (authHeaderValue) {
+          upstreamHeaders['authorization'] = authHeaderValue;
+        }
+        upstreamHeaders['host'] = targetHost;
+        upstreamHeaders['content-length'] = String(bodyBuf.length);
+
+        const proxyReq = this.httpsRequest(
+          {
+            host: targetHost,
+            port: 443,
+            path: targetPath,
+            method: req.method || 'POST',
+            headers: upstreamHeaders,
+            lookup: this.createUpstreamLookup() as any,
+            agent: this.upstreamAgent
+          },
+          (proxyRes) => {
+            const reqStartTime = Date.now();
+            let promptTokens = 0;
+            let completionTokens = 0;
+            let totalTokens = 0;
+            const statusCode = proxyRes.statusCode || 200;
+
+            if (statusCode === 429) {
+              proxyRes.resume();
+              return reject({ status: 429, message: 'Google CloudCode rate limit 429' });
+            }
+
+            // MAC-13: Bắt tất cả lỗi >= 400 (bao gồm cả 404 Not Found) để kích hoạt failover sang model kế tiếp
+            if (statusCode >= 400) {
+              const errChunks: Buffer[] = [];
+              proxyRes.on('data', (c) => errChunks.push(c));
+              proxyRes.on('end', () => {
+                const errMsg = Buffer.concat(errChunks).toString('utf8');
+                reject({ status: statusCode, message: errMsg });
+              });
+              return;
+            }
+
+            const resHeaders: Record<string, any> = {};
+            for (const [hk, hv] of Object.entries(proxyRes.headers)) {
+              if (hv) resHeaders[hk] = hv;
+            }
+
+            res.writeHead(statusCode, resHeaders);
+
+            proxyRes.on('data', (chunk: Buffer) => {
+              const str = chunk.toString('utf8');
+              const pMatch = str.match(/"promptTokenCount"\s*:\s*(\d+)/);
+              if (pMatch) promptTokens = parseInt(pMatch[1], 10);
+              const cMatch = str.match(/"candidatesTokenCount"\s*:\s*(\d+)/);
+              if (cMatch) completionTokens = parseInt(cMatch[1], 10);
+              const tMatch = str.match(/"totalTokenCount"\s*:\s*(\d+)/);
+              if (tMatch) totalTokens = parseInt(tMatch[1], 10);
+            });
+
+            proxyRes.pipe(res);
+            proxyRes.on('end', () => {
+              const latencyMs = Date.now() - reqStartTime;
+              let finalTokens = totalTokens || promptTokens + completionTokens;
+              if (finalTokens === 0) finalTokens = Math.max(1, Math.round(bodyBuf.length / 4));
+              const displayModel = normalizeDisplayModel(modelLabel);
+
+              usageTracker.record({
+                profile: profileLabel,
+                email: emailLabel,
+                model: displayModel,
+                virtualKey: 'direct-link',
+                promptTokens,
+                completionTokens,
+                totalTokens: finalTokens,
+                latencyMs,
+                statusCode,
+                stream: true
+              });
+              this.rotator.recordSuccess(profileLabel, finalTokens);
+              if (activeCombo && activeCombo.strategy === 'smart-routing' && activeCombo.activeModel !== displayModel) {
+                setImmediate(() => {
+                  try {
+                    this.profileManager.setActiveModelInCombo(activeCombo.id, displayModel);
+                  } catch (_) {}
+                });
+              }
+              resolve();
+            });
+          }
+        );
+
+        proxyReq.on('error', (e) => reject(e));
+        proxyReq.end(bodyBuf);
+      });
+    };
+
+    for (const targetModel of modelCandidates) {
+      let currentBodyBuffer = rawBodyBuffer;
+      if (parsedBody && parsedBody.model !== targetModel) {
+        const modified = { ...parsedBody, model: targetModel };
+        currentBodyBuffer = Buffer.from(JSON.stringify(modified), 'utf8');
+        console.log(`[MitmFastPipe] 🚀 Chuyển tiếp sang model [${targetModel}] (gốc: [${originalModel}]) cho Antigravity IDE...`);
+      }
+
+      try {
+        await this.rotator.executeWithFailover(async (creds) => {
+          // MAC-15: Chỉ dùng OAuth/Token hợp lệ cho Google CloudCode; nếu gặp web_session_cookie hoặc api_key thì fallback về stable OAuth hoặc header gốc của IDE
+          let resolvedAuthHeader: string | undefined;
+          if (
+            creds &&
+            creds.access_token &&
+            creds.access_token !== 'web_session_cookie' &&
+            creds.type !== 'web_session' &&
+            creds.type !== 'api_key'
+          ) {
+            resolvedAuthHeader = `Bearer ${creds.access_token}`;
+          } else {
+            resolvedAuthHeader = await this.resolveStableManagementAuthHeader(req.headers['authorization']);
+          }
+
+          await sendUpstreamGenerationRequest(
+            currentBodyBuffer,
+            resolvedAuthHeader,
+            creds?.profile || 'ide-session',
+            creds?.email || 'ide-session',
+            targetModel
+          );
+        });
+
+        // Thành công
+        return;
+      } catch (err: any) {
+        lastError = err;
+        this.rotator.clearCooldowns();
+        console.warn(`[MitmFastPipe] Model [${targetModel}] gặp lỗi/hết quota (${err.status || ''} ${err.message || ''}). Thử model kế tiếp...`);
+      }
+    }
+
+    // MAC-15: Lượt Passthrough Cứu Sinh Cuối Cùng (Native IDE Session Fallback)
+    // Nếu toàn bộ vòng lặp xoay tua tài khoản hoặc model override gặp lỗi (ví dụ 404/403 do lệch project ID),
+    // thử gửi 1 lượt nguyên bản 100% rawBodyBuffer + Authorization header gốc từ Antigravity IDE.
+    const rawIdeAuth = Array.isArray(req.headers['authorization'])
+      ? req.headers['authorization'][0]
+      : req.headers['authorization'];
+    if (rawIdeAuth && !res.headersSent) {
+      try {
+        console.log(`[MitmFastPipe] 🛡️ Kích hoạt Native IDE Session Fallback với Authorization & model gốc [${originalModel}] của Antigravity IDE...`);
+        await sendUpstreamGenerationRequest(
+          rawBodyBuffer,
+          rawIdeAuth,
+          'ide-native-fallback',
+          'ide-native',
+          originalModel
+        );
+        return;
+      } catch (fallbackErr: any) {
+        lastError = fallbackErr;
+      }
+    }
+
+    const finalStatus = lastError?.status || 500;
+    if (!res.headersSent) {
+      res.writeHead(finalStatus, { 'Content-Type': 'application/json' });
+    }
+    let errMsg = lastError?.message || 'Fast-Pipe upstream error';
+    try {
+      const parsedErr = JSON.parse(errMsg);
+      if (parsedErr?.error?.code && parsedErr?.error?.message && parsedErr?.error?.status) {
+        res.end(JSON.stringify(parsedErr));
+        return;
+      }
+      if (parsedErr?.error?.message) {
+        errMsg = parsedErr.error.message;
+      }
+    } catch (_) {}
+    res.end(formatGoogleRpcError(finalStatus, errMsg));
   }
 }

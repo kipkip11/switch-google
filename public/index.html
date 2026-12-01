@@ -195,7 +195,7 @@
             </svg>
           </button>
 
-          <span class="version-chip" id="app-version-badge">v1.3.5</span>
+          <span class="version-chip" id="app-version-badge">v1.3.6</span>
           <span class="ci-chip" id="app-cicd-badge">CI OK</span>
 
           <button class="btn btn-sm" onclick="downloadBackup()" title="Sao lưu nhanh danh sách tài khoản ra file JSON">
@@ -612,7 +612,7 @@
             </div>
             <div class="card" style="padding: 14px 18px;">
               <div style="font-size: 0.74rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase;">Đã Dùng Trong Ngày</div>
-              <div class="mono-num" id="kpi-quota-used-tokens" style="font-size: 1.4rem; font-weight: 800; color: var(--text-main); margin-top: 4px;">-- tok</div>
+              <div class="mono-num" id="kpi-quota-used-tokens" style="font-size: 1.4rem; font-weight: 800; color: var(--text-primary); margin-top: 4px;">-- tok</div>
               <div style="font-size: 0.74rem; color: var(--text-secondary); margin-top: 2px;" id="kpi-quota-cost-vnd">≈ -- VNĐ</div>
             </div>
             <div class="card" style="padding: 14px 18px;">
@@ -707,7 +707,7 @@
           <!-- ============================================================ -->
           <!-- SUB-CARD: SMART-ROUTING LIVE INSPECTOR & SIMULATOR           -->
           <!-- ============================================================ -->
-          <div class="card" style="margin-top: 24px; border: 1px solid var(--border-color); border-radius: 12px;">
+          <div class="card" style="margin-top: 24px; border: 1px solid var(--border-default); border-radius: 12px;">
             <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
               <div class="card-title-group">
                 <div style="display: flex; align-items: center; gap: 8px;">
@@ -745,7 +745,7 @@
               </div>
 
               <!-- SIMULATOR RESULT BOX -->
-              <div id="smart-simulate-result" style="display: none; margin-top: 14px; padding: 12px; background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 6px;">
+              <div id="smart-simulate-result" style="display: none; margin-top: 14px; padding: 12px; background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 6px;">
                 <!-- Dynamically populated by JS -->
               </div>
             </div>
@@ -898,7 +898,7 @@
         <!-- PANE: DỊCH VỤ AI MỞ RỘNG (MULTI-PROVIDERS)                     -->
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-providers" role="tabpanel">
-          <div class="card" style="margin-bottom: 24px; border-radius: 12px; border: 1px solid var(--border-color);">
+          <div class="card" style="margin-bottom: 24px; border-radius: 12px; border: 1px solid var(--border-default);">
             <div class="card-header" style="padding: 20px 24px;">
               <div class="card-title-group">
                 <div class="card-title" style="display: flex; align-items: center; gap: 10px;">
@@ -906,7 +906,7 @@
                   <span class="badge badge-primary">Failover Active</span>
                 </div>
                 <p class="card-desc" style="margin-top: 6px; color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
-                  Tự động chuyển tiếp thông minh sang các nhà cung cấp dự phòng khi toàn bộ tài khoản Google trong hệ thống bị cạn hạn mức (Rate limit 429 / 503). Bấm <strong>"Cấu Hình"</strong> trên từng dịch vụ để cập nhật API Key hoặc thêm dịch vụ mới.
+                  Tự động chuyển tiếp thông minh sang các nhà cung cấp dự phòng khi toàn bộ tài khoản Google trong hệ thống bị cạn hạn mức (Rate limit 429 / 503). Bấm trực tiếp vào bất kỳ <strong>ô dịch vụ nào</strong> để mở bảng quản lý chi tiết của dịch vụ đó.
                 </p>
               </div>
               <button class="btn btn-primary" onclick="openProviderModal()" style="display: flex; align-items: center; gap: 8px;">
@@ -914,6 +914,11 @@
                 Thêm Dịch Vụ Mới
               </button>
             </div>
+          </div>
+
+          <!-- Dedicated Provider Management & Inspector Panel -->
+          <div id="provider-inspector-container" style="display: none;">
+            <!-- Rendered dynamically on provider card selection -->
           </div>
 
           <!-- Catalog Cards List -->
@@ -926,7 +931,7 @@
         <!-- PANE: SUBSCRIPTIONS & PLANS                                  -->
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-subscriptions" role="tabpanel">
-          <div class="card" style="margin-bottom: 24px; border-radius: 12px; border: 1px solid var(--border-color);">
+          <div class="card" style="margin-bottom: 24px; border-radius: 12px; border: 1px solid var(--border-default);">
             <div class="card-header" style="padding: 20px 24px;">
               <div class="card-title-group">
                 <div class="card-title" style="display: flex; align-items: center; gap: 10px;">
@@ -956,11 +961,11 @@
           </div>
 
           <!-- Subscriptions Table / Cards -->
-          <div class="card" style="border-radius: 12px; border: 1px solid var(--border-color); overflow: hidden;">
+          <div class="card" style="border-radius: 12px; border: 1px solid var(--border-default); overflow: hidden;">
             <div style="overflow-x: auto;">
               <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem;">
                 <thead>
-                  <tr style="background: var(--bg-canvas, rgba(0,0,0,0.03)); border-bottom: 1px solid var(--border-color); color: var(--text-muted);">
+                  <tr style="background: var(--bg-subtle); border-bottom: 1px solid var(--border-default); color: var(--text-muted);">
                     <th style="padding: 14px 20px;">TÀI KHOẢN</th>
                     <th style="padding: 14px 20px;">LOẠI KẾT NỐI</th>
                     <th style="padding: 14px 20px;">GÓI ĐĂNG KÝ</th>
@@ -983,7 +988,7 @@
         <!-- PANE: REMOTE & MULTI-DEVICE ACCESS (TAILSCALE & CLOUDFLARE) -->
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-tunnels" role="tabpanel">
-          <div class="card" style="margin-bottom: 20px; border-radius: 12px; border: 1px solid var(--border-color); background: var(--bg-card);">
+          <div class="card" style="margin-bottom: 20px; border-radius: 12px; border: 1px solid var(--border-default); background: var(--bg-surface);">
             <div class="card-header" style="padding: 18px 24px;">
               <div class="card-title-group">
                 <div class="card-title" style="display: flex; align-items: center; gap: 10px;">
@@ -1005,10 +1010,10 @@
 
             <div style="padding: 0 24px 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px;">
               <!-- Panel Tailscale -->
-              <div style="background: var(--bg-canvas, rgba(0,0,0,0.02)); border: 1px solid var(--border-color); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between;">
+              <div style="background: var(--bg-subtle); border: 1px solid var(--border-default); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between;">
                 <div>
                   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                    <strong style="color: var(--text-main); font-size: 0.95rem;">🔒 Mạng Riêng Tailscale (Khuyên Dùng)</strong>
+                    <strong style="color: var(--text-primary); font-size: 0.95rem;">🔒 Mạng Riêng Tailscale (Khuyên Dùng)</strong>
                     <span class="badge badge-info" id="remote-ts-ip-badge">100.72.75.106</span>
                   </div>
                   <p style="color: var(--text-muted); font-size: 0.8rem; margin-bottom: 12px;">
@@ -1020,10 +1025,10 @@
               </div>
 
               <!-- Panel Cloudflare Tunnel -->
-              <div style="background: var(--bg-canvas, rgba(0,0,0,0.02)); border: 1px solid var(--border-color); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between;">
+              <div style="background: var(--bg-subtle); border: 1px solid var(--border-default); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between;">
                 <div>
                   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                    <strong style="color: var(--text-main); font-size: 0.95rem;">⚡ Cloudflare Quick Tunnel</strong>
+                    <strong style="color: var(--text-primary); font-size: 0.95rem;">⚡ Cloudflare Quick Tunnel</strong>
                     <label class="switch" style="cursor: pointer;">
                       <input type="checkbox" id="toggle-cf-tunnel" onchange="toggleCloudflareTunnel(this.checked)">
                       <span class="slider round"></span>
@@ -1045,18 +1050,43 @@
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-integration" role="tabpanel">
           <div class="mitm-banner">
-            <div class="card-header" style="margin-bottom: 0;">
+            <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 12px;">
               <div class="card-title-group">
-                <div class="card-title">
+                <div class="card-title" style="flex-wrap: wrap; gap: 8px;">
                   <span>Antigravity IDE Direct Link (Zero-Translation Fast-Pipe)</span>
                   <span class="badge badge-neutral" id="mitm-status-badge">CHƯA BẬT</span>
                   <span class="badge badge-info" id="mitm-port-badge" style="display: none;">Port 8443</span>
+                  <span class="badge badge-primary" id="mitm-active-model-badge">Đang chạy Model: Theo IDE</span>
                 </div>
                 <p class="card-desc">
-                  Chuyển tiếp trực tiếp luồng chat gốc của Antigravity IDE qua Switch Google với độ trễ &lt; 5ms và giữ nguyên Native Headers.
+                  Chuyển tiếp trực tiếp luồng chat gốc của Antigravity IDE qua Switch Google với độ trễ &lt; 5ms (In-Memory DNS Cache) và giữ nguyên Native Headers.
                 </p>
               </div>
-              <button class="btn btn-primary" id="btn-toggle-mitm" onclick="toggleMitmDirectLink()">Kích Hoạt Direct Link</button>
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <label for="mitm-model-select" style="font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); white-space: nowrap;">Model Direct Link:</label>
+                  <select id="mitm-model-select" class="input-control input-sm" style="min-width: 250px;" onchange="changeMitmDirectLinkModel(this.value)">
+                    <optgroup label="⚙️ Chế Độ Điều Phối">
+                      <option value="ide-default">🎯 Theo lựa chọn trong Antigravity IDE (Mặc định)</option>
+                      <option value="smart-routing">🧠 Smart-Routing (Tự động tối ưu theo độ khó)</option>
+                    </optgroup>
+                    <optgroup label="⚡ Tốc Độ Siêu Tốc (Flash - Khuyên dùng khi Code nhanh)">
+                      <option value="gemini-3.8-flash-high">⚡ gemini-3.8-flash-high (Siêu tốc &lt;100ms First-Token)</option>
+                      <option value="gemini-2.5-flash">⚡ gemini-2.5-flash (Phản hồi nhanh)</option>
+                    </optgroup>
+                    <optgroup label="🧠 Tư Duy Sâu &amp; Kiến Trúc (Pro / Argon)">
+                      <option value="gemini-4-argon-high">🔥 gemini-4-argon-high (Gemini 3.8 Pro / Argon High)</option>
+                      <option value="gemini-2.5-pro">🧠 gemini-2.5-pro (Tư duy sâu &amp; Phân tích logic)</option>
+                    </optgroup>
+                    <optgroup label="🤖 Đối Soát Đa Mô Hình (Anthropic Claude)">
+                      <option value="claude-sonnet-5-5-high">🟣 claude-sonnet-5-5-high (Claude 3.7 / 5.5 Sonnet High)</option>
+                    </optgroup>
+                    <optgroup label="📦 Model Combos Đã Tạo" id="mitm-model-combos-optgroup">
+                    </optgroup>
+                  </select>
+                </div>
+                <button class="btn btn-primary" id="btn-toggle-mitm" onclick="toggleMitmDirectLink()">Kích Hoạt Direct Link</button>
+              </div>
             </div>
 
             <div class="mitm-commands">
@@ -1183,7 +1213,7 @@ coding-agent --model gemini-3.8-flash</pre>
                   <p class="card-desc">Quản lý tiến trình chạy ngầm, cập nhật CI/CD và phục hồi cổng tự động.</p>
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
-                  <span class="badge badge-neutral" id="sys-current-version">v1.3.5</span>
+                  <span class="badge badge-neutral" id="sys-current-version">v1.3.6</span>
                   <span class="badge badge-neutral" id="sys-ci-status">Local Build</span>
                 </div>
               </div>
@@ -1280,7 +1310,7 @@ coding-agent --model gemini-3.8-flash</pre>
                     <button class="btn btn-sm" onclick="fetchLocalSnapshots()">Làm mới</button>
                   </div>
                 </div>
-                <div id="local-snapshots-list" style="max-height: 220px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; padding: 8px; font-size: 0.8rem; background: var(--bg-canvas, rgba(0,0,0,0.02));">
+                <div id="local-snapshots-list" style="max-height: 220px; overflow-y: auto; border: 1px solid var(--border-default); border-radius: 8px; padding: 8px; font-size: 0.8rem; background: var(--bg-subtle);">
                   Đang tải danh sách bản sao lưu tự động...
                 </div>
               </div>
@@ -1525,9 +1555,9 @@ coding-agent --model gemini-3.8-flash</pre>
   <!-- MODAL: CẤU HÌNH DỊCH VỤ AI MỞ RỘNG                                 -->
   <!-- ================================================================== -->
   <div class="modal-backdrop" id="provider-config-modal" role="dialog" aria-modal="true" style="display: none; align-items: center; justify-content: center;">
-    <div class="modal-dialog" style="max-width: 520px; width: 100%; border-radius: 12px; background: var(--bg-card); box-shadow: var(--shadow-lg); padding: 24px;">
-      <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; border-bottom: 1px solid var(--border-color); padding-bottom: 12px;">
-        <h2 class="modal-title" id="modal-provider-title" style="font-size: 1.15rem; font-weight: 700; color: var(--text-main);">Cấu Hình Dịch Vụ AI</h2>
+    <div class="modal-dialog" style="max-width: 520px; width: 100%; border-radius: 12px; background: var(--bg-surface); border: 1px solid var(--border-default); box-shadow: var(--shadow-lg); padding: 24px;">
+      <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; border-bottom: 1px solid var(--border-default); padding-bottom: 12px;">
+        <h2 class="modal-title" id="modal-provider-title" style="font-size: 1.15rem; font-weight: 700; color: var(--text-primary);">Cấu Hình Dịch Vụ AI</h2>
         <button class="modal-close" onclick="closeProviderModal()" aria-label="Đóng" style="background: none; border: none; cursor: pointer; color: var(--text-muted);">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
         </button>
@@ -1536,41 +1566,41 @@ coding-agent --model gemini-3.8-flash</pre>
       <input type="hidden" id="modal-provider-id" />
 
       <div class="field-group" style="margin-bottom: 16px;">
-        <label class="field-label" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; color: var(--text-main);">Tên Nhà Cung Cấp</label>
-        <input type="text" id="modal-provider-name" class="input-control" placeholder="Ví dụ: DeepSeek, GLM, Groq, Kiro..." style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-color); padding: 0 12px; font-size: 0.9rem;" />
+        <label class="field-label" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; color: var(--text-primary);">Tên Nhà Cung Cấp</label>
+        <input type="text" id="modal-provider-name" class="input-control" placeholder="Ví dụ: DeepSeek, GLM, Groq, Kiro..." style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-default); padding: 0 12px; font-size: 0.9rem;" />
       </div>
 
       <div class="field-group" style="margin-bottom: 16px;">
-        <label class="field-label" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; color: var(--text-main);">Endpoint Base URL (Chuẩn OpenAI)</label>
-        <input type="text" id="modal-provider-url" class="input-control input-mono" placeholder="https://api.deepseek.com/v1" style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-color); padding: 0 12px; font-size: 0.85rem; font-family: monospace;" />
+        <label class="field-label" style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 6px; color: var(--text-primary);">Endpoint Base URL (Chuẩn OpenAI)</label>
+        <input type="text" id="modal-provider-url" class="input-control input-mono" placeholder="https://api.deepseek.com/v1" style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-default); padding: 0 12px; font-size: 0.85rem; font-family: monospace;" />
       </div>
 
       <div class="field-group" style="margin-bottom: 16px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-          <label class="field-label" style="font-weight: 600; font-size: 0.85rem; color: var(--text-main);">API Key</label>
+          <label class="field-label" style="font-weight: 600; font-size: 0.85rem; color: var(--text-primary);">API Key</label>
           <label style="font-size: 0.8rem; color: var(--text-muted); display: flex; align-items: center; gap: 6px; cursor: pointer;">
             <input type="checkbox" id="modal-provider-free" onchange="document.getElementById('modal-provider-key').disabled = this.checked;" />
             Endpoint Miễn Phí (Không cần Key)
           </label>
         </div>
-        <input type="password" id="modal-provider-key" class="input-control input-mono" placeholder="sk-..." style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-color); padding: 0 12px; font-size: 0.85rem;" />
+        <input type="password" id="modal-provider-key" class="input-control input-mono" placeholder="sk-..." style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-default); padding: 0 12px; font-size: 0.85rem;" />
       </div>
 
       <div class="field-group" style="margin-bottom: 20px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-          <label class="field-label" style="font-weight: 600; font-size: 0.85rem; color: var(--text-main); margin-bottom: 0;">Danh Sách Models (Phân cách bằng dấu phẩy)</label>
+          <label class="field-label" style="font-weight: 600; font-size: 0.85rem; color: var(--text-primary); margin-bottom: 0;">Danh Sách Models (Phân cách bằng dấu phẩy)</label>
           <button type="button" class="btn btn-ghost btn-sm" onclick="fetchModelsForCurrentModal()" style="font-size: 0.76rem; padding: 2px 8px; color: var(--brand);" title="Tự động gọi endpoint /models để lấy danh sách model thực tế">
             🔄 Nạp Models Tự Động
           </button>
         </div>
-        <input type="text" id="modal-provider-models" class="input-control" placeholder="deepseek-chat, deepseek-coder" style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-color); padding: 0 12px; font-size: 0.88rem;" />
+        <input type="text" id="modal-provider-models" class="input-control" placeholder="deepseek-chat, deepseek-coder" style="width: 100%; height: 38px; border-radius: 8px; border: 1px solid var(--border-default); padding: 0 12px; font-size: 0.88rem;" />
         <div id="modal-provider-models-hint" style="font-size: 0.74rem; color: var(--text-muted); margin-top: 4px;"></div>
       </div>
 
       <!-- Test Connection Feedback Box -->
       <div id="modal-provider-test-result" style="display: none; padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.82rem; line-height: 1.4;"></div>
 
-      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border-color); padding-top: 16px;">
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border-default); padding-top: 16px;">
         <button type="button" class="btn btn-secondary" id="btn-test-provider-modal" onclick="testProviderFromModal()" style="padding: 8px 16px; border-radius: 8px; display: flex; align-items: center; gap: 6px;">
           🧪 Kiểm Tra Kết Nối
         </button>

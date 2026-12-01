@@ -1,6 +1,6 @@
 {
   "name": "switch-google",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "description": "Multi-account Google Profile & OAuth Manager with local token server",
   "main": "dist/cli.js",
   "bin": {
@@ -11,6 +11,7 @@
     "prepare": "npm run build",
     "type-check": "tsc --noEmit",
     "test": "jest",
+    "verify:autonomous": "npm run type-check && npm run build && npm test",
     "start": "ts-node src/cli.ts",
     "serve": "ts-node src/cli.ts serve"
   },

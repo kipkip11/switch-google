@@ -85,6 +85,23 @@ class ProfileManager {
     getActiveSystemCombo() {
         return this.storage.getActiveSystemCombo();
     }
+    getDirectLinkModel() {
+        try {
+            const val = this.storage.getSqlite().getSetting('direct_link_model', 'ide-default');
+            return val && val.trim() ? val.trim() : 'ide-default';
+        }
+        catch (_) {
+            return 'ide-default';
+        }
+    }
+    setDirectLinkModel(model) {
+        const normalized = model && model.trim() ? model.trim() : 'ide-default';
+        try {
+            this.storage.getSqlite().setSetting('direct_link_model', normalized);
+        }
+        catch (_) { }
+        return normalized;
+    }
     listProfiles() {
         const data = this.storage.load();
         const result = [];
@@ -132,6 +149,10 @@ class ProfileManager {
         }
         data.activeProfile = name;
         this.storage.save(data);
+        try {
+            this.exportActiveSessionToAntigravityKeychain();
+        }
+        catch (_) { }
     }
     getRawProfile(name) {
         const data = this.storage.load();
@@ -317,12 +338,124 @@ class ProfileManager {
         catch (_) { }
         return profile;
     }
-    importAntigravityKeychainSession() {
-        if (process.platform !== 'darwin')
+    static buildWinCredWriteScript(targetName, userName, secretValue) {
+        const safeTarget = targetName.replace(/'/g, "''");
+        const safeUser = userName.replace(/'/g, "''");
+        const safeSecret = secretValue.replace(/'/g, "''");
+        const psCode = `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinCredHelper {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredWrite([In] ref CREDENTIAL userCredential, [In] uint flags);
+    public static bool WriteGeneric(string target, string user, string secret) {
+        byte[] bytes = Encoding.UTF8.GetBytes(secret);
+        CREDENTIAL cred = new CREDENTIAL();
+        cred.Type = 1; // CRED_TYPE_GENERIC
+        cred.TargetName = target;
+        cred.UserName = user;
+        cred.CredentialBlobSize = (uint)bytes.Length;
+        cred.CredentialBlob = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, cred.CredentialBlob, bytes.Length);
+        cred.Persist = 2; // CRED_PERSIST_LOCAL_MACHINE
+        bool ok = CredWrite(ref cred, 0);
+        Marshal.FreeHGlobal(cred.CredentialBlob);
+        return ok;
+    }
+}
+"@
+Add-Type -TypeDefinition $code -Language CSharp
+if (-not [WinCredHelper]::WriteGeneric('${safeTarget}', '${safeUser}', '${safeSecret}')) { exit 1 }
+`;
+        const encoded = Buffer.from(psCode, 'utf16le').toString('base64');
+        return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+    }
+    static buildWinCredReadScript(targetName) {
+        const safeTarget = targetName.replace(/'/g, "''");
+        const psCode = `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinCredReader {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CredRead(string target, uint type, int reservedFlag, out IntPtr credentialPtr);
+    [DllImport("advapi32.dll", EntryPoint = "CredFree", SetLastError = true)]
+    public static extern void CredFree([In] IntPtr cred);
+    public static string ReadGeneric(string target) {
+        IntPtr credPtr;
+        if (!CredRead(target, 1, 0, out credPtr)) return "";
+        try {
+            CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(credPtr, typeof(CREDENTIAL));
+            if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) return "";
+            byte[] bytes = new byte[cred.CredentialBlobSize];
+            Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
+            return Encoding.UTF8.GetString(bytes);
+        } finally {
+            CredFree(credPtr);
+        }
+    }
+}
+"@
+Add-Type -TypeDefinition $code -Language CSharp
+Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
+`;
+        const encoded = Buffer.from(psCode, 'utf16le').toString('base64');
+        return `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
+    }
+    importAntigravityKeychainSession(platformOverride) {
+        const currentPlatform = platformOverride || process.platform;
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'win32')
             return null;
         try {
             const { execSync } = require('child_process');
-            const raw = execSync('security find-generic-password -a "antigravity" -s "gemini" -w', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+            let raw = '';
+            if (currentPlatform === 'darwin') {
+                raw = execSync('security find-generic-password -a "antigravity" -s "gemini" -w', {
+                    stdio: ['ignore', 'pipe', 'ignore']
+                })
+                    .toString()
+                    .trim();
+            }
+            else if (currentPlatform === 'win32') {
+                raw = execSync(ProfileManager.buildWinCredReadScript('gemini:antigravity'), {
+                    stdio: ['ignore', 'pipe', 'ignore']
+                })
+                    .toString()
+                    .trim();
+            }
             if (!raw)
                 return null;
             const b64 = raw.replace(/^go-keyring-base64:/, '');
@@ -336,11 +469,67 @@ class ProfileManager {
             const refreshToken = tokenObj.refresh_token;
             const expiry = tokenObj.expiry ? new Date(tokenObj.expiry).getTime() : Date.now() + 3600 * 1000;
             const prof = this.addDirectTokenProfile(email, email, accessToken, refreshToken, expiry);
-            console.log(`[Auto-Import] Đã tự động kết nối tài khoản Antigravity từ macOS Keychain: ${email}`);
+            console.log(`[Auto-Import] Đã tự động kết nối tài khoản Antigravity từ System Keyring (${currentPlatform}): ${email}`);
             return prof;
         }
         catch (_) {
             return null;
+        }
+    }
+    exportActiveSessionToAntigravityKeychain(platformOverride) {
+        const currentPlatform = platformOverride || process.platform;
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'win32')
+            return false;
+        try {
+            const profiles = this.listProfiles();
+            const activeName = this.getActiveProfileName();
+            let targetProfileName = null;
+            if (activeName && !activeName.startsWith('ext:')) {
+                const activeSummary = profiles.find((p) => p.name === activeName);
+                if (activeSummary &&
+                    (activeSummary.type === 'oauth' || activeSummary.type === 'token') &&
+                    !activeSummary.isBlockedAntigravity) {
+                    targetProfileName = activeSummary.name;
+                }
+            }
+            if (!targetProfileName) {
+                const firstValid = profiles.find((p) => (p.type === 'oauth' || p.type === 'token') && !p.isBlockedAntigravity);
+                if (firstValid) {
+                    targetProfileName = firstValid.name;
+                }
+            }
+            if (!targetProfileName)
+                return false;
+            const raw = this.getRawProfile(targetProfileName);
+            if (!raw || !raw.tokens || !raw.tokens.access_token)
+                return false;
+            const expiryIso = raw.tokens.expiry_date
+                ? new Date(raw.tokens.expiry_date).toISOString()
+                : new Date(Date.now() + 3600 * 1000).toISOString();
+            const payload = {
+                token: {
+                    access_token: raw.tokens.access_token,
+                    token_type: 'Bearer',
+                    refresh_token: raw.tokens.refresh_token || '',
+                    expiry: expiryIso
+                },
+                id_token_email: raw.email || targetProfileName
+            };
+            const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+            const passwordValue = `go-keyring-base64:${b64}`;
+            const { execSync } = require('child_process');
+            if (currentPlatform === 'darwin') {
+                execSync(`security add-generic-password -U -a "antigravity" -s "gemini" -w "${passwordValue}"`, { stdio: 'ignore' });
+            }
+            else if (currentPlatform === 'win32') {
+                execSync(ProfileManager.buildWinCredWriteScript('gemini:antigravity', 'antigravity', passwordValue), { stdio: 'ignore' });
+            }
+            console.log(`[Auto-Export] Đã đồng bộ phiên đăng nhập của [${raw.email || targetProfileName}] vào Antigravity IDE System Keyring (${currentPlatform}).`);
+            return true;
+        }
+        catch (e) {
+            console.warn(`[Auto-Export] Không thể đồng bộ phiên Antigravity sang System Keyring (${currentPlatform}):`, e.message);
+            return false;
         }
     }
     deleteProfile(name) {

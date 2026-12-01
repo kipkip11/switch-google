@@ -637,6 +637,8 @@
 
       const badge = document.getElementById('mitm-status-badge');
       const portBadge = document.getElementById('mitm-port-badge');
+      const modelBadge = document.getElementById('mitm-active-model-badge');
+      const modelSelect = document.getElementById('mitm-model-select');
       const btn = document.getElementById('btn-toggle-mitm');
       if (badge && btn) {
         if (info.running) {
@@ -659,6 +661,64 @@
           portBadge.className = info.port === 443 ? 'badge badge-success' : 'badge badge-warning';
         } else {
           portBadge.style.display = 'none';
+        }
+      }
+
+      // Cập nhật Model Badge
+      if (modelBadge) {
+        const displayEff = info.effectiveModel || info.directLinkModel || 'Theo IDE';
+        modelBadge.textContent = `Đang chạy Model: ${displayEff}`;
+      }
+
+      // Đồng bộ danh sách Model Combos vào optgroup của mitm-model-select
+      const combosOptGroup = document.getElementById('mitm-model-combos-optgroup');
+      if (combosOptGroup && window.SG_ALL_COMBOS) {
+        const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+        if (window.SG_ALL_COMBOS.length === 0) {
+          combosOptGroup.innerHTML = '<option disabled>Chưa có Model Combo nào</option>';
+        } else {
+          combosOptGroup.innerHTML = window.SG_ALL_COMBOS
+            .map((c) => `<option value="combo:${esc(c.id)}">📦 Combo: ${esc(c.name)} (${esc(c.strategy)})</option>`)
+            .join('');
+        }
+      }
+
+      // Cập nhật giá trị đang chọn trong select
+      if (modelSelect && info.directLinkModel) {
+        modelSelect.value = info.directLinkModel;
+      }
+
+      const mitmBanner = document.querySelector('#pane-integration .mitm-banner');
+      if (mitmBanner) {
+        let certAlertEl = document.getElementById('mitm-cert-mismatch-alert');
+        if (info.certMismatch || info.certSynced === false) {
+          if (!certAlertEl) {
+            certAlertEl = document.createElement('div');
+            certAlertEl.id = 'mitm-cert-mismatch-alert';
+            certAlertEl.style.cssText = 'margin-top: 12px; padding: 12px 14px; border-radius: 8px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.45); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;';
+            const commandsEl = mitmBanner.querySelector('.mitm-commands');
+            if (commandsEl) {
+              mitmBanner.insertBefore(certAlertEl, commandsEl);
+            } else {
+              mitmBanner.appendChild(certAlertEl);
+            }
+          }
+          const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+          certAlertEl.style.display = 'flex';
+          certAlertEl.innerHTML = `
+            <div style="flex: 1; min-width: 240px;">
+              <div style="font-weight: 700; color: #EF4444; font-size: 0.86rem;">⚠️ Cảnh báo: Chứng chỉ Root CA chưa đồng bộ với System Keychain</div>
+              <div style="font-size: 0.76rem; color: var(--text-secondary); margin-top: 3px;">
+                Antigravity IDE (Go crypto/x509) sẽ từ chối kết nối TLS nếu chứng chỉ Root CA trên đĩa (${esc((info.diskFingerprint || '').slice(0, 14))}...) khác với System Keychain (${esc((info.keychainFingerprint || 'Chưa có').slice(0, 14))}...).
+              </div>
+            </div>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <button class="btn btn-primary btn-sm" onclick="syncMitmRootCA()">🔄 Đồng bộ Root CA</button>
+              <button class="btn btn-sm" onclick="copyTrustCommand()">Copy lệnh SSL</button>
+            </div>
+          `;
+        } else if (certAlertEl) {
+          certAlertEl.style.display = 'none';
         }
       }
 
@@ -687,6 +747,42 @@
       }
     } catch (err) {
       window.SG.toast('Lỗi kết nối máy chủ: ' + (err.message || err), 'error');
+    }
+  };
+
+  window.changeMitmDirectLinkModel = async function (selectedModel) {
+    if (!selectedModel) return;
+    try {
+      const res = await fetch('/api/mitm/model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: selectedModel })
+      });
+      const data = await res.json();
+      if (data.success) {
+        window.SG.toast(`Đã đổi Model Direct Link sang: ${data.effectiveModel || data.directLinkModel}`);
+        await window.checkMitmStatus();
+      } else {
+        window.SG.toast(data.error || 'Không thể đổi Model Direct Link', 'error');
+      }
+    } catch (err) {
+      window.SG.toast('Lỗi kết nối máy chủ: ' + (err.message || err), 'error');
+    }
+  };
+
+  window.syncMitmRootCA = async function () {
+    window.SG.toast('Đang đồng bộ chứng chỉ Root CA vào System Keychain...');
+    try {
+      const res = await fetch('/api/mitm/cert/sync', { method: 'POST' });
+      const data = await res.json();
+      if (data.synced) {
+        window.SG.toast(data.message || 'Đã đồng bộ chứng chỉ Root CA thành công!');
+      } else {
+        window.SG.toast(data.message || 'Cần chạy lệnh sudo trong Terminal để đồng bộ Root CA', 'warning');
+      }
+      await window.checkMitmStatus();
+    } catch (err) {
+      window.SG.toast('Lỗi khi đồng bộ Root CA: ' + (err.message || err), 'error');
     }
   };
 
@@ -828,7 +924,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.5';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.6';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;
@@ -1162,10 +1258,10 @@
         const kb = (s.size / 1024).toFixed(1) + ' KB';
         const safeName = window.SG.escapeHtml(s.filename);
         return `
-          <div style="display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-bottom: 1px solid var(--border-color); gap: 8px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-bottom: 1px solid var(--border-subtle); gap: 8px;">
             <div style="min-width: 0;">
-              <div style="font-weight: 600; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${safeName}</div>
-              <div style="font-size: 0.74rem; color: var(--text-muted);">${dt} · <strong>${s.profileCount} tài khoản</strong> · ${kb} · <span class="badge badge-neutral">${window.SG.escapeHtml(s.reason)}</span></div>
+              <div style="font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${safeName}</div>
+              <div style="font-size: 0.74rem; color: var(--text-muted);">${dt} · <strong>${s.profileCount} tài khoản</strong> · ${kb} · <span class="badge badge-neutral">${window['SG']['escapeHtml'](s.reason)}</span></div>
             </div>
             <div style="display: flex; gap: 6px; flex-shrink: 0;">
               <button class="btn btn-primary btn-sm" onclick="restoreSnapshotByName('${window.SG.encodeArg(s.filename)}')">Khôi phục</button>
@@ -1381,8 +1477,17 @@
 
         if (isTransmitting) {
           pathsLeftGroup.innerHTML = `
-            <path d="${d}" stroke="rgba(20, 212, 182, 0.18)" stroke-width="7" fill="none" />
+            <path id="smart-path-left" d="${d}" stroke="rgba(20, 212, 182, 0.22)" stroke-width="7" fill="none" class="smart-cable-laser-pulse" />
             <path d="${d}" class="smart-cable-laser" stroke="url(#grad-laser-flow)" stroke-width="3.2" />
+            <!-- Hiệu ứng chuyển động hạt photon truyền dữ liệu Client -> Hub -->
+            <circle r="4.5" class="smart-data-packet">
+              <animateMotion dur="0.9s" repeatCount="indefinite" path="${d}" />
+            </circle>
+            <circle r="3" fill="#38bdf8" opacity="0.85">
+              <animateMotion dur="0.9s" begin="0.45s" repeatCount="indefinite" path="${d}" />
+            </circle>
+            <circle cx="${startX}" cy="${startY}" r="5" fill="none" stroke="#14d4b6" class="smart-pulse-wave" />
+            <circle cx="${endX}" cy="${endY}" r="5" fill="none" stroke="#38bdf8" class="smart-pulse-wave" />
           `;
         } else {
           pathsLeftGroup.innerHTML = `
@@ -1418,17 +1523,26 @@
 
       if (isTarget && isTransmitting) {
         pathsSvg += `
-          <path d="${d}" stroke="rgba(20, 212, 182, 0.24)" stroke-width="8" fill="none" />
+          <path id="smart-path-right-${idx}" d="${d}" stroke="rgba(20, 212, 182, 0.28)" stroke-width="8" fill="none" class="smart-cable-laser-pulse" />
           <path d="${d}" class="smart-cable-laser" stroke="url(#grad-laser-flow)" stroke-width="3.4" />
+          <!-- Hiệu ứng chuyển động luồng hạt photon truyền dữ liệu Hub -> Target Model -->
+          <circle r="5" class="smart-data-packet">
+            <animateMotion dur="0.8s" repeatCount="indefinite" path="${d}" />
+          </circle>
+          <circle r="3.2" fill="#38bdf8" opacity="0.9">
+            <animateMotion dur="0.8s" begin="0.4s" repeatCount="indefinite" path="${d}" />
+          </circle>
+          <circle cx="0" cy="${startY}" r="5" fill="none" stroke="#14d4b6" class="smart-pulse-wave" />
+          <circle cx="${width}" cy="${endY}" r="5" fill="none" stroke="#38bdf8" class="smart-pulse-wave" />
         `;
 
         // HUD Floating Badge trên đường cáp đang truyền dữ liệu thực tế
         const midX = width * 0.5;
         const midY = (startY + endY) / 2;
         floatingBadges += `
-          <g transform="translate(${midX - 36}, ${midY - 11})">
-            <rect width="72" height="20" rx="5" fill="#0B132B" stroke="#14d4b6" stroke-width="1.3" />
-            <text x="36" y="10.5" font-family="var(--font-mono)" font-size="9.2px" font-weight="700" fill="#14d4b6" text-anchor="middle" dominant-baseline="middle">⚡ ROUTING</text>
+          <g transform="translate(${midX - 40}, ${midY - 11})">
+            <rect width="80" height="22" rx="5" fill="#0B132B" stroke="#14d4b6" stroke-width="1.3" style="filter: drop-shadow(0 0 6px rgba(20,212,182,0.4));" />
+            <text x="40" y="11.5" font-family="var(--font-mono)" font-size="9.5px" font-weight="700" fill="#14d4b6" text-anchor="middle" dominant-baseline="middle">⚡ TRANSMITTING</text>
           </g>
         `;
       } else if (isTarget && !isTransmitting) {

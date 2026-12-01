@@ -52,6 +52,30 @@ describe('CertManager X509v3 & Go Compatibility', () => {
     expect(linuxCmd).toContain('ca-certificates');
 
     const winCmd = CertManager.getTrustCommand('win32');
+    expect(winCmd).toContain('certutil -user -addstore -f "ROOT"');
     expect(winCmd).toContain('certutil -addstore -f "ROOT"');
+  });
+
+  test('MAC-08: should build combined-ca-bundle.pem on win32 with tls.rootCertificates (>50 certs) and compute fingerprints without openssl', () => {
+    CertManager.ensureRootCA();
+    const bundlePath = CertManager.ensureCombinedCaBundle('win32');
+    expect(fs.existsSync(bundlePath)).toBe(true);
+
+    const bundleContent = fs.readFileSync(bundlePath, 'utf8');
+    const certBlocks = bundleContent.split('-----BEGIN CERTIFICATE-----').length - 1;
+    expect(certBlocks).toBeGreaterThan(50);
+    expect(bundleContent).toContain('# BEGIN SWITCH-GOOGLE ROOT CA');
+    expect(bundleContent).toContain('# END SWITCH-GOOGLE ROOT CA');
+
+    // Khôi phục lại bundle mặc định của hệ thống hiện tại
+    CertManager.ensureCombinedCaBundle();
+
+    const caPath = path.join(CertManager.getMitmDir(), 'rootCA.crt');
+    const caPem = fs.readFileSync(caPath, 'utf8');
+    const fps = CertManager.computeCertFingerprints(caPem);
+    expect(fps).not.toBeNull();
+    expect(fps!.sha256).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+    expect(fps!.sha1).toMatch(/^([0-9A-F]{2}:){19}[0-9A-F]{2}$/);
+    expect(fps!.serialNumber.length).toBeGreaterThan(4);
   });
 });

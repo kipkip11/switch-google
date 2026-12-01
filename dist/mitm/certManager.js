@@ -37,14 +37,20 @@ exports.CertManager = void 0;
 const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
 const os = __importStar(require("os"));
+const tls = __importStar(require("tls"));
+const crypto = __importStar(require("crypto"));
 const forge = __importStar(require("node-forge"));
 class CertManager {
     static mitmDir = path.join(os.homedir(), '.config', 'switch-google', 'mitm');
     static caKeyPath = path.join(CertManager.mitmDir, 'rootCA.key');
     static caCertPath = path.join(CertManager.mitmDir, 'rootCA.crt');
+    static combinedBundlePath = path.join(CertManager.mitmDir, 'combined-ca-bundle.pem');
     static certsDir = path.join(CertManager.mitmDir, 'certs');
     static getMitmDir() {
         return this.mitmDir;
+    }
+    static getCombinedCaBundlePath() {
+        return this.combinedBundlePath;
     }
     static ensureRootCA() {
         if (!fs.existsSync(this.mitmDir)) {
@@ -108,10 +114,168 @@ class CertManager {
             fs.writeFileSync(this.caKeyPath, pemKey, { encoding: 'utf8', mode: 0o600 });
             fs.writeFileSync(this.caCertPath, pemCert, { encoding: 'utf8', mode: 0o644 });
         }
+        this.ensureCombinedCaBundle();
+        try {
+            this.injectAntigravityIdeSettings();
+        }
+        catch (_) { }
         return {
             key: fs.readFileSync(this.caKeyPath),
             cert: fs.readFileSync(this.caCertPath)
         };
+    }
+    static computeCertFingerprints(certPem) {
+        try {
+            if (typeof crypto.X509Certificate === 'function') {
+                const x509 = new crypto.X509Certificate(certPem);
+                return {
+                    sha256: String(x509.fingerprint256 || '').toUpperCase(),
+                    sha1: String(x509.fingerprint || '').toUpperCase(),
+                    serialNumber: String(x509.serialNumber || '').toUpperCase()
+                };
+            }
+        }
+        catch (_) { }
+        try {
+            const cert = forge.pki.certificateFromPem(certPem);
+            const asn1 = forge.pki.certificateToAsn1(cert);
+            const derBytes = forge.asn1.toDer(asn1).getBytes();
+            const sha256Hex = forge.md.sha256.create().update(derBytes).digest().toHex().toUpperCase();
+            const sha1Hex = forge.md.sha1.create().update(derBytes).digest().toHex().toUpperCase();
+            const formatColon = (hex) => hex.match(/.{1,2}/g)?.join(':') || hex;
+            return {
+                sha256: formatColon(sha256Hex),
+                sha1: formatColon(sha1Hex),
+                serialNumber: String(cert.serialNumber || '').toUpperCase()
+            };
+        }
+        catch {
+            return null;
+        }
+    }
+    static ensureCombinedCaBundle(platformOverride) {
+        try {
+            const rootCertPem = fs.existsSync(this.caCertPath) ? fs.readFileSync(this.caCertPath, 'utf8').trim() : '';
+            if (!rootCertPem)
+                return this.combinedBundlePath;
+            const currentPlatform = platformOverride || process.platform;
+            let systemBundle = '';
+            if (currentPlatform !== 'win32') {
+                const sysCandidates = ['/etc/ssl/cert.pem', '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt'];
+                for (const candidate of sysCandidates) {
+                    if (fs.existsSync(candidate)) {
+                        try {
+                            systemBundle = fs.readFileSync(candidate, 'utf8');
+                            break;
+                        }
+                        catch (_) { }
+                    }
+                }
+            }
+            if (!systemBundle || !systemBundle.includes('-----BEGIN CERTIFICATE-----')) {
+                systemBundle = (tls.rootCertificates || []).join('\n');
+            }
+            // Loại bỏ block SWITCH-GOOGLE cũ (nếu có) trước khi nối block mới
+            const cleanedSys = systemBundle
+                .replace(/# BEGIN SWITCH-GOOGLE ROOT CA[\s\S]*?# END SWITCH-GOOGLE ROOT CA\n?/g, '')
+                .trim();
+            const combinedContent = `${cleanedSys}\n\n# BEGIN SWITCH-GOOGLE ROOT CA\n${rootCertPem}\n# END SWITCH-GOOGLE ROOT CA\n`;
+            let needWrite = true;
+            if (!platformOverride && fs.existsSync(this.combinedBundlePath)) {
+                try {
+                    const existing = fs.readFileSync(this.combinedBundlePath, 'utf8');
+                    if (existing.includes(rootCertPem) && existing.length >= cleanedSys.length) {
+                        needWrite = false;
+                    }
+                }
+                catch (_) { }
+            }
+            if (needWrite) {
+                fs.writeFileSync(this.combinedBundlePath, combinedContent, { encoding: 'utf8', mode: 0o644 });
+            }
+        }
+        catch (e) {
+            console.warn('[CertManager] Không thể tạo combined-ca-bundle.pem:', e.message);
+        }
+        return this.combinedBundlePath;
+    }
+    static injectAntigravityIdeSettings() {
+        this.ensureCombinedCaBundle();
+        const home = os.homedir();
+        const candidates = [
+            path.join(home, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'settings.json'),
+            path.join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'settings.json'),
+            path.join(home, '.config', 'Antigravity IDE', 'User', 'settings.json'),
+            path.join(home, '.config', 'Antigravity', 'User', 'settings.json')
+        ];
+        if (process.env.APPDATA) {
+            candidates.push(path.join(process.env.APPDATA, 'Antigravity IDE', 'User', 'settings.json'), path.join(process.env.APPDATA, 'Antigravity', 'User', 'settings.json'));
+        }
+        let updatedAny = false;
+        let firstUpdatedPath = null;
+        for (const settingsPath of candidates) {
+            const userDir = path.dirname(settingsPath);
+            const appDir = path.dirname(userDir);
+            if (!fs.existsSync(settingsPath) && !fs.existsSync(appDir)) {
+                continue;
+            }
+            try {
+                if (!fs.existsSync(userDir)) {
+                    fs.mkdirSync(userDir, { recursive: true });
+                }
+                let currentSettings = {};
+                if (fs.existsSync(settingsPath)) {
+                    const raw = fs.readFileSync(settingsPath, 'utf8').trim();
+                    if (raw) {
+                        currentSettings = JSON.parse(raw);
+                    }
+                }
+                const bundlePath = this.combinedBundlePath;
+                const needUpdate = currentSettings['antigravity.caCertificates'] !== bundlePath ||
+                    currentSettings['geminicodeassist.agent.additionalTrustedCertificates'] !== bundlePath ||
+                    currentSettings['http.proxyStrictSSL'] !== false;
+                if (needUpdate) {
+                    currentSettings['antigravity.caCertificates'] = bundlePath;
+                    currentSettings['geminicodeassist.agent.additionalTrustedCertificates'] = bundlePath;
+                    currentSettings['http.proxyStrictSSL'] = false;
+                    fs.writeFileSync(settingsPath, JSON.stringify(currentSettings, null, 4) + '\n', {
+                        encoding: 'utf8',
+                        mode: 0o644
+                    });
+                }
+                updatedAny = true;
+                if (!firstUpdatedPath)
+                    firstUpdatedPath = settingsPath;
+            }
+            catch (e) {
+                console.warn(`[CertManager] Không thể cập nhật settings.json tại ${settingsPath}:`, e.message);
+            }
+        }
+        return { updated: updatedAny, settingsPath: firstUpdatedPath };
+    }
+    static syncSystemSslCertPem() {
+        if (process.platform !== 'darwin' && process.platform !== 'linux')
+            return false;
+        const sysCertPemPath = '/etc/ssl/cert.pem';
+        if (!fs.existsSync(sysCertPemPath) || !fs.existsSync(this.caCertPath))
+            return false;
+        try {
+            const rootCertPem = fs.readFileSync(this.caCertPath, 'utf8').trim();
+            const currentSysPem = fs.readFileSync(sysCertPemPath, 'utf8');
+            // Kiểm tra idempotent: nếu đã chứa đúng cert hiện tại thì không ghi lại
+            if (currentSysPem.includes(rootCertPem)) {
+                return true;
+            }
+            const cleaned = currentSysPem
+                .replace(/\n*# BEGIN SWITCH-GOOGLE ROOT CA[\s\S]*?# END SWITCH-GOOGLE ROOT CA\n*/g, '\n')
+                .trimEnd();
+            const updatedPem = `${cleaned}\n\n# BEGIN SWITCH-GOOGLE ROOT CA\n${rootCertPem}\n# END SWITCH-GOOGLE ROOT CA\n`;
+            fs.writeFileSync(sysCertPemPath, updatedPem, { encoding: 'utf8' });
+            return true;
+        }
+        catch {
+            return false;
+        }
     }
     static getCertForDomain(domain) {
         const root = this.ensureRootCA();
@@ -162,49 +326,198 @@ class CertManager {
             cert: fs.readFileSync(domainCert)
         };
     }
-    static isCertTrusted() {
-        if (process.platform === 'darwin') {
+    static checkKeychainSyncStatus(platformOverride) {
+        if (!fs.existsSync(this.caCertPath)) {
+            return { synced: false, diskFingerprint: null, keychainFingerprint: null };
+        }
+        const certPem = fs.readFileSync(this.caCertPath, 'utf8');
+        const fps = this.computeCertFingerprints(certPem);
+        const diskFingerprint = fps ? fps.sha256 : null;
+        const currentPlatform = platformOverride || process.platform;
+        if (currentPlatform === 'darwin') {
             try {
                 const { execSync } = require('child_process');
-                if (!fs.existsSync(this.caCertPath))
-                    return false;
-                const currentSha = execSync(`openssl x509 -in "${this.caCertPath}" -noout -fingerprint -sha256 2>/dev/null || true`, { encoding: 'utf8' }).trim();
+                if (!diskFingerprint) {
+                    return { synced: false, diskFingerprint: null, keychainFingerprint: null };
+                }
                 const sysCerts = execSync(`security find-certificate -a -c "Switch Google Root CA" -p /Library/Keychains/System.keychain 2>/dev/null || true`, { encoding: 'utf8' });
-                if (!sysCerts || !sysCerts.includes('BEGIN CERTIFICATE'))
-                    return false;
-                // Check fingerprint match between current caCert and system keychain certs
-                const matchesFingerprint = sysCerts.split('-----END CERTIFICATE-----').some((block) => {
+                if (!sysCerts || !sysCerts.includes('BEGIN CERTIFICATE')) {
+                    return { synced: false, diskFingerprint, keychainFingerprint: null };
+                }
+                let matchedFp = null;
+                let lastFp = null;
+                for (const block of sysCerts.split('-----END CERTIFICATE-----')) {
                     if (!block.includes('-----BEGIN CERTIFICATE-----'))
-                        return false;
+                        continue;
                     try {
                         const certText = `${block.trim()}\n-----END CERTIFICATE-----`;
-                        const fp = execSync(`echo "${certText}" | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true`, { encoding: 'utf8' }).trim();
-                        return fp && fp === currentSha;
+                        const blockFp = this.computeCertFingerprints(certText)?.sha256 || null;
+                        if (blockFp) {
+                            lastFp = blockFp;
+                            if (blockFp === diskFingerprint) {
+                                matchedFp = blockFp;
+                                break;
+                            }
+                        }
                     }
                     catch {
-                        return false;
+                        // ignore malformed cert block
                     }
-                });
-                if (!matchesFingerprint)
-                    return false;
-                return execSync(`security verify-cert -c "${this.caCertPath}" -p ssl 2>&1 || true`, { encoding: 'utf8' }).includes('...certificate verification successful');
+                }
+                const keychainFingerprint = matchedFp || lastFp;
+                if (!matchedFp) {
+                    return { synced: false, diskFingerprint, keychainFingerprint };
+                }
+                const verified = execSync(`security verify-cert -c "${this.caCertPath}" -p ssl 2>&1 || true`, { encoding: 'utf8' }).includes('...certificate verification successful');
+                return {
+                    synced: verified,
+                    diskFingerprint,
+                    keychainFingerprint
+                };
             }
             catch {
-                return false;
+                return { synced: false, diskFingerprint, keychainFingerprint: null };
             }
         }
-        return fs.existsSync(this.caCertPath);
+        if (currentPlatform === 'win32') {
+            try {
+                if (!fps || !diskFingerprint) {
+                    return { synced: false, diskFingerprint: null, keychainFingerprint: null };
+                }
+                const { execSync } = require('child_process');
+                const sha1Compact = fps.sha1.replace(/:/g, '').toUpperCase();
+                const sha256Compact = fps.sha256.replace(/:/g, '').toUpperCase();
+                const serialCompact = fps.serialNumber.replace(/:/g, '').toUpperCase();
+                let storeOutput = '';
+                try {
+                    storeOutput += execSync('certutil -user -verifystore "ROOT" "Switch Google Root CA"', {
+                        encoding: 'utf8',
+                        stdio: ['ignore', 'pipe', 'ignore']
+                    });
+                }
+                catch (_) { }
+                try {
+                    storeOutput += '\n' + execSync('certutil -verifystore "ROOT" "Switch Google Root CA"', {
+                        encoding: 'utf8',
+                        stdio: ['ignore', 'pipe', 'ignore']
+                    });
+                }
+                catch (_) { }
+                const normalizedOut = storeOutput.replace(/[\s:-]/g, '').toUpperCase();
+                const matched = (sha1Compact.length > 0 && normalizedOut.includes(sha1Compact)) ||
+                    (sha256Compact.length > 0 && normalizedOut.includes(sha256Compact)) ||
+                    (serialCompact.length > 4 && normalizedOut.includes(serialCompact));
+                return {
+                    synced: matched,
+                    diskFingerprint,
+                    keychainFingerprint: matched ? diskFingerprint : null
+                };
+            }
+            catch {
+                return { synced: false, diskFingerprint, keychainFingerprint: null };
+            }
+        }
+        return {
+            synced: fs.existsSync(this.caCertPath),
+            diskFingerprint: diskFingerprint || 'non-darwin',
+            keychainFingerprint: diskFingerprint || 'non-darwin'
+        };
+    }
+    static syncRootCAToKeychain(platformOverride) {
+        this.ensureRootCA();
+        const currentPlatform = platformOverride || process.platform;
+        const combinedBundlePath = this.ensureCombinedCaBundle(currentPlatform);
+        try {
+            this.injectAntigravityIdeSettings();
+        }
+        catch (_) { }
+        let systemCertPemSynced = this.syncSystemSslCertPem();
+        if (currentPlatform === 'darwin') {
+            try {
+                const { execSync } = require('child_process');
+                if (typeof process.getuid === 'function' && process.getuid() === 0) {
+                    execSync(`security delete-certificate -c "Switch Google Root CA" /Library/Keychains/System.keychain 2>/dev/null || true`, { stdio: 'ignore' });
+                    execSync(`security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${this.caCertPath}"`, { stdio: 'ignore' });
+                    systemCertPemSynced = this.syncSystemSslCertPem();
+                }
+                else {
+                    // Thêm vào user login keychain không cần quyền root/sudo
+                    const loginKeychain = `${process.env.HOME || ''}/Library/Keychains/login.keychain-db`;
+                    try {
+                        execSync(`security add-trusted-cert -r trustRoot -k "${loginKeychain}" "${this.caCertPath}"`, { stdio: 'ignore' });
+                    }
+                    catch {
+                        execSync(this.getTrustCommand('darwin'), { stdio: 'ignore' });
+                    }
+                }
+            }
+            catch (e) {
+                const st = this.checkKeychainSyncStatus('darwin');
+                return {
+                    success: st.synced,
+                    synced: st.synced,
+                    message: st.synced
+                        ? 'Chứng chỉ Root CA đã được đồng bộ trong System Keychain.'
+                        : `Không thể tự động ghi vào System Keychain (${e.message || 'cần quyền root/sudo'}). Vui lòng chạy lệnh: ${this.getTrustCommand('darwin')}`,
+                    diskFingerprint: st.diskFingerprint,
+                    keychainFingerprint: st.keychainFingerprint,
+                    combinedBundlePath,
+                    systemCertPemSynced
+                };
+            }
+        }
+        else if (currentPlatform === 'win32') {
+            try {
+                const { execSync } = require('child_process');
+                try {
+                    execSync(`certutil -user -addstore -f "ROOT" "${this.caCertPath}"`, { stdio: 'ignore' });
+                }
+                catch {
+                    execSync(`certutil -addstore -f "ROOT" "${this.caCertPath}"`, { stdio: 'ignore' });
+                }
+            }
+            catch (e) {
+                const st = this.checkKeychainSyncStatus('win32');
+                return {
+                    success: st.synced,
+                    synced: st.synced,
+                    message: st.synced
+                        ? 'Chứng chỉ Root CA đã được đồng bộ vào Windows Certificate Store.'
+                        : `Không thể tự động ghi vào Windows Certificate Store (${e.message || 'cần quyền Admin'}). Vui lòng chạy lệnh: ${this.getTrustCommand('win32')}`,
+                    diskFingerprint: st.diskFingerprint,
+                    keychainFingerprint: st.keychainFingerprint,
+                    combinedBundlePath,
+                    systemCertPemSynced
+                };
+            }
+        }
+        const status = this.checkKeychainSyncStatus(currentPlatform);
+        return {
+            success: status.synced,
+            synced: status.synced,
+            message: status.synced
+                ? 'Đã đồng bộ chứng chỉ Root CA vào System Trust Store và CA Bundle thành công!'
+                : 'Chứng chỉ Root CA vẫn chưa khớp với System Trust Store.',
+            diskFingerprint: status.diskFingerprint,
+            keychainFingerprint: status.keychainFingerprint,
+            combinedBundlePath,
+            systemCertPemSynced
+        };
+    }
+    static isCertTrusted() {
+        return this.checkKeychainSyncStatus().synced;
     }
     static getTrustCommand(platformOverride) {
         const platform = platformOverride || process.platform;
         if (platform === 'darwin') {
-            return `sudo security delete-certificate -c "Switch Google Root CA" /Library/Keychains/System.keychain 2>/dev/null || true; sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${this.caCertPath}"`;
+            const loginKeychain = `${process.env.HOME || ''}/Library/Keychains/login.keychain-db`;
+            return `security add-trusted-cert -r trustRoot -k "${loginKeychain}" "${this.caCertPath}" || (sudo security delete-certificate -c "Switch Google Root CA" /Library/Keychains/System.keychain 2>/dev/null || true; sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${this.caCertPath}" && sudo sh -c 'grep -q "Switch Google Root CA" /etc/ssl/cert.pem 2>/dev/null || (printf "\\n# BEGIN SWITCH-GOOGLE ROOT CA\\n" >> /etc/ssl/cert.pem && cat "${this.caCertPath}" >> /etc/ssl/cert.pem && printf "\\n# END SWITCH-GOOGLE ROOT CA\\n" >> /etc/ssl/cert.pem)')`;
         }
         if (platform === 'linux') {
             return `sudo cp "${this.caCertPath}" /usr/local/share/ca-certificates/switch-google.crt && sudo update-ca-certificates`;
         }
-        // Windows: Sử dụng certutil (yêu cầu quyền Admin)
-        return `certutil -addstore -f "ROOT" "${this.caCertPath}"`;
+        // Windows: Ưu tiên Current User Root Store không cần Admin hoặc Machine Store
+        return `certutil -user -addstore -f "ROOT" "${this.caCertPath}" || certutil -addstore -f "ROOT" "${this.caCertPath}"`;
     }
 }
 exports.CertManager = CertManager;

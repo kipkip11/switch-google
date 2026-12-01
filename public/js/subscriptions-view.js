@@ -54,9 +54,9 @@
       const expiresAt = p.planExpiresAt || p.expiresAt || 'Không xác định';
 
       return `
-        <tr style="border-bottom: 1px solid var(--border-color); transition: background 0.2s;" onmouseover="this.style.background='var(--bg-canvas)'" onmouseout="this.style.background='transparent'">
+        <tr style="border-bottom: 1px solid var(--border-subtle); transition: background 0.2s;" onmouseover="this.style.background='var(--bg-subtle)'" onmouseout="this.style.background='transparent'">
           <td style="padding: 14px 20px;">
-            <div style="font-weight: 600; color: var(--text-main);">${esc(p.email || p.name)}</div>
+            <div style="font-weight: 600; color: var(--text-primary);">${esc(p.email || p.name)}</div>
             <div style="font-size: 0.76rem; color: var(--text-muted); font-family: var(--font-mono);">${esc(p.name)}</div>
           </td>
           <td style="padding: 14px 20px;">
@@ -66,7 +66,7 @@
             <strong style="color: var(--brand-text); font-size: 0.9rem;">${esc(planTier)}</strong>
           </td>
           <td style="padding: 14px 20px;">
-            <div style="font-family: var(--font-mono); font-size: 0.84rem; color: ${isExpired ? 'var(--status-err)' : 'var(--text-main)'};">
+            <div style="font-family: var(--font-mono); font-size: 0.84rem; color: ${isExpired ? 'var(--status-err)' : 'var(--text-primary)'};">
               ${esc(expiresAt)}
             </div>
           </td>

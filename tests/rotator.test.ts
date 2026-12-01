@@ -217,4 +217,48 @@ describe('AccountRotator', () => {
     // Should only be in cooldown
     expect(testedAccount.linkStatus).toBe('cooldown');
   });
+
+  test('should fail over to another account when the first account returns 404 even with requestsPerTurn > 1', async () => {
+    rotator.setRotationConfig({ strategy: 'round-robin', requestsPerTurn: 100, tokensPerTurn: 50000 });
+    const tried: string[] = [];
+
+    const { result, accountUsed } = await rotator.executeWithFailover(async (creds) => {
+      tried.push(creds.profile);
+      if (tried.length === 1) {
+        const err: any = new Error('{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}');
+        err.status = 404;
+        throw err;
+      }
+      return 'ok-from-second';
+    });
+
+    expect(result).toBe('ok-from-second');
+    expect(tried).toHaveLength(2);
+    expect(accountUsed).toBe(tried[1]);
+    // First failing account should be put on cooldown and not stay stuck as currentTurnAccount
+    const firstPort = rotator.getPortStatuses().find(p => p.profile === tried[0])!;
+    expect(firstPort.linkStatus).toBe('cooldown');
+  });
+
+  test('should abort early when 2 different accounts return 404 for the same model', async () => {
+    const tried: string[] = [];
+
+    await expect(
+      rotator.executeWithFailover(async (creds) => {
+        tried.push(creds.profile);
+        const err: any = new Error('Requested entity was not found.');
+        err.status = 404;
+        throw err;
+      })
+    ).rejects.toThrow('Requested entity was not found.');
+
+    expect(tried).toHaveLength(2);
+  });
+
+  test('sanitizeHeaderValue should strip Vietnamese diacritics and non-ASCII characters', async () => {
+    const { sanitizeHeaderValue } = await import('../src/server/openaiAdapter');
+    expect(sanitizeHeaderValue('OpenRouter.ai (Toàn bộ 200+ models)')).toBe('OpenRouter.ai (Toan bo 200+ models)');
+    expect(sanitizeHeaderValue('Đại học Quốc gia 🚀')).toBe('Dai hoc Quoc gia');
+    expect(sanitizeHeaderValue('')).toBe('unknown');
+  });
 });

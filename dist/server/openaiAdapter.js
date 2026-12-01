@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.sanitizeHeaderValue = sanitizeHeaderValue;
 exports.createOpenAiRouter = createOpenAiRouter;
 const express_1 = require("express");
 const crypto_1 = __importDefault(require("crypto"));
@@ -13,6 +14,21 @@ const modelFallback_1 = require("../services/modelFallback");
 const externalProviders_1 = require("../services/externalProviders");
 const smartRouter_1 = require("../services/smartRouter");
 const ANTIGRAVITY_SYSTEM_INSTRUCTION = 'You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding. You are pair programming with a USER to solve their coding task.';
+/**
+ * Chuẩn hóa chuỗi giá trị HTTP Header về ASCII hợp lệ (RFC 7230) để tránh lỗi
+ * Node.js ERR_INVALID_CHAR khi tên Provider/Account chứa tiếng Việt có dấu.
+ */
+function sanitizeHeaderValue(value) {
+    if (!value)
+        return 'unknown';
+    const ascii = String(value)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[đĐ]/g, (ch) => (ch === 'đ' ? 'd' : 'D'))
+        .replace(/[^\x20-\x7E]/g, '')
+        .trim();
+    return ascii || 'unknown';
+}
 const DEFAULT_THINKING_AG_SIGNATURE = 'EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2';
 /**
  * Ánh xạ model request từ client (Hermes/OpenAI) sang upstream model của Antigravity
@@ -732,8 +748,8 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                             res.setHeader('Content-Type', 'text/event-stream');
                             res.setHeader('Cache-Control', 'no-cache');
                             res.setHeader('Connection', 'keep-alive');
-                            res.setHeader('X-Account-Used', extProv.name);
-                            res.setHeader('X-Model-Used', chosenExtModel);
+                            res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
+                            res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
                             if (proxyRes.body) {
                                 const reader = proxyRes.body.getReader();
                                 let providerTokens = 0;
@@ -778,8 +794,8 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                         }
                         else {
                             const resJson = await proxyRes.json();
-                            res.setHeader('X-Account-Used', extProv.name);
-                            res.setHeader('X-Model-Used', chosenExtModel);
+                            res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
+                            res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
                             const usedTok = resJson.usage?.total_tokens || 150;
                             rotator.recordSuccess(providerKey, usedTok);
                             tracker_1.usageTracker.record({
@@ -824,8 +840,8 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                         res.setHeader('Cache-Control', 'no-cache, no-transform');
                         res.setHeader('Connection', 'keep-alive');
                         res.setHeader('X-Accel-Buffering', 'no');
-                        res.setHeader('X-Account-Used', account);
-                        res.setHeader('X-Model-Used', targetModel);
+                        res.setHeader('X-Account-Used', sanitizeHeaderValue(account));
+                        res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
                         if (typeof res.flushHeaders === 'function') {
                             res.flushHeaders();
                         }
@@ -1056,8 +1072,8 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                     }
                     const { promptTokens, completionTokens, totalTokens: nonStreamTotal } = extractUsageTokens(data);
                     const nonStreamFinishReason = mapGeminiFinishReason(candidate.finishReason, toolCalls.length > 0);
-                    res.setHeader('X-Account-Used', accountUsed);
-                    res.setHeader('X-Model-Used', targetModel);
+                    res.setHeader('X-Account-Used', sanitizeHeaderValue(accountUsed));
+                    res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
                     const choiceMessage = {
                         role: 'assistant',
                         content: contentText || null
@@ -1159,9 +1175,9 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                             res.setHeader('Content-Type', 'text/event-stream');
                             res.setHeader('Cache-Control', 'no-cache');
                             res.setHeader('Connection', 'keep-alive');
-                            res.setHeader('X-Fallback-Provider', fallbackProvider.name);
-                            res.setHeader('X-Account-Used', fallbackProvider.name);
-                            res.setHeader('X-Model-Used', fallbackBody.model);
+                            res.setHeader('X-Fallback-Provider', sanitizeHeaderValue(fallbackProvider.name));
+                            res.setHeader('X-Account-Used', sanitizeHeaderValue(fallbackProvider.name));
+                            res.setHeader('X-Model-Used', sanitizeHeaderValue(fallbackBody.model));
                             if (proxyRes.body) {
                                 const reader = proxyRes.body.getReader();
                                 let providerTokens = 0;
@@ -1206,9 +1222,9 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
                         }
                         else {
                             const data = await proxyRes.json();
-                            res.setHeader('X-Fallback-Provider', fallbackProvider.name);
-                            res.setHeader('X-Account-Used', fallbackProvider.name);
-                            res.setHeader('X-Model-Used', fallbackBody.model);
+                            res.setHeader('X-Fallback-Provider', sanitizeHeaderValue(fallbackProvider.name));
+                            res.setHeader('X-Account-Used', sanitizeHeaderValue(fallbackProvider.name));
+                            res.setHeader('X-Model-Used', sanitizeHeaderValue(fallbackBody.model));
                             const usedTok = data.usage?.total_tokens || 100;
                             rotator.recordSuccess(providerKey, usedTok);
                             tracker_1.usageTracker.record({
