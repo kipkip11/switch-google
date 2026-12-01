@@ -63,6 +63,9 @@ export class SmartRouter {
   public static isSmartModel(modelName: string): boolean {
     const m = modelName.toLowerCase();
     return (
+      m.includes('neon') ||
+      m.includes('hydrogen') ||
+      m.includes('carbon') ||
       m.includes('argon') ||
       m.includes('pro') ||
       m.includes('sonnet') ||
@@ -185,9 +188,8 @@ export class SmartRouter {
 
   public static getSmartTierScore(modelName: string): number {
     const m = modelName.toLowerCase();
-    // Ưu tiên số 1 cho Claude Sonnet 5.5 High / 3.7 Sonnet vì tốc độ phản hồi siêu nhanh (~2.2s) và chất lượng code đỉnh cao
-    if (m.includes('sonnet-5-5-high') || m.includes('3-7-sonnet')) return 105;
-    if (m.includes('argon-high') || m.includes('thinking')) return 95;
+    if (m.includes('neon-high') || m.includes('hydrogen-high') || m.includes('sonnet-5-5-high') || m.includes('3-7-sonnet')) return 105;
+    if (m.includes('neon') || m.includes('hydrogen') || m.includes('carbon') || m.includes('argon-high') || m.includes('thinking')) return 95;
     if (m.includes('argon') || m.includes('opus') || m.includes('r1')) return 90;
     if (m.includes('pro') || m.includes('sonnet') || m.includes('o1') || m.includes('o3') || m.includes('ernie-5') || m.includes('deepseek-r1') || m.includes('qwen-max')) return 80;
     return 50;
@@ -195,8 +197,8 @@ export class SmartRouter {
 
   public static getFastTierScore(modelName: string): number {
     const m = modelName.toLowerCase();
-    if (m.includes('3.8-flash-high') || m.includes('3.8-flash')) return 100;
-    if (m.includes('2.5-flash')) return 95;
+    if (m === 'gemini-3-flash' || m.includes('3.8-flash-high') || m.includes('3.8-flash')) return 100;
+    if (m.includes('3.5-flash') || m.includes('2.5-flash')) return 95;
     if (m.includes('flash') || m.includes('haiku') || m.includes('mini') || m.includes('turbo') || m.includes('ernie-speed') || m.includes('preview:free')) return 85;
     return 50;
   }

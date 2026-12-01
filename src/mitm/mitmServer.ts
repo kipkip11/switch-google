@@ -21,13 +21,14 @@ export const MANAGEMENT_ENDPOINTS = [
 export const ALLOWED_DIRECT_LINK_MODELS = [
   'ide-default',
   'smart-routing',
-  'gemini-3.8-flash-high',
-  'gemini-3.8-flash',
+  'gemini-3-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon-high',
+  'gemini-4-neon-medium',
+  'gemini-4-hydrogen-high',
+  'gemini-4-carbon-high',
   'gemini-2.5-flash',
   'gemini-2.5-pro',
-  'gemini-4-argon-high',
-  'gemini-4-argon',
-  'gemini-3.8-pro',
   'claude-sonnet-5-5-high',
   'claude-3-7-sonnet',
   'claude-3-5-sonnet'
@@ -477,10 +478,10 @@ export class MitmServer {
     modelCandidates: string[];
     activeCombo: any;
   } {
-    const rawOriginalModel = parsedBody?.model || 'gemini-3.8-flash-high';
+    const rawOriginalModel = parsedBody?.model || 'gemini-3-flash';
     const originalModel = isCloudCodeNativeModel(rawOriginalModel)
       ? rawOriginalModel
-      : 'gemini-3.8-flash-high';
+      : 'gemini-3-flash';
     const fallbackMgr = new ModelFallbackManager(this.profileManager);
     const directLinkModel = this.getDirectLinkModel();
 
@@ -494,7 +495,7 @@ export class MitmServer {
         valid.push(rawOriginalModel);
       }
       if (valid.length === 0) {
-        valid.push(originalModel, 'gemini-3.8-flash-high');
+        valid.push(originalModel, 'gemini-3-flash');
       }
       return Array.from(new Set(valid));
     };
@@ -540,7 +541,7 @@ export class MitmServer {
         const contentsOrMessages = parsedBody?.contents || parsedBody?.messages || parsedBody?.request?.contents || [];
         const tools = parsedBody?.tools || parsedBody?.request?.tools || [];
         const analysis = SmartRouter.calculateComplexity(contentsOrMessages, tools);
-        const defaultPool = ['gemini-3.8-flash-high', 'gemini-4-argon-high', 'claude-sonnet-5-5-high'];
+        const defaultPool = ['gemini-3-flash', 'gemini-4-neon-high', 'claude-sonnet-5-5-high'];
         const prioritized = SmartRouter.prioritizeModels(defaultPool, analysis.isComplex);
         const candidates = sanitizeCandidates(prioritized);
         console.log(`[MitmFastPipe] 🧠 Direct Link Smart-Routing: isComplex=${analysis.isComplex}, score=${analysis.score} -> Ưu tiên [${candidates[0]}]`);
@@ -589,7 +590,7 @@ export class MitmServer {
       parsedBody = JSON.parse(rawBodyBuffer.toString('utf8'));
     } catch (_) {}
 
-    const originalModel = parsedBody?.model || 'gemini-3.8-flash-high';
+    const originalModel = parsedBody?.model || 'gemini-3-flash';
     const { modelCandidates, activeCombo } = this.resolveGenerationModelCandidates(parsedBody);
 
     const targetHost = this.resolveTargetHost(req);

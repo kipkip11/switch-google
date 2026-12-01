@@ -57,8 +57,8 @@ class PortForwardManager {
             ].join(' && ');
         }
         if (platform === 'win32') {
-            // Windows: Sử dụng netsh interface portproxy (yêu cầu PowerShell Administrator)
-            return `powershell -Command "Start-Process netsh -ArgumentList 'interface portproxy add v4tov4 listenport=${srcPort} listenaddress=127.0.0.1 connectport=${targetPort} connectaddress=127.0.0.1' -Verb RunAs"`;
+            // Windows: Xóa rule cũ (nếu có) trước khi thêm netsh interface portproxy (PowerShell Administrator)
+            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile', '-Command', 'netsh interface portproxy delete v4tov4 listenport=${srcPort} listenaddress=127.0.0.1; netsh interface portproxy add v4tov4 listenport=${srcPort} listenaddress=127.0.0.1 connectport=${targetPort} connectaddress=127.0.0.1'"`;
         }
         // Linux: Sử dụng iptables NAT redirect cho loopback (PREROUTING + OUTPUT)
         return [

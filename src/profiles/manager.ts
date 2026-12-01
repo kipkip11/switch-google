@@ -182,7 +182,7 @@ export class ProfileManager {
         },
         body: JSON.stringify({
           project: 'aicode-consumers',
-          model: 'gemini-3.8-flash-high',
+          model: 'gemini-3-flash',
           userAgent: 'antigravity',
           request: {
             contents: [{ role: 'user', parts: [{ text: 'ping' }] }]

@@ -7,11 +7,12 @@
     {
       group: 'Google Gemini & Argon (CloudCode)',
       models: [
-        { id: 'gemini-4-argon-high', label: 'gemini-4-argon-high (Argon High - Tư duy sâu)' },
-        { id: 'gemini-4-argon', label: 'gemini-4-argon (Argon Pro)' },
-        { id: 'gemini-3.8-flash-high', label: 'gemini-3.8-flash-high (Flash High)' },
-        { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Siêu Tốc)' },
-        { id: 'gemini-3.8-pro', label: 'gemini-3.8-pro (Tư duy sâu)' },
+        { id: 'gemini-4-neon-high', label: 'gemini-4-neon-high (Gemini 4 Neon High - Tư duy sâu)' },
+        { id: 'gemini-4-neon-medium', label: 'gemini-4-neon-medium (Gemini 4 Neon Medium)' },
+        { id: 'gemini-4-hydrogen-high', label: 'gemini-4-hydrogen-high (Gemini 4 Hydrogen High)' },
+        { id: 'gemini-4-carbon-high', label: 'gemini-4-carbon-high (Gemini 4 Carbon High)' },
+        { id: 'gemini-3-flash', label: 'gemini-3-flash (Gemini 3 Flash - Siêu Tốc)' },
+        { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Flash Lite Nhẹ & Nhanh)' },
         { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
         { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
         { id: 'gemini-1.5-pro', label: 'gemini-1.5-pro' },
@@ -288,15 +289,15 @@
     if (presetKey === 'smart-pro') {
       if (titleInput) titleInput.value = 'Smart Coder';
       if (modeSelect) modeSelect.value = 'smart-routing';
-      targetModels = ['claude-sonnet-5-5-high', 'gemini-4-argon-high', 'gemini-3.8-pro', 'gemini-3.8-flash'];
+      targetModels = ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash', 'claude-sonnet-5-5-high'];
     } else if (presetKey === 'fast-pro') {
       if (titleInput) titleInput.value = 'Pro Fast';
       if (modeSelect) modeSelect.value = 'fallback';
-      targetModels = ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-2.5-flash'];
+      targetModels = ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
     } else if (presetKey === 'claude') {
       if (titleInput) titleInput.value = 'Claude Chain';
       if (modeSelect) modeSelect.value = 'smart-routing';
-      targetModels = ['claude-3-7-sonnet', 'claude-sonnet-5-5-high', 'claude-3-5-sonnet', 'gemini-4-argon-high'];
+      targetModels = ['claude-sonnet-5-5-high', 'claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-4-carbon-high'];
     }
 
     chips.forEach((chip) => {
@@ -924,7 +925,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.6';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.7';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;
@@ -1360,7 +1361,7 @@
       ? activeState.models
       : (combo?.models && combo.models.length > 0
           ? combo.models
-          : ['gemini-3.8-flash', 'gemini-3.8-pro', 'gemini-4-argon-high', 'claude-sonnet-5-5-high']);
+          : ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-4-neon-high', 'gemini-4-hydrogen-high', 'claude-sonnet-5-5-high']);
 
     const models = Array.from(new Set([...baseModels, ...extModelIds]));
     if (activeState?.targetModel && !models.includes(activeState.targetModel)) {

@@ -184,11 +184,11 @@
         : 'NO PORT';
     }
     if (lcmModelEl) {
-      lcmModelEl.textContent = latestModel || 'gemini-3.8-flash';
+      lcmModelEl.textContent = latestModel || 'gemini-3-flash';
     }
 
     const topoModelBadge = document.getElementById('topo-active-model-badge');
-    if (topoModelBadge) topoModelBadge.textContent = latestModel || 'gemini-3.8-flash';
+    if (topoModelBadge) topoModelBadge.textContent = latestModel || 'gemini-3-flash';
 
     if (!container) return;
 

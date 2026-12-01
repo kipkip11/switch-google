@@ -83,7 +83,7 @@ describe('SqliteStorage Engine', () => {
     sqlite.recordUsage({
       profile: 'acc1',
       email: 'acc1@gmail.com',
-      model: 'gemini-3.8-flash',
+      model: 'gemini-3-flash',
       promptTokens: 500,
       completionTokens: 200,
       totalTokens: 700,

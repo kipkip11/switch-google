@@ -14,32 +14,54 @@ const TARGET_DOMAINS = [
 ];
 
 export class DnsManager {
+  public static hasValidHostEntries(content: string): boolean {
+    if (!content) return false;
+    return TARGET_DOMAINS.every((domain) => {
+      const escaped = domain.replace(/\./g, '\\.');
+      const regex = new RegExp(`^\\s*127\\.0\\.0\\.1\\s+${escaped}(?:\\s|#|$)`, 'm');
+      return regex.test(content);
+    });
+  }
+
   public static isEnabled(): boolean {
     try {
       if (!fs.existsSync(HOSTS_FILE)) return false;
       const content = fs.readFileSync(HOSTS_FILE, 'utf8');
-      return content.includes(START_MARKER) && content.includes(END_MARKER);
+      return this.hasValidHostEntries(content);
     } catch {
       return false;
     }
   }
 
-  public static getEnableCommand(): string {
+  public static getWindowsEnableScript(hostsFile = 'C:\\Windows\\System32\\drivers\\etc\\hosts'): string {
+    const entries = [
+      START_MARKER,
+      ...TARGET_DOMAINS.map((d) => `127.0.0.1 ${d}`),
+      END_MARKER
+    ].map((line) => `'${line}'`).join(', ');
+    return `$h = '${hostsFile}'; $c = Get-Content -Path $h -Raw -ErrorAction SilentlyContinue; if ($null -eq $c) { $c = '' }; $c = [regex]::Replace($c, '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', '').TrimEnd(); $b = @(${entries}) -join [Environment]::NewLine; Set-Content -Path $h -Value ($c + [Environment]::NewLine + $b + [Environment]::NewLine) -Encoding ASCII; ipconfig /flushdns`;
+  }
+
+  public static getEnableCommand(platformOverride?: string): string {
+    const platform = platformOverride || process.platform;
+    if (platform === 'win32') {
+      const winHosts = process.platform === 'win32' ? HOSTS_FILE : 'C:\\Windows\\System32\\drivers\\etc\\hosts';
+      return `powershell -NoProfile -Command "${this.getWindowsEnableScript(winHosts)}"`;
+    }
+
     const lines = [
       START_MARKER,
       ...TARGET_DOMAINS.map((d) => `127.0.0.1 ${d}`),
       END_MARKER
     ].join('\\n');
-
-    if (process.platform === 'win32') {
-      return `powershell -Command "Add-Content -Path '${HOSTS_FILE}' -Value '${lines}'"`;
-    }
     return `echo "${lines}" | sudo tee -a ${HOSTS_FILE} > /dev/null`;
   }
 
-  public static getDisableCommand(): string {
-    if (process.platform === 'win32') {
-      return `powershell -Command "$content = Get-Content '${HOSTS_FILE}' -Raw; $content = $content -replace '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', ''; Set-Content '${HOSTS_FILE}' -Value $content"`;
+  public static getDisableCommand(platformOverride?: string): string {
+    const platform = platformOverride || process.platform;
+    if (platform === 'win32') {
+      const winHosts = process.platform === 'win32' ? HOSTS_FILE : 'C:\\Windows\\System32\\drivers\\etc\\hosts';
+      return `powershell -NoProfile -Command "$h = '${winHosts}'; $c = Get-Content -Path $h -Raw -ErrorAction SilentlyContinue; if ($c) { $c = [regex]::Replace($c, '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', ''); Set-Content -Path $h -Value $c -Encoding ASCII }; ipconfig /flushdns"`;
     }
     return `sudo sed -i '' '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || sudo sed -i '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE}`;
   }

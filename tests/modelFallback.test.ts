@@ -36,60 +36,62 @@ describe('ModelFallbackManager', () => {
     expect(fallbackMgr.isAutoFallbackEnabled()).toBe(true);
   });
 
-  test('should return default fallback chain for gemini-3.8-flash', () => {
-    const chain = fallbackMgr.getFallbackChain('gemini-3.8-flash');
-    expect(chain[0]).toBe('gemini-3.8-flash');
-    expect(chain).toContain('gemini-4-argon');
-    expect(chain).toContain('claude-3-7-sonnet');
+  test('should return default fallback chain for gemini-3-flash', () => {
+    const chain = fallbackMgr.getFallbackChain('gemini-3-flash');
+    expect(chain[0]).toBe('gemini-3-flash');
+    expect(chain).toContain('gemini-3.5-flash-lite');
+    expect(chain).toContain('gemini-4-neon-high');
   });
 
-  test('should return upstream fallback chain for gemini-3.8-flash-high', () => {
-    const chain = fallbackMgr.getUpstreamFallbackChain('gemini-3.8-flash-high');
-    expect(chain[0]).toBe('gemini-3.8-flash-high');
-    expect(chain).toContain('gemini-4-argon-high');
-    expect(chain).toContain('claude-sonnet-5-5-high');
+  test('should return upstream fallback chain for gemini-4-neon-high', () => {
+    const chain = fallbackMgr.getUpstreamFallbackChain('gemini-4-neon-high');
+    expect(chain[0]).toBe('gemini-4-neon-high');
+    expect(chain).toContain('gemini-4-hydrogen-high');
+    expect(chain).toContain('gemini-3-flash');
   });
 
   test('should return fallback chain for claude-3-7-sonnet', () => {
     const chain = fallbackMgr.getFallbackChain('claude-3-7-sonnet');
     expect(chain[0]).toBe('claude-3-7-sonnet');
-    expect(chain).toContain('gemini-4-argon');
-    expect(chain).toContain('gemini-3.8-flash');
+    expect(chain).toContain('gemini-4-neon-high');
+    expect(chain).toContain('gemini-3-flash');
   });
 
   test('should return only single model when auto-fallback is disabled', () => {
     fallbackMgr.setAutoFallbackEnabled(false);
-    const chain = fallbackMgr.getFallbackChain('gemini-3.8-flash');
-    expect(chain).toEqual(['gemini-3.8-flash']);
+    const chain = fallbackMgr.getFallbackChain('gemini-3-flash');
+    expect(chain).toEqual(['gemini-3-flash']);
 
-    const upstreamChain = fallbackMgr.getUpstreamFallbackChain('gemini-3.8-flash-high');
-    expect(upstreamChain).toEqual(['gemini-3.8-flash-high']);
+    const upstreamChain = fallbackMgr.getUpstreamFallbackChain('gemini-4-neon-high');
+    expect(upstreamChain).toEqual(['gemini-4-neon-high']);
   });
 
   test('should handle unknown models with heuristic fallback', () => {
     const customFlash = fallbackMgr.getFallbackChain('custom-flash-model');
     expect(customFlash[0]).toBe('custom-flash-model');
-    expect(customFlash).toContain('gemini-4-argon');
+    expect(customFlash).toContain('gemini-4-neon-high');
 
     const customPro = fallbackMgr.getFallbackChain('custom-pro-model');
     expect(customPro[0]).toBe('custom-pro-model');
-    expect(customPro).toContain('gemini-3.8-flash');
+    expect(customPro).toContain('gemini-3-flash');
   });
 
   describe('normalizeDisplayModel', () => {
-    test('should normalize CloudCode internal names and aliases to clean display names', () => {
+    test('should normalize CloudCode internal names and legacy aliases to active display names', () => {
       // Claude
       expect(normalizeDisplayModel('claude-sonnet-5-5-high')).toBe('claude-3-7-sonnet');
       expect(normalizeDisplayModel('claude-3-7-sonnet')).toBe('claude-3-7-sonnet');
       expect(normalizeDisplayModel('claude-opus-5-5-high')).toBe('claude-3-opus');
       expect(normalizeDisplayModel('claude-3-5-sonnet-20241022')).toBe('claude-3-5-sonnet');
 
-      // Gemini Flash & Pro
-      expect(normalizeDisplayModel('gemini-3.8-flash-high')).toBe('gemini-3.8-flash');
-      expect(normalizeDisplayModel('gemini-3.8-flash')).toBe('gemini-3.8-flash');
-      expect(normalizeDisplayModel('gemini-4-argon-high')).toBe('gemini-4-argon');
-      expect(normalizeDisplayModel('gemini-4-argon')).toBe('gemini-4-argon');
-      expect(normalizeDisplayModel('gemini-3.8-pro')).toBe('gemini-4-argon');
+      // Gemini Flash & Pro (legacy aliases map to active CloudCode models)
+      expect(normalizeDisplayModel('gemini-3-flash')).toBe('gemini-3-flash');
+      expect(normalizeDisplayModel('gemini-3.8-flash-high')).toBe('gemini-3-flash');
+      expect(normalizeDisplayModel('gemini-3.8-flash')).toBe('gemini-3-flash');
+      expect(normalizeDisplayModel('gemini-4-neon-high')).toBe('gemini-4-neon-high');
+      expect(normalizeDisplayModel('gemini-4-argon-high')).toBe('gemini-4-neon-high');
+      expect(normalizeDisplayModel('gemini-4-argon')).toBe('gemini-4-neon-high');
+      expect(normalizeDisplayModel('gemini-3.8-pro')).toBe('gemini-4-neon-high');
       expect(normalizeDisplayModel('gemini-2.5-pro')).toBe('gemini-2.5-pro');
 
       // GPT & DeepSeek
@@ -97,7 +99,7 @@ describe('ModelFallbackManager', () => {
       expect(normalizeDisplayModel('deepseek-r1-distill-qwen-32b')).toBe('deepseek-r1');
 
       // Fallback
-      expect(normalizeDisplayModel('')).toBe('gemini-3.8-flash');
+      expect(normalizeDisplayModel('')).toBe('gemini-3-flash');
       expect(normalizeDisplayModel('custom-company-model')).toBe('custom-company-model');
     });
   });

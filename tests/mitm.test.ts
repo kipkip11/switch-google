@@ -70,35 +70,35 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
     it('Quản lý direct_link_model: get, set và fallback sang ide-default', () => {
       expect(mitm.getDirectLinkModel()).toBe('ide-default');
 
-      mitm.setDirectLinkModel('gemini-3.8-flash-high');
-      expect(mitm.getDirectLinkModel()).toBe('gemini-3.8-flash-high');
-      expect(mitm.getStatus().directLinkModel).toBe('gemini-3.8-flash-high');
+      mitm.setDirectLinkModel('gemini-3-flash');
+      expect(mitm.getDirectLinkModel()).toBe('gemini-3-flash');
+      expect(mitm.getStatus().directLinkModel).toBe('gemini-3-flash');
 
       mitm.setDirectLinkModel('smart-routing');
       expect(mitm.getDirectLinkModel()).toBe('smart-routing');
     });
 
     it('Áp dụng ép model đơn lẻ thành công trong resolveGenerationModelCandidates', () => {
-      mitm.setDirectLinkModel('gemini-4-argon-high');
+      mitm.setDirectLinkModel('gemini-4-neon-high');
       const candidatesInfo = mitm.resolveGenerationModelCandidates({
-        model: 'gemini-3.8-flash-high',
+        model: 'gemini-3-flash',
         contents: [{ role: 'user', parts: [{ text: 'test' }] }]
       });
 
-      expect(candidatesInfo.modelCandidates[0]).toBe('gemini-4-argon-high');
+      expect(candidatesInfo.modelCandidates[0]).toBe('gemini-4-neon-high');
     });
 
     it('Áp dụng chọn Model Combo (combo:<id>) thành công', () => {
       const combo = profileManager.createCombo('Super Trio', 'fallback', [
         'gemini-2.5-pro',
-        'gemini-3.8-flash-high'
+        'gemini-3-flash'
       ]);
 
       mitm.setDirectLinkModel(`combo:${combo.id}`);
       expect(mitm.getEffectiveDirectLinkModel()).toContain('Super Trio');
 
       const candidatesInfo = mitm.resolveGenerationModelCandidates({
-        model: 'gemini-3.8-flash-high',
+        model: 'gemini-3-flash',
         contents: [{ role: 'user', parts: [{ text: 'hello' }] }]
       });
 
@@ -106,12 +106,15 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       expect(candidatesInfo.modelCandidates[0]).toBe('gemini-2.5-pro');
     });
 
-    it('ALLOWED_DIRECT_LINK_MODELS chứa đầy đủ các model cần thiết', () => {
+    it('ALLOWED_DIRECT_LINK_MODELS chứa đầy đủ các model hoạt động và không chứa model cũ đã gỡ', () => {
       expect(ALLOWED_DIRECT_LINK_MODELS).toContain('ide-default');
       expect(ALLOWED_DIRECT_LINK_MODELS).toContain('smart-routing');
-      expect(ALLOWED_DIRECT_LINK_MODELS).toContain('gemini-3.8-flash-high');
-      expect(ALLOWED_DIRECT_LINK_MODELS).toContain('gemini-4-argon-high');
+      expect(ALLOWED_DIRECT_LINK_MODELS).toContain('gemini-3-flash');
+      expect(ALLOWED_DIRECT_LINK_MODELS).toContain('gemini-4-neon-high');
+      expect(ALLOWED_DIRECT_LINK_MODELS).toContain('gemini-4-hydrogen-high');
       expect(ALLOWED_DIRECT_LINK_MODELS).toContain('claude-sonnet-5-5-high');
+      expect(ALLOWED_DIRECT_LINK_MODELS).not.toContain('gemini-3.8-flash-high');
+      expect(ALLOWED_DIRECT_LINK_MODELS).not.toContain('gemini-4-argon-high');
     });
   });
 
@@ -126,7 +129,7 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       expect(isCloudCodeNativeModel('gemini-4-neon-medium')).toBe(true);
       expect(isCloudCodeNativeModel('gemini-3.5-flash-lite')).toBe(true);
       expect(isCloudCodeNativeModel('gemini-4-hydrogen-sonar')).toBe(true);
-      expect(isCloudCodeNativeModel('gemini-3.8-flash-high')).toBe(true);
+      expect(isCloudCodeNativeModel('gemini-3-flash')).toBe(true);
       expect(isCloudCodeNativeModel('claude-sonnet-5-5-high')).toBe(true);
     });
 
@@ -134,7 +137,7 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       const aiCombo = profileManager.createCombo('AI', 'smart-routing', [
         'baidu/ernie-5.5-flash-preview:free',
         'deepseek-v3',
-        'gemini-4-argon-high'
+        'gemini-4-neon-high'
       ]);
       profileManager.setSystemActiveCombo(aiCombo.id, true);
 
@@ -155,7 +158,7 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       const mixedCombo = profileManager.createCombo('Mixed Combo', 'fallback', [
         'baidu/ernie-5.5-flash-preview:free',
         'deepseek-v3',
-        'gemini-3.8-flash-high'
+        'gemini-3-flash'
       ]);
       mitm.setDirectLinkModel(`combo:${mixedCombo.id}`);
 
@@ -166,7 +169,7 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
 
       expect(candidatesInfo.modelCandidates).not.toContain('baidu/ernie-5.5-flash-preview:free');
       expect(candidatesInfo.modelCandidates).not.toContain('deepseek-v3');
-      expect(candidatesInfo.modelCandidates[0]).toBe('gemini-3.8-flash-high');
+      expect(candidatesInfo.modelCandidates[0]).toBe('gemini-3-flash');
       expect(candidatesInfo.modelCandidates).toContain('gemini-3.5-flash-lite');
     });
 
@@ -177,7 +180,7 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
         'valid-oauth-token-123'
       );
 
-      mitm.setDirectLinkModel('gemini-4-argon-high');
+      mitm.setDirectLinkModel('gemini-4-neon-high');
 
       const requestedModels: string[] = [];
       mitm.setHttpsRequestForTesting(((options: any, callback: any) => {
@@ -250,11 +253,45 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       await mitm.handleGenerationRequest(fakeReq, fakeRes, rawBody);
 
       expect(requestedModels.length).toBeGreaterThanOrEqual(2);
-      expect(requestedModels[0]).toBe('gemini-4-argon-high');
+      expect(requestedModels[0]).toBe('gemini-4-neon-high');
       expect(writtenStatus).toBe(200);
       expect(Buffer.concat(chunks).toString('utf8')).toContain('"OK"');
 
       mitm.resetHttpsRequestForTesting();
+    });
+  });
+
+  describe('Windows Direct Link Compatibility (PowerShell 5.1 & hosts CRLF)', () => {
+    it('DnsManager.hasValidHostEntries phát hiện đúng lỗi ghi 1 dòng comment \\n và chấp nhận file hosts hợp lệ', async () => {
+      const { DnsManager } = await import('../src/mitm/dnsManager');
+
+      const brokenSingleLine =
+        '# BEGIN SWITCH-GOOGLE MITM\\n127.0.0.1 daily-cloudcode-pa.googleapis.com\\n127.0.0.1 cloudcode-pa.googleapis.com\\n# END SWITCH-GOOGLE MITM';
+      expect(DnsManager.hasValidHostEntries(brokenSingleLine)).toBe(false);
+
+      const validHosts = [
+        '127.0.0.1 localhost',
+        '# BEGIN SWITCH-GOOGLE MITM',
+        '127.0.0.1 daily-cloudcode-pa.googleapis.com',
+        '127.0.0.1 cloudcode-pa.googleapis.com',
+        '# END SWITCH-GOOGLE MITM'
+      ].join('\r\n');
+      expect(DnsManager.hasValidHostEntries(validHosts)).toBe(true);
+    });
+
+    it('Lệnh Windows DNS & CertManager tương thích PowerShell 5.1 (không dùng || và không ghi literal \\n)', async () => {
+      const { DnsManager } = await import('../src/mitm/dnsManager');
+      const { CertManager } = await import('../src/mitm/certManager');
+
+      const winDnsCmd = DnsManager.getEnableCommand('win32');
+      expect(winDnsCmd).toContain('[Environment]::NewLine');
+      expect(winDnsCmd).toContain('ipconfig /flushdns');
+      expect(winDnsCmd).not.toContain("Value '# BEGIN");
+
+      const winTrustCmd = CertManager.getTrustCommand('win32');
+      expect(winTrustCmd).not.toContain('||');
+      expect(winTrustCmd).toContain('certutil -addstore -f "ROOT"');
+      expect(winTrustCmd).toContain('certutil -user -addstore -f "ROOT"');
     });
   });
 });

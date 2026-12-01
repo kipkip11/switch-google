@@ -195,7 +195,7 @@
             </svg>
           </button>
 
-          <span class="version-chip" id="app-version-badge">v1.3.6</span>
+          <span class="version-chip" id="app-version-badge">v1.3.7</span>
           <span class="ci-chip" id="app-cicd-badge">CI OK</span>
 
           <button class="btn btn-sm" onclick="downloadBackup()" title="Sao lưu nhanh danh sách tài khoản ra file JSON">
@@ -320,7 +320,7 @@
                 </div>
                 <div>
                   <div class="lcm-port-num" id="lcm-port-num">PORT 01</div>
-                  <div class="lcm-model" id="lcm-model-name">gemini-3.8-flash</div>
+                  <div class="lcm-model" id="lcm-model-name">gemini-3-flash</div>
                 </div>
                 <div class="lcm-bar"></div>
               </div>
@@ -408,7 +408,7 @@
                     </svg>
                   </div>
                   <div class="hub-title">GOOGLE AI CORE</div>
-                  <span class="badge badge-primary" id="topo-active-model-badge">gemini-3.8-flash</span>
+                  <span class="badge badge-primary" id="topo-active-model-badge">gemini-3-flash</span>
 
                   <div class="hub-metrics">
                     <div class="hub-metric-row">
@@ -662,11 +662,12 @@
 
                 <div class="chips-group-row">
                   <span class="chips-group-title">Google Gemini</span>
-                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-4-argon-high</span><input type="checkbox" value="gemini-4-argon-high" class="combo-box" checked hidden /></span>
-                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-argon</span><input type="checkbox" value="gemini-4-argon" class="combo-box" hidden /></span>
-                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-3.8-flash-high</span><input type="checkbox" value="gemini-3.8-flash-high" class="combo-box" hidden /></span>
-                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-3.8-flash</span><input type="checkbox" value="gemini-3.8-flash" class="combo-box" checked hidden /></span>
-                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-3.8-pro</span><input type="checkbox" value="gemini-3.8-pro" class="combo-box" checked hidden /></span>
+                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-4-neon-high</span><input type="checkbox" value="gemini-4-neon-high" class="combo-box" checked hidden /></span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-neon-medium</span><input type="checkbox" value="gemini-4-neon-medium" class="combo-box" hidden /></span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-hydrogen-high</span><input type="checkbox" value="gemini-4-hydrogen-high" class="combo-box" hidden /></span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-carbon-high</span><input type="checkbox" value="gemini-4-carbon-high" class="combo-box" hidden /></span>
+                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-3-flash</span><input type="checkbox" value="gemini-3-flash" class="combo-box" checked hidden /></span>
+                  <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-3.5-flash-lite</span><input type="checkbox" value="gemini-3.5-flash-lite" class="combo-box" checked hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-2.5-pro</span><input type="checkbox" value="gemini-2.5-pro" class="combo-box" hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-2.5-flash</span><input type="checkbox" value="gemini-2.5-flash" class="combo-box" hidden /></span>
                 </div>
@@ -1071,11 +1072,14 @@
                       <option value="smart-routing">🧠 Smart-Routing (Tự động tối ưu theo độ khó)</option>
                     </optgroup>
                     <optgroup label="⚡ Tốc Độ Siêu Tốc (Flash - Khuyên dùng khi Code nhanh)">
-                      <option value="gemini-3.8-flash-high">⚡ gemini-3.8-flash-high (Siêu tốc &lt;100ms First-Token)</option>
+                      <option value="gemini-3-flash">⚡ gemini-3-flash (Siêu tốc &lt;100ms First-Token)</option>
+                      <option value="gemini-3.5-flash-lite">⚡ gemini-3.5-flash-lite (Flash Lite Nhẹ &amp; Nhanh)</option>
                       <option value="gemini-2.5-flash">⚡ gemini-2.5-flash (Phản hồi nhanh)</option>
                     </optgroup>
                     <optgroup label="🧠 Tư Duy Sâu &amp; Kiến Trúc (Pro / Argon)">
-                      <option value="gemini-4-argon-high">🔥 gemini-4-argon-high (Gemini 3.8 Pro / Argon High)</option>
+                      <option value="gemini-4-neon-high">🔥 gemini-4-neon-high (Gemini 4 Neon High - Tư duy sâu)</option>
+                      <option value="gemini-4-hydrogen-high">🔥 gemini-4-hydrogen-high (Gemini 4 Hydrogen High)</option>
+                      <option value="gemini-4-carbon-high">🔥 gemini-4-carbon-high (Gemini 4 Carbon High)</option>
                       <option value="gemini-2.5-pro">🧠 gemini-2.5-pro (Tư duy sâu &amp; Phân tích logic)</option>
                     </optgroup>
                     <optgroup label="🤖 Đối Soát Đa Mô Hình (Anthropic Claude)">
@@ -1137,7 +1141,7 @@
                   <pre class="code-block">Provider:  OpenAI Compatible
 Base URL:  http://localhost:1909/v1
 API Key:   sk-switch-local
-Models:    gemini-3.8-flash, gemini-4-argon, claude-3-7-sonnet</pre>
+Models:    gemini-3-flash, gemini-4-neon-high, claude-sonnet-5-5-high</pre>
                 </div>
                 <button class="btn btn-primary btn-sm" style="width: 100%;" onclick="copySnippet(window.SG.gatewayBaseUrl)">Copy Base URL cho Antigravity</button>
               </div>
@@ -1151,7 +1155,7 @@ Models:    gemini-3.8-flash, gemini-4-argon, claude-3-7-sonnet</pre>
                   <p class="card-desc">Vào Cursor Settings &gt; Models &gt; Override OpenAI Base URL và điền thông số:</p>
                   <pre class="code-block">Base URL:  http://localhost:1909/v1
 API Key:   sk-switch-local
-Models:    gemini-3.8-flash, claude-3-7-sonnet</pre>
+Models:    gemini-3-flash, claude-sonnet-5-5-high</pre>
                 </div>
                 <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet(window.SG.gatewayBaseUrl)">Copy Base URL cho Cursor</button>
               </div>
@@ -1165,7 +1169,7 @@ Models:    gemini-3.8-flash, claude-3-7-sonnet</pre>
                   <p class="card-desc">Chọn Provider "OpenAI Compatible" trong cài đặt tiện ích mở rộng:</p>
                   <pre class="code-block">API Base URL: http://localhost:1909/v1
 API Key:      sk-switch-local
-Model ID:     gemini-4-argon</pre>
+Model ID:     gemini-4-neon-high</pre>
                 </div>
                 <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet(window.SG.gatewayBaseUrl)">Copy cấu hình Roo-Code</button>
               </div>
@@ -1179,7 +1183,7 @@ Model ID:     gemini-4-argon</pre>
                   <p class="card-desc">Xuất biến môi trường để định tuyến công cụ dòng lệnh qua Switch Google:</p>
                   <pre class="code-block">export OPENAI_BASE_URL="http://localhost:1909/v1"
 export OPENAI_API_KEY="sk-switch-local"
-coding-agent --model gemini-3.8-flash</pre>
+coding-agent --model gemini-3-flash</pre>
                 </div>
                 <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet('export OPENAI_BASE_URL=&quot;http://localhost:1909/v1&quot; &amp;&amp; export OPENAI_API_KEY=&quot;sk-switch-local&quot;')">Copy lệnh Shell</button>
               </div>
@@ -1193,9 +1197,9 @@ coding-agent --model gemini-3.8-flash</pre>
                   <p class="card-desc">Kiểm tra nhanh kết nối Gateway trực tiếp từ Terminal:</p>
                   <pre class="code-block">curl http://localhost:1909/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"Hello"}]}'</pre>
+  -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"Hello"}]}'</pre>
                 </div>
-                <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet('curl http://localhost:1909/v1/chat/completions -H &quot;Content-Type: application/json&quot; -d \'{\&quot;model\&quot;:\&quot;gemini-3.8-flash\&quot;,\&quot;messages\&quot;:[{\&quot;role\&quot;:\&quot;user\&quot;,\&quot;content\&quot;:\&quot;Hello\&quot;}]}\'')">Copy lệnh cURL</button>
+                <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet('curl http://localhost:1909/v1/chat/completions -H &quot;Content-Type: application/json&quot; -d \'{\&quot;model\&quot;:\&quot;gemini-3-flash\&quot;,\&quot;messages\&quot;:[{\&quot;role\&quot;:\&quot;user\&quot;,\&quot;content\&quot;:\&quot;Hello\&quot;}]}\'')">Copy lệnh cURL</button>
               </div>
             </div>
           </div>
@@ -1213,7 +1217,7 @@ coding-agent --model gemini-3.8-flash</pre>
                   <p class="card-desc">Quản lý tiến trình chạy ngầm, cập nhật CI/CD và phục hồi cổng tự động.</p>
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
-                  <span class="badge badge-neutral" id="sys-current-version">v1.3.6</span>
+                  <span class="badge badge-neutral" id="sys-current-version">v1.3.7</span>
                   <span class="badge badge-neutral" id="sys-ci-status">Local Build</span>
                 </div>
               </div>

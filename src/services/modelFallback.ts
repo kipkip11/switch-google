@@ -2,23 +2,25 @@ import { ProfileManager } from '../profiles/manager';
 
 export const DEFAULT_MODEL_FALLBACKS: Record<string, string[]> = {
   // Flash family
-  'gemini-3.8-flash': ['gemini-3.8-flash', 'gemini-4-argon', 'claude-3-7-sonnet'],
-  'gemini-3.8-flash-high': ['gemini-3.8-flash-high', 'gemini-4-argon-high', 'claude-sonnet-5-5-high'],
-  'gemini-flash': ['gemini-3.8-flash', 'gemini-4-argon', 'claude-3-7-sonnet'],
-  'flash': ['gemini-3.8-flash', 'gemini-4-argon', 'claude-3-7-sonnet'],
+  'gemini-3-flash': ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-4-neon-high'],
+  'gemini-3.5-flash-lite': ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-4-neon-high'],
+  'gemini-2.5-flash': ['gemini-2.5-flash', 'gemini-3-flash', 'gemini-4-neon-high'],
+  'gemini-flash': ['gemini-3-flash', 'gemini-4-neon-high', 'claude-sonnet-5-5-high'],
+  'flash': ['gemini-3-flash', 'gemini-4-neon-high', 'claude-sonnet-5-5-high'],
 
-  // Pro / Argon family
-  'gemini-3.8-pro': ['gemini-3.8-pro', 'gemini-3.8-flash', 'claude-3-7-sonnet'],
-  'gemini-4-argon': ['gemini-4-argon', 'gemini-3.8-flash', 'claude-3-7-sonnet'],
-  'gemini-4-argon-high': ['gemini-4-argon-high', 'gemini-3.8-flash-high', 'claude-sonnet-5-5-high'],
-  'gemini-pro': ['gemini-4-argon', 'gemini-3.8-flash', 'claude-3-7-sonnet'],
-  'gpt-4o': ['gemini-4-argon', 'gemini-3.8-flash', 'claude-3-7-sonnet'],
+  // Gemini 4 Pro / Reasoning family
+  'gemini-4-neon-high': ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash'],
+  'gemini-4-neon-medium': ['gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'gemini-4-hydrogen-high': ['gemini-4-hydrogen-high', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'gemini-4-carbon-high': ['gemini-4-carbon-high', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'gemini-pro': ['gemini-4-neon-high', 'gemini-3-flash', 'claude-sonnet-5-5-high'],
+  'gpt-4o': ['gemini-4-neon-high', 'gemini-3-flash', 'claude-sonnet-5-5-high'],
 
   // Claude family
-  'claude-3-7-sonnet': ['claude-3-7-sonnet', 'gemini-4-argon', 'gemini-3.8-flash'],
-  'claude-sonnet-5-5-high': ['claude-sonnet-5-5-high', 'gemini-4-argon-high', 'gemini-3.8-flash-high'],
-  'claude-3-5-sonnet': ['claude-3-7-sonnet', 'gemini-4-argon', 'gemini-3.8-flash'],
-  'claude-3-opus': ['claude-3-7-sonnet', 'gemini-4-argon', 'gemini-3.8-flash']
+  'claude-3-7-sonnet': ['claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'claude-sonnet-5-5-high': ['claude-sonnet-5-5-high', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'claude-3-5-sonnet': ['claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-3-flash'],
+  'claude-3-opus': ['claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-3-flash']
 };
 
 export class ModelFallbackManager {
@@ -48,16 +50,16 @@ export class ModelFallbackManager {
     }
 
     if (key.includes('flash')) {
-      return [model, 'gemini-4-argon', 'claude-3-7-sonnet'];
+      return [model, 'gemini-4-neon-high', 'claude-sonnet-5-5-high'];
     }
-    if (key.includes('argon') || key.includes('pro') || key.includes('gpt')) {
-      return [model, 'gemini-3.8-flash', 'claude-3-7-sonnet'];
+    if (key.includes('neon') || key.includes('hydrogen') || key.includes('carbon') || key.includes('pro') || key.includes('gpt')) {
+      return [model, 'gemini-3-flash', 'claude-sonnet-5-5-high'];
     }
     if (key.includes('claude') || key.includes('sonnet') || key.includes('opus')) {
-      return [model, 'gemini-4-argon', 'gemini-3.8-flash'];
+      return [model, 'gemini-4-neon-high', 'gemini-3-flash'];
     }
 
-    return [model, 'gemini-3.8-flash', 'gemini-4-argon'];
+    return [model, 'gemini-3-flash', 'gemini-4-neon-high'];
   }
 
   public getUpstreamFallbackChain(upstreamModel: string): string[] {
@@ -71,16 +73,16 @@ export class ModelFallbackManager {
     }
 
     if (key.includes('flash')) {
-      return [upstreamModel, 'gemini-4-argon-high', 'claude-sonnet-5-5-high'];
+      return [upstreamModel, 'gemini-4-neon-high', 'claude-sonnet-5-5-high'];
     }
-    if (key.includes('argon') || key.includes('pro')) {
-      return [upstreamModel, 'gemini-3.8-flash-high', 'claude-sonnet-5-5-high'];
+    if (key.includes('neon') || key.includes('hydrogen') || key.includes('carbon') || key.includes('pro')) {
+      return [upstreamModel, 'gemini-3-flash', 'claude-sonnet-5-5-high'];
     }
     if (key.includes('claude') || key.includes('sonnet')) {
-      return [upstreamModel, 'gemini-4-argon-high', 'gemini-3.8-flash-high'];
+      return [upstreamModel, 'gemini-4-neon-high', 'gemini-3-flash'];
     }
 
-    return [upstreamModel, 'gemini-3.8-flash-high', 'gemini-4-argon-high'];
+    return [upstreamModel, 'gemini-3-flash', 'gemini-4-neon-high'];
   }
 }
 
@@ -89,7 +91,7 @@ export class ModelFallbackManager {
  * (Bao gồm các định danh nội bộ Google CloudCode như -high suffix)
  */
 export function normalizeDisplayModel(model: string): string {
-  if (!model) return 'gemini-3.8-flash';
+  if (!model) return 'gemini-3-flash';
   const m = model.toLowerCase().trim();
 
   // Claude models
@@ -103,12 +105,12 @@ export function normalizeDisplayModel(model: string): string {
     return 'claude-3-5-sonnet';
   }
 
-  // Gemini models
-  if (m === 'gemini-3.8-flash-high' || m === 'gemini-3.8-flash' || m === 'gemini-flash' || m === 'flash') {
-    return 'gemini-3.8-flash';
+  // Gemini models (chuyển các mã cũ đã gỡ sang mã mới tương ứng)
+  if (m === 'gemini-3-flash' || m === 'gemini-3.8-flash-high' || m === 'gemini-3.8-flash' || m === 'gemini-flash' || m === 'flash') {
+    return 'gemini-3-flash';
   }
-  if (m === 'gemini-4-argon-high' || m === 'gemini-4-argon' || m === 'gemini-3.8-pro' || m === 'gemini-pro' || m === 'argon') {
-    return 'gemini-4-argon';
+  if (m === 'gemini-4-neon-high' || m === 'gemini-4-argon-high' || m === 'gemini-4-argon' || m === 'gemini-3.8-pro' || m === 'gemini-pro' || m === 'argon') {
+    return 'gemini-4-neon-high';
   }
   if (m === 'gemini-2.5-pro' || m === 'gemini-2.5-pro-preview') {
     return 'gemini-2.5-pro';
@@ -141,7 +143,7 @@ export function normalizeDisplayModel(model: string): string {
  * Ánh xạ model người dùng/client chọn sang upstream model của Google CloudCode
  */
 export function resolveUpstreamModel(model: string): string {
-  if (!model) return 'gemini-3.8-flash-high';
+  if (!model) return 'gemini-3-flash';
   const m = model.toLowerCase().trim();
 
   if (m === 'claude-sonnet-5-5-high' || m.includes('claude-3-7-sonnet') || m.includes('claude-3.7-sonnet') || m.includes('claude-3-5-sonnet') || m === 'claude-sonnet') {
@@ -151,10 +153,10 @@ export function resolveUpstreamModel(model: string): string {
     return 'claude-opus-5-5-high';
   }
   if (m === 'gemini-3.8-flash-high' || m === 'gemini-3.8-flash' || m === 'gemini-flash' || m === 'flash') {
-    return 'gemini-3.8-flash-high';
+    return 'gemini-3-flash';
   }
   if (m === 'gemini-4-argon-high' || m === 'gemini-4-argon' || m === 'gemini-3.8-pro' || m === 'gemini-pro' || m.includes('argon')) {
-    return 'gemini-4-argon-high';
+    return 'gemini-4-neon-high';
   }
   if (m === 'gemini-2.5-pro' || m === 'gemini-2.5-pro-preview') {
     return 'gemini-2.5-pro';
@@ -169,7 +171,7 @@ export function resolveUpstreamModel(model: string): string {
     return 'gemini-1.5-flash';
   }
   if (m === 'gpt-4o' || m === 'gpt-4' || m.includes('deepseek')) {
-    return 'gemini-4-argon-high';
+    return 'gemini-4-neon-high';
   }
 
   return model;

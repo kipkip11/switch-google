@@ -41,14 +41,14 @@ function resolveUpstreamModel(model) {
     if (m.includes('claude-3-opus') || m.includes('claude-opus')) {
         return 'claude-opus-5-5-high';
     }
-    if (m === 'gemini-3.8-flash' || m === 'gemini-flash' || m === 'flash') {
-        return 'gemini-3.8-flash-high';
+    if (m === 'gemini-3.8-flash-high' || m === 'gemini-3.8-flash' || m === 'gemini-flash' || m === 'flash') {
+        return 'gemini-3-flash';
     }
-    if (m === 'gemini-3.8-pro' || m === 'gemini-pro' || m === 'gemini-4' || m.includes('argon')) {
-        return 'gemini-4-argon-high';
+    if (m === 'gemini-4-argon-high' || m === 'gemini-4-argon' || m === 'gemini-3.8-pro' || m === 'gemini-pro' || m === 'gemini-4' || m.includes('argon')) {
+        return 'gemini-4-neon-high';
     }
     if (m === 'gpt-4o' || m === 'gpt-4' || m.includes('deepseek')) {
-        return 'gemini-4-argon-high';
+        return 'gemini-4-neon-high';
     }
     return model;
 }
@@ -465,11 +465,12 @@ function createOpenAiRouter(manager, rotator, port = 1909) {
     // GET /v1/models (Công khai, không chặn 401 khi Gateway/client thăm dò)
     router.get('/models', (req, res) => {
         const baseModels = [
-            'gemini-4-argon-high',
-            'gemini-4-argon',
-            'gemini-3.8-flash-high',
-            'gemini-3.8-pro',
-            'gemini-3.8-flash',
+            'gemini-4-neon-high',
+            'gemini-4-neon-medium',
+            'gemini-4-hydrogen-high',
+            'gemini-4-carbon-high',
+            'gemini-3-flash',
+            'gemini-3.5-flash-lite',
             'claude-sonnet-5-5-high',
             'claude-3-7-sonnet',
             'claude-3-7-sonnet-thinking',

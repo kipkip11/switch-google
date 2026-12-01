@@ -108,7 +108,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     const latestModel =
       (activeSystemCombo && (activeSystemCombo.activeModel || activeSystemCombo.models?.[0])) ||
       recentLogs[0]?.model ||
-      'gemini-3.8-flash';
+      'gemini-3-flash';
     const liveTraffic = usageTracker.getLiveTraffic();
     const rotationConfig = rotator.getRotationConfig();
 
@@ -316,32 +316,32 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
       const quotaData = [
         {
-          id: 'gemini-4-argon-high',
-          name: 'Gemini 4 Argon High (Tư Duy Sâu & Phân Tích)',
-          badge: 'ARGON TOP-TIER',
+          id: 'gemini-4-neon-high',
+          name: 'Gemini 4 Neon High (Tư Duy Sâu & Phân Tích)',
+          badge: 'GEMINI 4 TOP-TIER',
           color: '#EA580C',
           contextWindow: '2,097,152 tokens (2M)',
           dailyLimit: poolCapacity * 15000000,
-          usedToday: recent24hModelMap['gemini-4-argon-high'] || 0,
+          usedToday: recent24hModelMap['gemini-4-neon-high'] || 0,
           rpmLimit: poolCapacity * 60,
           tpmLimit: poolCapacity * 600000,
           availableAccounts: poolCapacity,
           status: 'healthy',
-          accounts: getAccountsForModel(['gemini-4-argon-high'], 15000000)
+          accounts: getAccountsForModel(['gemini-4-neon-high'], 15000000)
         },
         {
-          id: 'gemini-4-argon',
-          name: 'Gemini 4 Argon Standard',
+          id: 'gemini-4-hydrogen-high',
+          name: 'Gemini 4 Hydrogen High',
           badge: 'TƯ DUY CAO CẤP',
           color: '#D97706',
           contextWindow: '2,097,152 tokens (2M)',
           dailyLimit: poolCapacity * 20000000,
-          usedToday: recent24hModelMap['gemini-4-argon'] || 0,
+          usedToday: recent24hModelMap['gemini-4-hydrogen-high'] || 0,
           rpmLimit: poolCapacity * 60,
           tpmLimit: poolCapacity * 600000,
           availableAccounts: poolCapacity,
           status: 'healthy',
-          accounts: getAccountsForModel(['gemini-4-argon'], 20000000)
+          accounts: getAccountsForModel(['gemini-4-hydrogen-high'], 20000000)
         },
         {
           id: 'claude-sonnet-5-5-high',
@@ -372,32 +372,32 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
           accounts: getAccountsForModel(['claude-3-7-sonnet', 'claude-3-7-sonnet-thinking'], 10000000)
         },
         {
-          id: 'gemini-3.8-flash-high',
-          name: 'Gemini 3.8 Flash High',
+          id: 'gemini-3-flash',
+          name: 'Gemini 3 Flash',
           badge: 'FLASH TỐC ĐỘ CAO',
           color: '#0284C7',
           contextWindow: '1,048,576 tokens (1M)',
           dailyLimit: poolCapacity * 40000000,
-          usedToday: recent24hModelMap['gemini-3.8-flash-high'] || 0,
+          usedToday: recent24hModelMap['gemini-3-flash'] || 0,
           rpmLimit: poolCapacity * 120,
           tpmLimit: poolCapacity * 1000000,
           availableAccounts: poolCapacity,
           status: 'healthy',
-          accounts: getAccountsForModel(['gemini-3.8-flash-high'], 40000000)
+          accounts: getAccountsForModel(['gemini-3-flash'], 40000000)
         },
         {
-          id: 'gemini-3.8-flash',
-          name: 'Gemini 3.8 Flash Standard',
+          id: 'gemini-3.5-flash-lite',
+          name: 'Gemini 3.5 Flash Lite',
           badge: 'SIÊU TỐC ĐỘ 120 RPM',
           color: '#0EA5E9',
           contextWindow: '1,048,576 tokens (1M)',
           dailyLimit: poolCapacity * 50000000,
-          usedToday: recent24hModelMap['gemini-3.8-flash'] || 0,
+          usedToday: recent24hModelMap['gemini-3.5-flash-lite'] || 0,
           rpmLimit: poolCapacity * 120,
           tpmLimit: poolCapacity * 1000000,
           availableAccounts: poolCapacity,
           status: 'healthy',
-          accounts: getAccountsForModel(['gemini-3.8-flash'], 50000000)
+          accounts: getAccountsForModel(['gemini-3.5-flash-lite'], 50000000)
         },
         {
           id: 'claude-3-5-sonnet',
@@ -552,7 +552,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
                 },
                 body: JSON.stringify({
                   project: 'aicode-consumers',
-                  model: 'gemini-3.8-flash-high',
+                  model: 'gemini-3-flash',
                   userAgent: 'antigravity',
                   request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
                 })
@@ -570,7 +570,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
                   },
                   body: JSON.stringify({
                     project: 'aicode-consumers',
-                    model: 'gemini-3.8-flash-high',
+                    model: 'gemini-3-flash',
                     userAgent: 'antigravity',
                     request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
                   })
@@ -1016,17 +1016,17 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       {
         name: 'Smart Coder',
         strategy: 'smart-routing',
-        models: ['claude-sonnet-5-5-high', 'gemini-4-argon-high', 'gemini-3.8-pro', 'gemini-3.8-flash']
+        models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash', 'claude-sonnet-5-5-high']
       },
       {
         name: 'Pro Fast',
         strategy: 'fallback',
-        models: ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-2.5-flash']
+        models: ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash']
       },
       {
         name: 'Claude Chain',
         strategy: 'smart-routing',
-        models: ['claude-3-7-sonnet', 'claude-sonnet-5-5-high', 'claude-3-5-sonnet', 'gemini-4-argon-high']
+        models: ['claude-sonnet-5-5-high', 'claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-4-carbon-high']
       }
     ];
 
@@ -1057,11 +1057,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     const externalModels = ExternalProviderManager.getAllExternalModels(sqlite);
     res.json({
       google: [
-        'gemini-4-argon-high',
-        'gemini-4-argon',
-        'gemini-3.8-flash-high',
-        'gemini-3.8-flash',
-        'gemini-3.8-pro',
+        'gemini-4-neon-high',
+        'gemini-4-neon-medium',
+        'gemini-4-hydrogen-high',
+        'gemini-4-carbon-high',
+        'gemini-3-flash',
+        'gemini-3.5-flash-lite',
         'gemini-2.5-pro',
         'gemini-2.5-flash',
         'claude-sonnet-5-5-high',
@@ -1369,12 +1370,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       let prioritizedModels: string[] = [];
       let comboName = 'Mặc định (Tất cả models + Dịch vụ mở rộng)';
       let availableModels = Array.from(new Set([
-        'claude-sonnet-5-5-high',
-        'gemini-4-argon-high',
-        'gemini-3.8-flash',
-        'gemini-3.8-pro',
+        'gemini-4-neon-high',
+        'gemini-4-hydrogen-high',
+        'gemini-3-flash',
+        'gemini-3.5-flash-lite',
         'gemini-2.5-flash',
-        'claude-3-7-sonnet',
+        'claude-sonnet-5-5-high',
         ...externalModels
       ]));
 
@@ -1829,13 +1830,23 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       const certSyncInfo = CertManager.checkKeychainSyncStatus();
       const targetMitmPort = (status.port && status.port !== 443) ? status.port : 8443;
       const isWin = process.platform === 'win32';
+      const winCaPath = `${CertManager.getMitmDir()}\\rootCA.crt`;
+      const winInnerScript = [
+        DnsManager.getWindowsEnableScript(),
+        `certutil -addstore -f "ROOT" "${winCaPath}"`,
+        `if ($LASTEXITCODE -ne 0) { certutil -user -addstore -f "ROOT" "${winCaPath}" }`,
+        targetMitmPort !== 443
+          ? `netsh interface portproxy delete v4tov4 listenport=443 listenaddress=127.0.0.1`
+          : '',
+        targetMitmPort !== 443
+          ? `netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport=${targetMitmPort} connectaddress=127.0.0.1`
+          : '',
+        `Resolve-DnsName daily-cloudcode-pa.googleapis.com -Type A`,
+        `Write-Host "Hoan tat kich hoat Direct Link cho Windows! Hay khoi dong lai Antigravity IDE." -ForegroundColor Green`
+      ].filter(Boolean).join('\r\n');
+      const winEncodedCmd = isWin ? Buffer.from(winInnerScript, 'utf16le').toString('base64') : '';
       const winOneClickAdminCmd = isWin
-        ? `powershell -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit', '-Command', \\\"${[
-            DnsManager.getEnableCommand().replace(/"/g, '`"'),
-            CertManager.getTrustCommand().replace(/"/g, '`"'),
-            targetMitmPort !== 443 ? `netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport=${targetMitmPort} connectaddress=127.0.0.1` : '',
-            'Write-Host \\`"Hoan tat kich hoat Direct Link cho Windows!\\`" -ForegroundColor Green'
-          ].filter(Boolean).join('; ')}\\\""`
+        ? `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${winEncodedCmd}'"`
         : '';
 
       res.json({

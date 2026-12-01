@@ -554,7 +554,7 @@ export class CertManager {
     if (platform === 'linux') {
       return `sudo cp "${this.caCertPath}" /usr/local/share/ca-certificates/switch-google.crt && sudo update-ca-certificates`;
     }
-    // Windows: Ưu tiên Current User Root Store không cần Admin hoặc Machine Store
-    return `certutil -user -addstore -f "ROOT" "${this.caCertPath}" || certutil -addstore -f "ROOT" "${this.caCertPath}"`;
+    // Windows: Tương thích 100% PowerShell 5.1 (không dùng toán tử ||); ưu tiên Machine Root Store khi chạy Admin
+    return `certutil -addstore -f "ROOT" "${this.caCertPath}"; if ($LASTEXITCODE -ne 0) { certutil -user -addstore -f "ROOT" "${this.caCertPath}" }`;
   }
 }
