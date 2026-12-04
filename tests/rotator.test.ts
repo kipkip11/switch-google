@@ -261,4 +261,114 @@ describe('AccountRotator', () => {
     expect(sanitizeHeaderValue('Đại học Quốc gia 🚀')).toBe('Dai hoc Quoc gia');
     expect(sanitizeHeaderValue('')).toBe('unknown');
   });
+
+  test('Safe Rate-Limit Guard should enforce Soft RPM Cap and Min Pacing per account', async () => {
+    rotator.setRotationConfig({
+      strategy: 'round-robin',
+      requestsPerTurn: 1,
+      safeGuardEnabled: true,
+      maxRpmPerAccount: 2,
+      minPacingSeconds: 10,
+      maxConcurrentPerAccount: 1
+    });
+
+    rotator.recordRequestDispatch('acc1');
+    rotator.recordRequestDispatch('acc1');
+    const rpmStatus = rotator.getAccountGuardStatus('acc1');
+    expect(rpmStatus.guarded).toBe(true);
+    expect(rpmStatus.reason).toBe('rpm');
+
+    // acc1 is over soft RPM, so getAvailableAccounts should route to rested accounts (acc2/acc3)
+    const avail = await rotator.getAvailableAccounts();
+    expect(avail).not.toContain('acc1');
+    expect(avail.length).toBeGreaterThan(0);
+
+    // Pacing check on acc2 after recordSuccess
+    rotator.recordSuccess('acc2', 100);
+    const pacingStatus = rotator.getAccountGuardStatus('acc2');
+    expect(pacingStatus.guarded).toBe(true);
+    expect(pacingStatus.reason).toBe('pacing');
+  });
+
+  test('Safe Rate-Limit Guard should prevent concurrent requests hitting the same account', async () => {
+    rotator.setRotationConfig({
+      strategy: 'round-robin',
+      requestsPerTurn: 1,
+      safeGuardEnabled: true,
+      maxRpmPerAccount: 20,
+      minPacingSeconds: 0,
+      maxConcurrentPerAccount: 1
+    });
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    const accountsUsed: string[] = [];
+
+    const firstCall = rotator.executeWithFailover(async (creds) => {
+      accountsUsed.push(creds.profile);
+      await firstGate;
+      return 'first';
+    });
+
+    // Wait a tick so firstCall is in-flight
+    await new Promise((r) => setTimeout(r, 15));
+
+    const secondCall = rotator.executeWithFailover(async (creds) => {
+      accountsUsed.push(creds.profile);
+      return 'second';
+    });
+
+    const secondRes = await secondCall;
+    releaseFirst();
+    const firstRes = await firstCall;
+
+    expect(firstRes.result).toBe('first');
+    expect(secondRes.result).toBe('second');
+    expect(firstRes.accountUsed).not.toBe(secondRes.accountUsed);
+  });
+
+  test('should NEVER call banned accounts (even when all are banned or after daemon restart) until ban expires', async () => {
+    rotator.setStrategy('round-robin');
+
+    // Ban acc1 với thời hạn 1 giờ, ban acc2 bằng lỗi 403 "This service has been disabled in this account."
+    rotator.markBanned('acc1', 3600 * 1000);
+
+    const called: string[] = [];
+    const { accountUsed } = await rotator.executeWithFailover(async (creds) => {
+      called.push(creds.profile);
+      if (creds.profile === 'acc2') {
+        const err: any = new Error('HTTP 403: This service has been disabled in this account.');
+        err.status = 403;
+        throw err;
+      }
+      return 'ok';
+    });
+
+    // acc1 bị bỏ qua từ đầu, acc2 báo 403 disabled -> bị ban -> chuyển sang acc3 thành công
+    expect(accountUsed).toBe('acc3');
+    expect(called).toEqual(['acc2', 'acc3']);
+
+    // Clear cooldown KHÔNG được phép xóa trạng thái ban của acc1 & acc2
+    rotator.clearCooldowns();
+    const availAfterClear = await rotator.getAvailableAccounts();
+    expect(availAfterClear).toEqual(['acc3']);
+
+    // Giả lập daemon restart (tạo AccountRotator mới từ cùng ProfileManager/storage)
+    const restartedRotator = new AccountRotator(manager);
+    expect(await restartedRotator.getAvailableAccounts()).toEqual(['acc3']);
+
+    // Khi ban nốt acc3 -> KHÔNG ĐƯỢC fallback gọi lại bất kỳ tài khoản bị ban nào
+    restartedRotator.markBanned('acc3', 3600 * 1000);
+    expect(await restartedRotator.getAvailableAccounts()).toEqual([]);
+    await expect(
+      restartedRotator.executeWithFailover(async () => 'should-not-run')
+    ).rejects.toThrow(/đang bị ban|khóa\/ban/i);
+
+    // Khi thời hạn ban của acc1 hết (bannedUntil ở quá khứ) -> tự động mở lại và chỉ gọi acc1
+    manager.setBlockedAntigravity('acc1', true, Date.now() - 1000);
+    const availAfterExpiry = await restartedRotator.getAvailableAccounts();
+    expect(availAfterExpiry).toEqual(['acc1']);
+    const nextAfterExpiry = await restartedRotator.getNextAccount();
+    expect(nextAfterExpiry.profile).toBe('acc1');
+  });
 });

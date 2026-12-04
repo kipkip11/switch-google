@@ -3,10 +3,16 @@ import path from 'path';
 import fs from 'fs';
 import { ProfileManager } from '../profiles/manager';
 import { AccountRotator } from '../profiles/rotator';
-import { createOpenAiRouter } from './openaiAdapter';
+import {
+  createOpenAiRouter,
+  clearRoutingCachesForTesting,
+  fetchWithOptionalProxy,
+  normalizeProxyUrl,
+  evictProxyAgent
+} from './openaiAdapter';
 import { usageTracker } from '../usage/tracker';
 import { DaemonManager } from '../services/daemon';
-import { autoCaptureGeminiWebSession } from '../services/webAuthAutomator';
+import { autoCaptureGeminiWebSession, getActiveWebCaptureStatus, cancelActiveWebCapture } from '../services/webAuthAutomator';
 import { MitmServer, ALLOWED_DIRECT_LINK_MODELS } from '../mitm/mitmServer';
 import { CertManager } from '../mitm/certManager';
 import { DnsManager } from '../mitm/dnsManager';
@@ -522,15 +528,20 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
           const t0 = Date.now();
           try {
             const creds = await manager.getTokenForProfile(p.name);
+            const portProxyUrl = creds.deviceProfile?.proxyUrl;
             let fetchRes: any = null;
 
             if (creds.type === 'api_key' && creds.apiKey) {
               const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${creds.apiKey}`;
-              fetchRes = await fetch(apiUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
-              });
+              fetchRes = await fetchWithOptionalProxy(
+                apiUrl,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
+                },
+                portProxyUrl
+              );
             } else if (creds.type === 'web_session') {
               // Ping Gemini Web Session
               try {
@@ -542,25 +553,9 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
               }
             } else if (creds.type === 'token') {
               const apiUrl = 'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent';
-              fetchRes = await fetch(apiUrl, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
-                  'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
-                  'Authorization': `Bearer ${creds.access_token}`
-                },
-                body: JSON.stringify({
-                  project: 'aicode-consumers',
-                  model: 'gemini-3-flash',
-                  userAgent: 'antigravity',
-                  request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
-                })
-              });
-            } else {
-              // OAuth account: thử daily-cloudcode-pa, nếu 403 thử generativelanguage
-              try {
-                fetchRes = await fetch('https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent', {
+              fetchRes = await fetchWithOptionalProxy(
+                apiUrl,
+                {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -574,18 +569,48 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
                     userAgent: 'antigravity',
                     request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
                   })
-                });
-              } catch (_) {}
+                },
+                portProxyUrl
+              );
+            } else {
+              // OAuth account: thử daily-cloudcode-pa, nếu 403 thử generativelanguage
+              try {
+                fetchRes = await fetchWithOptionalProxy(
+                  'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent',
+                  {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
+                      'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
+                      'Authorization': `Bearer ${creds.access_token}`
+                    },
+                    body: JSON.stringify({
+                      project: 'aicode-consumers',
+                      model: 'gemini-3-flash',
+                      userAgent: 'antigravity',
+                      request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
+                    })
+                  },
+                  portProxyUrl
+                );
+              } catch (pingErr: any) {
+                if (pingErr?.isProxyError) throw pingErr;
+              }
 
               if (!fetchRes || fetchRes.status === 403 || fetchRes.status === 401) {
-                fetchRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${creds.access_token}`
+                fetchRes = await fetchWithOptionalProxy(
+                  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+                  {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Authorization': `Bearer ${creds.access_token}`
+                    },
+                    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
                   },
-                  body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }] })
-                });
+                  portProxyUrl
+                );
               }
             }
 
@@ -914,8 +939,24 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   });
 
   app.post('/api/rotation/config', (req: Request, res: Response) => {
-    const { requestsPerTurn, tokensPerTurn, strategy } = req.body;
-    rotator.setRotationConfig({ requestsPerTurn, tokensPerTurn, strategy });
+    const {
+      requestsPerTurn,
+      tokensPerTurn,
+      strategy,
+      safeGuardEnabled,
+      maxRpmPerAccount,
+      minPacingSeconds,
+      maxConcurrentPerAccount
+    } = req.body;
+    rotator.setRotationConfig({
+      requestsPerTurn,
+      tokensPerTurn,
+      strategy,
+      safeGuardEnabled,
+      maxRpmPerAccount,
+      minPacingSeconds,
+      maxConcurrentPerAccount
+    });
     res.json({ success: true, config: rotator.getRotationConfig() });
   });
 
@@ -981,6 +1022,262 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     }
   });
 
+  // Cấu hình Device Fingerprint & Proxy IP riêng cho từng tài khoản/port
+  app.put('/api/profiles/:name/device', (req: Request, res: Response) => {
+    try {
+      const { name } = req.params;
+      const { osType, arch, changelist, userAgent, screenResolution, proxyUrl, reset } = req.body || {};
+      const existing = manager.getRawProfile(name);
+
+      if (reset === true) {
+        if (existing?.deviceProfile?.proxyUrl) {
+          evictProxyAgent(existing.deviceProfile.proxyUrl);
+        }
+        const updated = manager.updateDeviceProfile(name, undefined);
+        if (!updated) {
+          res.status(404).json({ error: 'Tài khoản không tồn tại' });
+          return;
+        }
+        res.json({ success: true, profile: updated.name, deviceProfile: updated.deviceProfile || null });
+        return;
+      }
+
+      const allowedOs = new Set(['darwin', 'linux', 'win32']);
+      const allowedArch = new Set(['arm64', 'x64']);
+      if (osType !== undefined && osType !== '' && !allowedOs.has(String(osType))) {
+        res.status(400).json({ error: 'osType không hợp lệ (chỉ chấp nhận darwin, linux, win32)' });
+        return;
+      }
+      if (arch !== undefined && arch !== '' && !allowedArch.has(String(arch))) {
+        res.status(400).json({ error: 'arch không hợp lệ (chỉ chấp nhận arm64, x64)' });
+        return;
+      }
+
+      let normalizedProxy: string | undefined;
+      if (proxyUrl !== undefined && String(proxyUrl).trim() !== '') {
+        const parsedProxy = normalizeProxyUrl(String(proxyUrl));
+        if (parsedProxy.error || !parsedProxy.normalized) {
+          res.status(400).json({ error: parsedProxy.error || 'Định dạng Proxy URL không hợp lệ' });
+          return;
+        }
+        normalizedProxy = parsedProxy.normalized;
+      }
+
+      const payload: Record<string, any> = {};
+      if (osType !== undefined && osType !== '') payload.osType = String(osType);
+      if (arch !== undefined && arch !== '') payload.arch = String(arch);
+      if (changelist !== undefined) payload.changelist = String(changelist);
+      if (userAgent !== undefined) payload.userAgent = String(userAgent);
+      if (screenResolution !== undefined) payload.screenResolution = String(screenResolution);
+      if (proxyUrl !== undefined) payload.proxyUrl = normalizedProxy || '';
+
+      if (existing?.deviceProfile?.proxyUrl && existing.deviceProfile.proxyUrl !== normalizedProxy) {
+        evictProxyAgent(existing.deviceProfile.proxyUrl);
+      }
+
+      const updated = manager.updateDeviceProfile(name, payload);
+      if (!updated) {
+        res.status(404).json({ error: 'Tài khoản không tồn tại' });
+        return;
+      }
+      res.json({
+        success: true,
+        profile: updated.name,
+        deviceProfile: updated.deviceProfile || {}
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Tự động tìm & gán Free Proxy sống cho một port (hoặc đổi sang Proxy mới nếu proxy hiện tại chết/trùng)
+  app.post('/api/profiles/:name/device/auto-proxy', async (req: Request, res: Response) => {
+    try {
+      const { name } = req.params;
+      const forceNewProxy = req.body?.forceNew !== false;
+      const updated = await manager.ensureAutoDeviceAndFreeProxy(name, { forceNewProxy });
+      if (!updated) {
+        res.status(404).json({ error: 'Tài khoản không tồn tại' });
+        return;
+      }
+      res.json({
+        success: Boolean(updated.deviceProfile?.proxyUrl),
+        profile: updated.name,
+        deviceProfile: updated.deviceProfile || {}
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Kiểm tra nhanh kết nối Proxy và IP ra ngoài thực tế của một cổng/Proxy URL
+  app.post('/api/profiles/:name/device/test-proxy', async (req: Request, res: Response) => {
+    try {
+      const { name } = req.params;
+      const prof = manager.getRawProfile(name);
+      if (!prof) {
+        res.status(404).json({ error: 'Tài khoản không tồn tại' });
+        return;
+      }
+      const rawProxyUrl = req.body?.proxyUrl !== undefined ? String(req.body.proxyUrl).trim() : (prof.deviceProfile?.proxyUrl || '').trim();
+      let proxyUrl = '';
+      if (rawProxyUrl) {
+        const parsedProxy = normalizeProxyUrl(rawProxyUrl);
+        if (parsedProxy.error || !parsedProxy.normalized) {
+          res.status(400).json({ error: parsedProxy.error || 'Proxy URL không hợp lệ' });
+          return;
+        }
+        proxyUrl = parsedProxy.normalized;
+        evictProxyAgent(proxyUrl);
+      }
+
+      const start = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const resp = await fetchWithOptionalProxy('https://api.ipify.org?format=json', {
+          method: 'GET',
+          signal: controller.signal
+        }, proxyUrl || undefined);
+        clearTimeout(timer);
+        const latencyMs = Date.now() - start;
+        if (!resp.ok) {
+          res.status(502).json({ ok: false, latencyMs, error: `Upstream trả mã HTTP ${resp.status}` });
+          return;
+        }
+        const json: any = await resp.json();
+        res.json({
+          ok: true,
+          viaProxy: Boolean(proxyUrl),
+          normalizedProxyUrl: proxyUrl || null,
+          publicIp: json?.ip || 'unknown',
+          latencyMs
+        });
+      } catch (err: any) {
+        clearTimeout(timer);
+        const latencyMs = Date.now() - start;
+        const isAbort = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('aborted');
+        res.status(502).json({
+          ok: false,
+          viaProxy: Boolean(proxyUrl),
+          latencyMs,
+          error: isAbort
+            ? 'Quá thời gian chờ (12s) — Proxy phản hồi quá chậm hoặc không kết nối được'
+            : (err?.message || err?.cause?.message || 'Không thể kết nối qua Proxy')
+        });
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Auto-sync real Google subscription tiers (Google AI Pro / Ultra / Free) via loadCodeAssist
+  app.post('/api/subscriptions/sync', async (req: Request, res: Response) => {
+    try {
+      const profiles = manager.listProfiles();
+      const targetProfiles = profiles.filter((p) => p.type === 'oauth' || p.type === 'token');
+
+      const settled = await Promise.allSettled(
+        targetProfiles.map((p) => manager.detectSubscriptionTier(p.name))
+      );
+
+      const results: Array<{ profile: string; planTier: string; tierId: string; upgradeUri?: string }> = [];
+      for (const item of settled) {
+        if (item.status === 'fulfilled' && item.value) {
+          results.push(item.value);
+        }
+      }
+
+      res.json({
+        success: true,
+        syncedCount: results.length,
+        totalChecked: targetProfiles.length,
+        results
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Multi-Service Subscriptions CRUD (ChatGPT, Claude, Cursor, Copilot, VPS, Domain, ...)
+  app.get('/api/subscriptions', (req: Request, res: Response) => {
+    try {
+      const sqlite = manager.getStorage().getSqlite();
+      res.json({ subscriptions: sqlite.listServiceSubscriptions() });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/subscriptions', (req: Request, res: Response) => {
+    try {
+      const { serviceName, accountLabel, planTier, planExpiresAt, priceVnd, manageUrl, notes } = req.body || {};
+      if (!serviceName || !accountLabel) {
+        res.status(400).json({ error: 'Vui lòng nhập Tên dịch vụ và Tài khoản / Email' });
+        return;
+      }
+      const sqlite = manager.getStorage().getSqlite();
+      const now = Date.now();
+      const created = sqlite.upsertServiceSubscription({
+        id: `sub_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        serviceName: String(serviceName).trim(),
+        accountLabel: String(accountLabel).trim(),
+        planTier: String(planTier || 'Pro').trim(),
+        planExpiresAt: planExpiresAt ? String(planExpiresAt).trim() : '',
+        priceVnd: priceVnd !== undefined && priceVnd !== '' ? Number(priceVnd) || 0 : undefined,
+        manageUrl: manageUrl ? String(manageUrl).trim() : '',
+        notes: notes ? String(notes).trim() : '',
+        createdAt: now,
+        updatedAt: now
+      });
+      res.json({ success: true, subscription: created });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/subscriptions/:id', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const { serviceName, accountLabel, planTier, planExpiresAt, priceVnd, manageUrl, notes } = req.body || {};
+      const sqlite = manager.getStorage().getSqlite();
+      const existing = sqlite.listServiceSubscriptions().find((s) => s.id === id);
+      if (!existing) {
+        res.status(404).json({ error: 'Không tìm thấy gói dịch vụ' });
+        return;
+      }
+      const updated = sqlite.upsertServiceSubscription({
+        ...existing,
+        serviceName: serviceName !== undefined ? String(serviceName).trim() : existing.serviceName,
+        accountLabel: accountLabel !== undefined ? String(accountLabel).trim() : existing.accountLabel,
+        planTier: planTier !== undefined ? String(planTier).trim() : existing.planTier,
+        planExpiresAt: planExpiresAt !== undefined ? String(planExpiresAt).trim() : existing.planExpiresAt,
+        priceVnd: priceVnd !== undefined ? (priceVnd === '' ? undefined : Number(priceVnd) || 0) : existing.priceVnd,
+        manageUrl: manageUrl !== undefined ? String(manageUrl).trim() : existing.manageUrl,
+        notes: notes !== undefined ? String(notes).trim() : existing.notes,
+        updatedAt: Date.now()
+      });
+      res.json({ success: true, subscription: updated });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.delete('/api/subscriptions/:id', (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const sqlite = manager.getStorage().getSqlite();
+      const deleted = sqlite.deleteServiceSubscription(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Không tìm thấy gói dịch vụ để xóa' });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // Virtual API Keys Management
   app.get('/api/keys', (req: Request, res: Response) => {
     res.json({ keys: manager.getApiKeys() });
@@ -1005,36 +1302,103 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     res.json({ success: true, message: 'API Key deleted' });
   });
 
-  // Model Combos Management
+  // Model Combos Management (kèm chuẩn đoán trạng thái an toàn cho từng model)
   app.get('/api/combos', (req: Request, res: Response) => {
-    res.json({ combos: manager.getCombos() });
+    const sqlite = manager.getStorage().getSqlite();
+    const hasOfficialApiKey = manager.listProfiles().some((p) => p.type === 'api_key');
+    const combos = manager.getCombos().map((c) => {
+      const modelDiagnostics = (c.models || []).map((m) => {
+        const extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, m);
+        if (extResolved) {
+          return {
+            model: m,
+            route: 'external',
+            providerId: extResolved.provider.id,
+            providerName: extResolved.provider.name,
+            resolvedModel: extResolved.modelName,
+            safeOfficial: true,
+            ready: true
+          };
+        }
+        const parsed = ExternalProviderManager.parseProviderModelSpec(m);
+        const isGoogle =
+          (parsed.providerId && ['google', 'google_official'].includes(parsed.providerId.toLowerCase())) ||
+          (!parsed.providerId && (parsed.modelName.toLowerCase().startsWith('gemini-') || parsed.modelName.toLowerCase() === 'gemini-pro' || parsed.modelName.toLowerCase() === 'gemini-flash'));
+        if (isGoogle && hasOfficialApiKey) {
+          return {
+            model: m,
+            route: 'google_official',
+            providerId: 'google_official',
+            providerName: 'Google Official API Key',
+            resolvedModel: parsed.modelName,
+            safeOfficial: true,
+            ready: true
+          };
+        }
+        return {
+          model: m,
+          route: parsed.providerId ? 'provider_disabled' : 'cloudcode_fallback',
+          providerId: parsed.providerId || null,
+          providerName: parsed.providerId ? `Provider "${parsed.providerId}" đang tắt` : 'Google CloudCode (OAuth/Token)',
+          resolvedModel: parsed.modelName,
+          safeOfficial: false,
+          ready: !parsed.providerId
+        };
+      });
+      return {
+        ...c,
+        modelDiagnostics
+      };
+    });
+    res.json({ combos, hasOfficialApiKey });
   });
 
-  // Seed / Reset Standard Presets
+  // Seed / Reset Standard Presets (bao gồm cả preset Safe Official Combo không rò rỉ CloudCode)
   app.post('/api/combos/presets/seed', (req: Request, res: Response) => {
-    const defaultPresets: Array<{ name: string; strategy: 'round-robin' | 'fallback' | 'smart-routing'; models: string[] }> = [
+    const sqlite = manager.getStorage().getSqlite();
+    const extModels = ExternalProviderManager.getAllExternalModels(sqlite);
+    const safeModels = extModels.length > 0
+      ? extModels.slice(0, 6).map((m) => m.qualifiedId)
+      : ['google_ai_studio::gemini-2.5-pro', 'google_ai_studio::gemini-2.5-flash'];
+
+    const defaultPresets: Array<{
+      name: string;
+      strategy: 'round-robin' | 'fallback' | 'smart-routing';
+      models: string[];
+      strictOfficialOnly?: boolean;
+      stickyPinning?: boolean;
+    }> = [
+      {
+        name: 'Safe Official Agent',
+        strategy: 'smart-routing',
+        models: safeModels,
+        strictOfficialOnly: false,
+        stickyPinning: true
+      },
       {
         name: 'Smart Coder',
         strategy: 'smart-routing',
-        models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash', 'claude-sonnet-5-5-high']
+        models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash', 'claude-sonnet-5-5-high'],
+        strictOfficialOnly: false,
+        stickyPinning: true
       },
       {
         name: 'Pro Fast',
         strategy: 'fallback',
-        models: ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash']
-      },
-      {
-        name: 'Claude Chain',
-        strategy: 'smart-routing',
-        models: ['claude-sonnet-5-5-high', 'claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-4-carbon-high']
+        models: ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
+        strictOfficialOnly: false,
+        stickyPinning: true
       }
     ];
 
     const results = defaultPresets.map((p) => {
-      return manager.createCombo(p.name, p.strategy, p.models);
+      return manager.createCombo(p.name, p.strategy, p.models, {
+        strictOfficialOnly: p.strictOfficialOnly,
+        stickyPinning: p.stickyPinning
+      });
     });
 
-    res.json({ success: true, message: 'Đã tạo/cập nhật bộ 3 Presets chuẩn', presets: results });
+    res.json({ success: true, message: 'Đã tạo/cập nhật bộ Presets chuẩn (có Safe Official Agent)', presets: results });
   });
 
   // Reload Daemon Process
@@ -1051,27 +1415,32 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     res.json({ providers: ExternalProviderManager.getMaskedProviders(sqlite) });
   });
 
-  // Dynamic Available Models (Google CloudCode + All External Providers Models)
+  // Dynamic Available Models (Google Official API Key + External Providers + Google CloudCode Legacy)
   app.get('/api/models/available', (req: Request, res: Response) => {
     const sqlite = manager.getStorage().getSqlite();
     const externalModels = ExternalProviderManager.getAllExternalModels(sqlite);
+    const hasOfficialApiKey = manager.listProfiles().some((p) => p.type === 'api_key');
     res.json({
+      hasOfficialApiKey,
+      officialGoogle: [
+        'google_official::gemini-2.5-pro',
+        'google_official::gemini-2.5-flash',
+        'google_official::gemini-2.5-flash-lite'
+      ],
       google: [
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
         'gemini-4-neon-high',
         'gemini-4-neon-medium',
         'gemini-4-hydrogen-high',
         'gemini-4-carbon-high',
         'gemini-3-flash',
         'gemini-3.5-flash-lite',
-        'gemini-2.5-pro',
-        'gemini-2.5-flash',
         'claude-sonnet-5-5-high',
         'claude-3-7-sonnet',
         'claude-3-7-sonnet-thinking',
-        'claude-3-5-sonnet',
-        'gpt-4o',
-        'deepseek-r1',
-        'deepseek-v3'
+        'claude-3-5-sonnet'
       ],
       external: externalModels
     });
@@ -1257,7 +1626,13 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   });
 
   app.post('/api/combos', (req: Request, res: Response) => {
-    const { name, strategy = 'fallback', models = [] } = req.body;
+    const {
+      name,
+      strategy = 'fallback',
+      models = [],
+      strictOfficialOnly = false,
+      stickyPinning = true
+    } = req.body;
     if (!name || typeof name !== 'string') {
       res.status(400).json({ error: 'Missing or invalid "name" for Model Combo' });
       return;
@@ -1266,17 +1641,31 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       res.status(400).json({ error: 'At least one model must be specified in "models"' });
       return;
     }
-    const combo = manager.createCombo(name, strategy, models);
+    const combo = manager.createCombo(name, strategy, models, {
+      strictOfficialOnly: Boolean(strictOfficialOnly),
+      stickyPinning: stickyPinning !== false
+    });
+    clearRoutingCachesForTesting();
     res.json(combo);
   });
 
   // Update combo details
   app.put('/api/combos/:id', (req: Request, res: Response) => {
-    const { name, strategy, models } = req.body;
-    const updated = manager.updateCombo(req.params.id, { name, strategy, models });
+    const { name, strategy, models, strictOfficialOnly, stickyPinning } = req.body;
+    const updated = manager.updateCombo(req.params.id, {
+      name,
+      strategy,
+      models,
+      strictOfficialOnly: strictOfficialOnly !== undefined ? Boolean(strictOfficialOnly) : undefined,
+      stickyPinning: stickyPinning !== undefined ? Boolean(stickyPinning) : undefined
+    });
     if (!updated) {
       res.status(404).json({ error: 'Model Combo not found' });
       return;
+    }
+    // Xóa StickyPinning cache khi combo models thay đổi để không còn ghim model cũ
+    if (models) {
+      clearRoutingCachesForTesting();
     }
     res.json(updated);
   });
@@ -1293,6 +1682,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       res.status(404).json({ error: 'Model Combo not found' });
       return;
     }
+    clearRoutingCachesForTesting();
     res.json(updated);
   });
 
@@ -1335,6 +1725,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       res.status(404).json({ error: 'Model Combo not found' });
       return;
     }
+    clearRoutingCachesForTesting();
     res.json(updated);
   });
 
@@ -1344,6 +1735,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       res.status(404).json({ error: 'Model Combo not found' });
       return;
     }
+    clearRoutingCachesForTesting();
     res.json({ success: true, message: 'Model Combo deleted' });
   });
 
@@ -1406,8 +1798,8 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   // Mount OpenAI-compatible Gateway (/v1/chat/completions, /v1/models) with account rotation & auto-failover
   app.use('/v1', createOpenAiRouter(manager, rotator, port));
 
-  // Add profile via API Key (Google AI Studio Gemini Key)
-  app.post('/api/profiles/apikey', (req: Request, res: Response) => {
+  // Add profile via API Key (Google AI Studio Gemini Key) — tự động gán Device Fingerprint & Free Proxy riêng
+  app.post('/api/profiles/apikey', async (req: Request, res: Response) => {
     try {
       const { profile, apiKey, email } = req.body;
       if (!profile || !apiKey) {
@@ -1415,14 +1807,15 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         return;
       }
       const saved = manager.addApiKeyProfile(profile.trim(), apiKey.trim(), email?.trim());
-      res.json(saved);
+      const enriched = await manager.ensureAutoDeviceAndFreeProxy(saved.name);
+      res.json(enriched || saved);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  // Add profile via direct Access/Refresh Token
-  app.post('/api/profiles/token', (req: Request, res: Response) => {
+  // Add profile via direct Access/Refresh Token — tự động gán Device Fingerprint & Free Proxy riêng
+  app.post('/api/profiles/token', async (req: Request, res: Response) => {
     try {
       const { profile, email, accessToken, refreshToken, expiryDate } = req.body;
       if (!profile || !accessToken) {
@@ -1436,14 +1829,15 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         refreshToken,
         expiryDate
       );
-      res.json(saved);
+      const enriched = await manager.ensureAutoDeviceAndFreeProxy(saved.name);
+      res.json(enriched || saved);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  // Add profile via Gemini Web Session Cookies (Tận dụng tài khoản bị chặn Antigravity)
-  app.post('/api/profiles/cookie', (req: Request, res: Response) => {
+  // Add profile via Gemini Web Session Cookies — tự động gán Device Fingerprint & Free Proxy riêng
+  app.post('/api/profiles/cookie', async (req: Request, res: Response) => {
     try {
       const { profile, email, cookies } = req.body;
       if (!profile || !cookies) {
@@ -1451,37 +1845,52 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         return;
       }
       const saved = manager.addWebSessionProfile(profile.trim(), cookies.trim(), email?.trim());
-      res.json(saved);
+      const enriched = await manager.ensureAutoDeviceAndFreeProxy(saved.name);
+      res.json(enriched || saved);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  let isWebLoginInProgress = false;
+  // Trạng thái phiên bắt Cookie Web Mode đang chạy (cho UI kiểm tra realtime)
+  app.get('/api/login/web/status', (_req: Request, res: Response) => {
+    res.json(getActiveWebCaptureStatus());
+  });
+
+  // Hủy / dọn dẹp phiên bắt Cookie Web Mode bị kẹt
+  app.post('/api/login/web/cancel', (_req: Request, res: Response) => {
+    const cancelled = cancelActiveWebCapture('Người dùng chủ động hủy phiên đăng nhập cũ.');
+    res.json({
+      success: true,
+      cancelled,
+      message: cancelled ? 'Đã hủy và dọn dẹp phiên đăng nhập cũ thành công.' : 'Không có phiên đăng nhập nào đang chạy.'
+    });
+  });
 
   // Tự động mở Google Login và bắt Cookie Gemini Web Mode (1-Click OAuth Web Mode)
   app.post('/api/login/web', async (req: Request, res: Response) => {
-    if (isWebLoginInProgress) {
+    const active = getActiveWebCaptureStatus();
+    const forceRestart = !!req.body?.forceRestart;
+    if (active.active && !forceRestart) {
       return res.status(409).json({
-        error: 'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc đóng cửa sổ trình duyệt hiện tại.'
+        error: 'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc bấm "Hủy & Mở Lại".',
+        activeSession: active
       });
     }
-    isWebLoginInProgress = true;
     try {
       const { profile } = req.body || {};
-      const captured = await autoCaptureGeminiWebSession(180000);
+      const captured = await autoCaptureGeminiWebSession(180000, undefined, { forceRestart });
       const targetProfile = profile?.trim() || captured.email;
       const saved = manager.addWebSessionProfile(targetProfile, captured.cookies, captured.email);
+      const enriched = await manager.ensureAutoDeviceAndFreeProxy(saved.name);
       res.json({
         success: true,
-        profile: saved,
+        profile: enriched || saved,
         email: captured.email,
         message: 'Đã tự động xác thực và kích hoạt Gemini Web Mode thành công!'
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
-    } finally {
-      isWebLoginInProgress = false;
     }
   });
 
@@ -1539,9 +1948,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
   // Nâng cấp / chuyển đổi tài khoản OAuth bị chặn sang Web Mode (1-Click)
   app.post('/api/profiles/:profile/upgrade-web', async (req: Request, res: Response) => {
-    if (isWebLoginInProgress) {
+    const active = getActiveWebCaptureStatus();
+    const forceRestart = !!req.body?.forceRestart;
+    if (active.active && !forceRestart) {
       return res.status(409).json({
-        error: 'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc đóng cửa sổ trình duyệt hiện tại.'
+        error: 'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc bấm "Hủy & Mở Lại".',
+        activeSession: active
       });
     }
     const profile = req.params.profile;
@@ -1550,9 +1962,8 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       return res.status(404).json({ error: `Profile '${profile}' không tồn tại` });
     }
 
-    isWebLoginInProgress = true;
     try {
-      const captured = await autoCaptureGeminiWebSession(180000, raw.email);
+      const captured = await autoCaptureGeminiWebSession(180000, raw.email, { forceRestart });
       const upgraded = manager.upgradeOauthToWebSession(profile, captured.cookies, captured.email);
       rotator.unbanAccount(profile);
       res.json({
@@ -1563,8 +1974,6 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
-    } finally {
-      isWebLoginInProgress = false;
     }
   });
 
@@ -1649,6 +2058,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         return;
       }
       manager.setActiveProfile(profile);
+      // MAC-21: Chỉ đồng bộ Keychain Antigravity khi Direct Link đang thực sự bật
+      try {
+        if (MitmServer.getInstance(manager, rotator).getStatus().running) {
+          manager.exportActiveSessionToAntigravityKeychain();
+        }
+      } catch (_) {}
       res.json({ success: true, message: `Switched active profile to '${profile}'` });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1818,15 +2233,25 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
   app.get('/api/mitm/status', (req: Request, res: Response) => {
     try {
-      try {
-        CertManager.ensureCombinedCaBundle();
-        CertManager.injectAntigravityIdeSettings();
-        CertManager.syncSystemSslCertPem();
-        manager.exportActiveSessionToAntigravityKeychain();
-      } catch (_) {}
-
+      // MAC-21: Read-Only 100% — TUYỆT ĐỐI KHÔNG tiêm CA/settings/Keychain tại đây
       const status = mitm.getStatus();
       const dnsEnabled = DnsManager.isEnabled();
+      const hostsRedirectActive = DnsManager.hasAnyRedirect();
+      const antigravityInjected = CertManager.isAntigravitySettingsInjected();
+      const systemCertPemInjected = CertManager.isSystemSslCertPemInjected();
+      const keychainInjected = manager.isAntigravityKeychainInjected();
+      const staleRedirectDetected =
+        !status.running &&
+        (hostsRedirectActive || antigravityInjected || systemCertPemInjected || keychainInjected);
+
+      const restoreCmdParts: string[] = [];
+      if (hostsRedirectActive) restoreCmdParts.push(DnsManager.getDisableCommand());
+      if (systemCertPemInjected) {
+        const rmPemCmd = CertManager.getRemoveSystemSslCertPemCommand();
+        if (rmPemCmd) restoreCmdParts.push(rmPemCmd);
+      }
+      const restoreCommand = restoreCmdParts.join(' && ') || DnsManager.getDisableCommand();
+
       const certSyncInfo = CertManager.checkKeychainSyncStatus();
       const targetMitmPort = (status.port && status.port !== 443) ? status.port : 8443;
       const isWin = process.platform === 'win32';
@@ -1860,6 +2285,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         diskFingerprint: certSyncInfo.diskFingerprint,
         keychainFingerprint: certSyncInfo.keychainFingerprint,
         dnsEnabled,
+        hostsRedirectActive,
+        antigravityInjected,
+        systemCertPemInjected,
+        keychainInjected,
+        staleRedirectDetected,
+        restoreCommand,
         directLinkModel: status.directLinkModel,
         effectiveModel: status.effectiveModel,
         allowedModels: ALLOWED_DIRECT_LINK_MODELS,
@@ -1907,11 +2338,55 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
   app.post('/api/mitm/cert/sync', (req: Request, res: Response) => {
     try {
-      const result = CertManager.syncRootCAToKeychain();
-      try {
-        manager.exportActiveSessionToAntigravityKeychain();
-      } catch (_) {}
+      const isMitmRunning = mitm.getStatus().running;
+      const result = CertManager.syncRootCAToKeychain(undefined, { injectIde: isMitmRunning });
+      if (isMitmRunning) {
+        try {
+          manager.exportActiveSessionToAntigravityKeychain();
+        } catch (_) {}
+      }
       res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/mitm/restore', async (req: Request, res: Response) => {
+    try {
+      if (mitm.getStatus().running) {
+        await mitm.stop();
+      }
+      const restoreReport = mitm.restoreNativeAntigravityState();
+      const hostsRedirectActive = DnsManager.hasAnyRedirect();
+      const antigravityInjected = CertManager.isAntigravitySettingsInjected();
+      const systemCertPemInjected = CertManager.isSystemSslCertPemInjected();
+      const keychainInjected = manager.isAntigravityKeychainInjected();
+      const staleRedirectDetected =
+        hostsRedirectActive || antigravityInjected || systemCertPemInjected || keychainInjected;
+
+      res.json({
+        success: restoreReport.fullyRestored && !staleRedirectDetected,
+        fullyRestored: restoreReport.fullyRestored && !staleRedirectDetected,
+        needsSudo: restoreReport.needsSudo,
+        restoreCommand: restoreReport.restoreCommand,
+        details: {
+          dns: restoreReport.dns,
+          settings: restoreReport.settings,
+          systemCertPem: restoreReport.systemCertPem,
+          keychain: restoreReport.keychain
+        },
+        hostsRedirectActive,
+        antigravityInjected,
+        systemCertPemInjected,
+        keychainInjected,
+        staleRedirectDetected,
+        message:
+          restoreReport.fullyRestored && !staleRedirectDetected
+            ? 'Đã khôi phục Antigravity IDE về trạng thái nguyên bản 100%!'
+            : restoreReport.needsSudo
+              ? 'Đã gỡ cấu hình user-level. Cần chạy lệnh sudo để gỡ phần tử hệ thống (/etc/hosts hoặc /etc/ssl/cert.pem).'
+              : 'Khôi phục một phần — vui lòng kiểm tra chi tiết hoặc chạy lệnh khôi phục.'
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -1920,20 +2395,19 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   app.post('/api/mitm/toggle', async (req: Request, res: Response) => {
     try {
       const { enabled, port: mitmPort = 443 } = req.body;
+      let restoreReport: ReturnType<MitmServer['restoreNativeAntigravityState']> | null = null;
       if (enabled) {
         await mitm.start(mitmPort);
-        try {
-          CertManager.syncSystemSslCertPem();
-          CertManager.injectAntigravityIdeSettings();
-          manager.exportActiveSessionToAntigravityKeychain();
-        } catch (_) {}
       } else {
         await mitm.stop();
+        restoreReport = mitm.restoreNativeAntigravityState();
       }
       res.json({
         success: true,
         status: mitm.getStatus(),
-        dnsEnabled: DnsManager.isEnabled()
+        dnsEnabled: DnsManager.isEnabled(),
+        hostsRedirectActive: DnsManager.hasAnyRedirect(),
+        restore: restoreReport
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });

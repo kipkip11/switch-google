@@ -192,10 +192,65 @@ Do Antigravity IDE Extension Host (`extension.js`) luôn ép biến môi trườ
      + **Phân khu 3 (Interactive Model Chips Manager)**: Hiển thị danh sách từng Model của dịch vụ với nút `×` xóa nhanh từng model, nút copy tên model 1-click, và ô nhập `+ Thêm model mới` trực tiếp vào dịch vụ đó.
      + **Phân khu 4 (API Endpoint & cURL Preview)**: Hiển thị câu lệnh mẫu gọi qua cổng `http://localhost:1909/v1/chat/completions` với model của dịch vụ đang chọn.
 
+### 3.11. Cô Lập Trạng Thái Direct Link (OFF = Antigravity Nguyên Bản 100%, ON = Switch Google) (`Task ID: AUTO-20261202-01`)
+1. **Nguyên Tắc Vàng Bật/Tắt Sạch Sẽ (Strict Lifecycle Isolation — `MAC-20`, `MAC-21`, `MAC-22`)**:
+   - **Khi Direct Link đang TẮT (`running === false`)**: Antigravity IDE phải ở trạng thái nguyên bản 100% — kết nối thẳng tới Google (`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`), không bị chuyển hướng `/etc/hosts`, không bị tiêm CA/proxyStrictSSL vào `settings.json`, không bị chèn block `SWITCH-GOOGLE ROOT CA` vào `/etc/ssl/cert.pem`, và không bị ghi đè macOS Keychain (`service="gemini", account="antigravity"`).
+   - **Chặn 100% các điểm tiêm ngầm (Zero Silent Injection)**:
+     + `/api/mitm/status` (`src/server/api.ts`) chỉ đọc trạng thái (Read-Only), **TUYỆT ĐỐI KHÔNG** gọi `injectAntigravityIdeSettings()`, `syncSystemSslCertPem()`, hay `exportActiveSessionToAntigravityKeychain()`.
+     + `CertManager.ensureRootCA()` (`src/mitm/certManager.ts`) gỡ bỏ hoàn toàn lời gọi `injectAntigravityIdeSettings()`; chỉ thao tác trong `~/.config/switch-google/mitm/`.
+     + `ProfileManager.setActiveProfile()` (`src/profiles/manager.ts`) gỡ bỏ lời gọi vô điều kiện `exportActiveSessionToAntigravityKeychain()`; chỉ đồng bộ Keychain khi Direct Link đang thực sự chạy (`mitm.getStatus().running === true`).
+     + `CertManager.syncRootCAToKeychain(options?: { injectIde?: boolean })` mặc định `injectIde = false`; `/api/mitm/cert/sync` chỉ truyền `injectIde: mitm.getStatus().running`.
+   - **Thứ tự kích hoạt an toàn trong `MitmServer.start()` (`src/mitm/mitmServer.ts`)**:
+     + Chỉ tiêm `injectAntigravityIdeSettings()`, `syncSystemSslCertPem()`, `exportActiveSessionToAntigravityKeychain()` **SAU KHI** `tryListen()` lắng nghe thành công trên cổng HTTPS. Nếu bind port thất bại, không được để lại dấu vết tiêm bẩn nào trên hệ thống.
+2. **Cơ Chế Backup Idempotent & Restore Toàn Vẹn (`Data Safety == 100/100`)**:
+   - **Backup & Restore Keychain (`src/profiles/manager.ts`)**:
+     + Trước khi ghi đè entry Keychain `service="gemini", account="antigravity"`, lưu bản sao lưu phiên gốc vào `~/.config/switch-google/mitm/antigravity-keychain-backup.json` (quyền `0o600`, cấu trúc `{ existed: boolean, rawValue: string | null, injectedAt, injectedEmail }`).
+     + **Idempotent Guard**: Nếu tệp backup đã tồn tại thì **KHÔNG ghi đè** (tránh lưu nhầm token do `switch-google` tự tiêm ở lần đổi profile trước đó).
+     + Sử dụng `execFileSync('security', ['add-generic-password', '-U', '-a', 'antigravity', '-s', 'gemini', '-w', value], { stdio: 'ignore' })` thay vì nội suy chuỗi shell (chống Shell Injection).
+     + Hàm `restoreAntigravityKeychain()` khôi phục nguyên bản giá trị gốc (hoặc xóa entry nếu `existed === false`) rồi xóa tệp backup.
+   - **Backup & Restore `settings.json` (`src/mitm/certManager.ts`)**:
+     + Backup trạng thái gốc của 3 khóa (`antigravity.caCertificates`, `geminicodeassist.agent.additionalTrustedCertificates`, `http.proxyStrictSSL`) vào `~/.config/switch-google/mitm/antigravity-settings-backup.json` (quyền `0o600`, idempotent). Không ghi đè nếu `settings.json` có lỗi cú pháp JSON.
+     + Hàm `removeAntigravityIdeSettings()` khôi phục đúng giá trị cũ (hoặc xóa đúng 3 khóa đã tiêm), giữ nguyên toàn bộ cài đặt cá nhân khác của người dùng.
+   - **Gỡ Block CA An Toàn Trên `/etc/ssl/cert.pem` (`src/mitm/certManager.ts`)**:
+     + Hàm `removeSystemSslCertPem()` chỉ gỡ đúng block `# BEGIN SWITCH-GOOGLE ROOT CA ... # END SWITCH-GOOGLE ROOT CA`. Trước khi ghi đè file, **bắt buộc xác minh nội dung còn lại vẫn chứa `> 50` chứng chỉ (`-----BEGIN CERTIFICATE-----`)** để bảo vệ tuyệt đối chuỗi Root CA hệ điều hành.
+   - **Phát Hiện & Gỡ `/etc/hosts` Triệt Để (`src/mitm/dnsManager.ts`)**:
+     + Bổ sung `DnsManager.hasAnyRedirect()`: trả về `true` nếu tồn tại bất kỳ domain nào trong `TARGET_DOMAINS` (`some(...)`) hoặc còn sót marker `# BEGIN SWITCH-GOOGLE MITM`.
+     + Bổ sung `DnsManager.disable()`: gỡ toàn bộ block `# BEGIN SWITCH-GOOGLE MITM ... # END SWITCH-GOOGLE MITM` và trả về `{ removed, needsSudo, command }`.
+   - **Ranh Giới Tắt Tự Động (`mitm.stop()` & `POST /api/mitm/restore`)**:
+     + `mitm.stop()` và endpoint mới `POST /api/mitm/restore` tự động gọi trọn bộ chuỗi khôi phục: `DnsManager.disable()` + `CertManager.removeAntigravityIdeSettings()` + `CertManager.removeSystemSslCertPem()` + `ProfileManager.restoreAntigravityKeychain()`.
+3. **Chẩn Đoán Trạng Thái & Giao Diện 3 Trạng Thái Trên `.mitm-banner` (`MAC-23` — `src/server/api.ts`, `public/js/management-view.js`, `public/css/components.css`, `public/index.html`)**:
+   - `GET /api/mitm/status` bổ sung các trường chẩn đoán tương thích ngược: `hostsRedirectActive`, `antigravityInjected`, `systemCertPemInjected`, `keychainInjected`, `staleRedirectDetected`, `restoreCommand`.
+   - Giao diện `.mitm-banner` hiển thị 3 trạng thái rõ ràng dùng 100% Design Tokens chuẩn:
+     1. **Nguyên Bản (`MẶC ĐỊNH · ANTIGRAVITY GỐC`)**: khi `!running && !staleRedirectDetected` (ẩn cảnh báo lệch Root CA).
+     2. **Đang Chạy (`ĐANG BẬT · SWITCH GOOGLE`)**: khi `running === true` (viền trái sáng `var(--brand)`).
+     3. **Treo Cấu Hình (`TREO CẤU HÌNH · CẦN KHÔI PHỤC`)**: khi `!running && staleRedirectDetected`, hiển thị hộp cảnh báo `#mitm-stale-redirect-alert` liệt kê từng dấu vết còn sót kèm nút 1-click **`🧹 Khôi Phục Antigravity Về Mặc Định`** (`POST /api/mitm/restore`), nút **`⚡ Bật Lại Direct Link`**, và nút copy lệnh `sudo` khi thiếu quyền.
+   - Hiển thị rõ trạng thái tài khoản bị Google khóa TOS (`isBlockedAntigravity: true`) kèm link kháng nghị để phân biệt với lỗi kết nối Direct Link.
+4. **Kiểm Thử Cô Lập (Hermetic Unit Tests)**:
+   - Toàn bộ unit test cho `MAC-20` → `MAC-23` trong `tests/mitm.test.ts` và `tests/certManager.test.ts` phải sử dụng thư mục tạm / mock executor, tuyệt đối không chạm vào `/etc/hosts`, `/etc/ssl/cert.pem`, `settings.json` hay Keychain thật của hệ thống.
+
+### 3.12. Khắc Phục Triệt Để Gemini Web Mode — Cách 1 Bắt Cookie Chrome 1-Click (`Task ID: AUTO-20261202-02-FIX`)
+1. **Cô Lập Profile Bền Vững Theo Tài Khoản & Chống Nhiễm Chéo Cookie (`MAC-24` — `src/services/webAuthAutomator.ts`)**:
+   - Thay vì dùng chung 1 thư mục `chrome_auth_profile` duy nhất cho mọi tài khoản, tách thư mục profile bền vững theo hash của `targetEmail` (hoặc `'default'`): `~/.switch-google/chrome_auth_profiles/<sha256(normalizedEmail).slice(0,12)>`.
+   - Đảm bảo vừa giữ được lịch sử/trust score cho từng tài khoản, vừa **chống tuyệt đối rò rỉ/gán nhầm cookie** của tài khoản A sang tài khoản B; nếu `targetEmail` được chỉ định và email đọc được trên phiên không khớp thì không tự chốt nhầm.
+   - Đảm bảo khi chạy dưới `root` (LaunchDaemon), `chownSync` an toàn cho cả thư mục cha (`chrome_auth_profiles`) lẫn thư mục con thuộc user desktop (`uid`/`gid`), chỉ khi mới tạo hoặc đang thuộc `root`.
+2. **Loại Bỏ Cờ Automation/ChromeDriver Rác & Chống Shell Injection (`MAC-25` — `src/services/webAuthAutomator.ts`)**:
+   - Loại bỏ toàn bộ cờ automation/Selenium giả trên macOS: `--no-sandbox`, `--disable-setuid-sandbox`, `--disable-gpu`, `--disable-background-networking`, `--exclude-switches=enable-automation`, `--disable-infobars`. Dọn sạch dead code không sử dụng (`getPersistentAuthProfileDir`, `listChromeUserProfiles`, `findTrustedChromeProfile`).
+   - Khi daemon chạy dưới `root`, spawn Chrome qua `launchctl asuser <uid> sudo -n -H -u <username> ...` để chạy đúng phiên GUI Aqua (non-interactive, giữ `HOME`).
+   - Thay thế 100% các lệnh `exec`/`execSync` nội suy chuỗi biến bằng `execFile`/`execFileSync` (các điểm `id -u`, `pkill -f --user-data-dir=...`, `osascript` activate Chrome) để triệt tiêu Shell Injection.
+3. **Dọn Sạch Phiên Mồ Côi, Chống Race Condition & Sửa Ngược UX Hủy Phiên (`MAC-26` — `src/services/webAuthAutomator.ts`, `src/profiles/rotator.ts`, `public/js/switch-view.js`, `public/index.html`)**:
+   - **Tắt auto-spawn ngầm**: `AccountRotator` (`src/profiles/rotator.ts`) tuyệt đối không tự gọi `triggerAutoUpgradeToWeb()` khi nhận 403 `TOS_VIOLATION`.
+   - **Hủy phiên triệt để (`cancelActiveWebCapture`)**: Lưu `profileDir` trong `ActiveCaptureSession`; khi hủy, gửi `Browser.close` qua CDP trước khi đóng client, gọi `cleanupOrphanAuthChrome(profileDir)` (và dọn các orphan bám vào `chrome_auth_profile*` ngay cả khi `activeCaptureSession === null`).
+   - **Race Condition Guard trong `finally`**: Chỉ chạy `cleanupOrphanAuthChrome(profileDir)` khi `!activeCaptureSession || activeCaptureSession.id === session.id || activeCaptureSession.profileDir !== profileDir`, tránh đóng nhầm Chrome của phiên mới vừa mở.
+   - **Sửa lỗi ngược UX (`public/js/switch-view.js`)**: Khi người dùng bấm `Hủy Phiên Này` và `POST /api/login/web/cancel` trả `success: true`, ẩn hoàn toàn `#web-capture-stale-warning` (`style.display = 'none'`).
+   - **Fallback mượt sang Cách 2**: Khi gặp cảnh báo Google *"Trình duyệt hoặc ứng dụng này có thể không an toàn"* hoặc timeout do `--remote-debugging-port`, hiển thị rõ nút chuyển nhanh sang **Cách 2 (Dán Cookie từ Chrome thường)** trong Modal.
+4. **Kiểm Thử Tự Động & Đồng Bộ Live Daemon (`MAC-27` — `tests/webAuthAutomator.test.ts`)**:
+   - Bổ sung đầy đủ unit test cô lập kiểm chứng: `getActiveWebCaptureStatus()`, `cancelActiveWebCapture()` (kể cả dọn orphan), phân tách profile theo hash email, danh sách `launchArgs` sạch trên macOS, không sử dụng `exec`/`execSync` nội suy chuỗi, và `rotator.ts` không tự auto-spawn Chrome khi gặp 403.
+   - Bắt buộc chạy `npm run verify:autonomous` và khởi động lại LaunchDaemon sau bản build cuối cùng trước khi bàn giao `@qc`.
+
 ---
 
 ## 4. TIÊU CHÍ NGHIỆM THU MÁY (MACHINE_ACCEPTANCE_CRITERIA - MAC)
-Hệ thống chỉ đạt chuẩn khi vượt qua 19 tiêu chí tự động đo lường:
+Hệ thống chỉ đạt chuẩn khi vượt qua 27 tiêu chí tự động đo lường:
 
 1. `MAC-01 [PASS-THROUGH BODY INTEGRITY]`:
    - Gửi request `POST /v1internal:loadCodeAssist` với payload `{ "project": "test" }`.
@@ -273,6 +328,38 @@ Hệ thống chỉ đạt chuẩn khi vượt qua 19 tiêu chí tự động đo
 19. `MAC-19 [SYNCHRONIZED DARK/LIGHT MODAL & INSPECTOR THEME]`:
     - Giao diện Modal `#provider-config-modal` và `#provider-inspector-container` sử dụng chuẩn `var(--bg-surface)`, `var(--border-default)`, `var(--text-primary)`, hiển thị tương phản sắc nét trên cả Dark Mode (`--theme: dark`) và Light Mode.
     - Logic: `modalStyles.backgroundColor === 'var(--bg-surface)' && modalStyles.borderColor === 'var(--border-default)'`.
+
+20. `MAC-20 [DIRECT LINK OFF = NATIVE ANTIGRAVITY RESTORE]`:
+    - Khi tắt Direct Link (`mitm.stop()` hoặc `POST /api/mitm/restore`), hệ thống phải: (a) gỡ block `# BEGIN SWITCH-GOOGLE MITM ... # END SWITCH-GOOGLE MITM` khỏi `/etc/hosts` (qua `DnsManager.disable()`), (b) khôi phục nguyên bản 3 khóa (`antigravity.caCertificates`, `geminicodeassist.agent.additionalTrustedCertificates`, `http.proxyStrictSSL`) trong `settings.json` từ backup idempotent mà không làm hỏng cài đặt khác, (c) gỡ block `# BEGIN SWITCH-GOOGLE ROOT CA` khỏi `/etc/ssl/cert.pem` sau khi xác minh còn `> 50` chứng chỉ gốc, và (d) khôi phục entry Keychain `gemini/antigravity` từ backup quyền `0o600` (qua `execFileSync` không shell injection).
+    - Logic: `!hostsRedirectActive && !antigravityInjected && !systemCertPemInjected && !keychainInjected && remainingCerts > 50`.
+
+21. `MAC-21 [ZERO SILENT INJECTION WHEN DIRECT LINK OFF]`:
+    - Khi Direct Link đang TẮT (`running === false`), các thao tác `GET /api/mitm/status`, `CertManager.ensureRootCA()`, `ProfileManager.setActiveProfile()`, và `CertManager.syncRootCAToKeychain()` (mặc định `injectIde: false`) tuyệt đối KHÔNG được tiêm vào `settings.json`, `/etc/ssl/cert.pem`, hay macOS Keychain.
+    - Logic: `injectCallsWhenStopped === 0 && keychainExportCallsWhenStopped === 0`.
+
+22. `MAC-22 [STRICT START/STOP LIFECYCLE BOUNDARY]`:
+    - `MitmServer.start()` chỉ thực hiện tiêm settings/cert/keychain SAU KHI `tryListen()` lắng nghe thành công; nếu bind port thất bại thì không tiêm gì. `MitmServer.stop()` phải tự động chạy chuỗi khôi phục toàn phần của `MAC-20` ngay lập tức (không phụ thuộc `beforeExit`).
+    - Logic: `failedStartInjectCount === 0 && stopRestoreExecuted === true`.
+
+23. `MAC-23 [STALE REDIRECT DIAGNOSTICS & 3-STATE BANNER UI]`:
+    - `GET /api/mitm/status` trả về đầy đủ `hostsRedirectActive` (dựa trên `DnsManager.hasAnyRedirect()`), `antigravityInjected`, `systemCertPemInjected`, `keychainInjected`, `staleRedirectDetected`, `restoreCommand`. Giao diện `.mitm-banner` hiển thị đúng 3 trạng thái (`MẶC ĐỊNH · ANTIGRAVITY GỐC`, `ĐANG BẬT · SWITCH GOOGLE`, `TREO CẤU HÌNH · CẦN KHÔI PHỤC` kèm hộp `#mitm-stale-redirect-alert` và nút 1-click gọi `POST /api/mitm/restore`). Toàn bộ unit test chạy cô lập (hermetic) không chạm tệp thật của máy.
+    - Logic: `status.staleRedirectDetected === (!status.running && (status.hostsRedirectActive || status.antigravityInjected || status.systemCertPemInjected || status.keychainInjected)) && uiHasRestoreAction === true`.
+
+24. `MAC-24 [PER-ACCOUNT ISOLATED AUTH PROFILE & ZERO CROSS-ACCOUNT COOKIE LEAK]`:
+    - Thư mục profile Chrome bền vững phải tách riêng theo hash `targetEmail` (`~/.switch-google/chrome_auth_profiles/<sha256(email).slice(0,12)>` hoặc `default`), đồng thời kiểm khớp `targetEmail` khi trích xuất phiên (không chốt nhầm cookie của tài khoản A cho tài khoản B). Khi chạy dưới `root`, cả thư mục cha lẫn thư mục con đều được `chownSync` an toàn về user desktop (`uid`/`gid`).
+    - Logic: `getProfileDir('a@gmail.com') !== getProfileDir('b@gmail.com') && crossAccountCookieAssigned === false`.
+
+25. `MAC-25 [CLEAN MACOS CHROME FLAGS & ZERO SHELL INJECTION]`:
+    - Danh sách `launchArgs` trên macOS không chứa bất kỳ cờ automation/ChromeDriver giả nào (`--no-sandbox`, `--disable-setuid-sandbox`, `--disable-gpu`, `--disable-background-networking`, `--exclude-switches=enable-automation`, `--disable-infobars`), đã dọn dead code (`getPersistentAuthProfileDir`, `listChromeUserProfiles`, `findTrustedChromeProfile`). Khi chạy dưới `root`, dùng `launchctl asuser <uid> sudo -n -H -u <username> ...`, và 100% lệnh gọi `id`, `pkill`, `osascript` dùng `execFile`/`execFileSync` (không nội suy chuỗi shell).
+    - Logic: `forbiddenFlagsFound.length === 0 && shellInterpolatedExecCalls === 0`.
+
+26. `MAC-26 [ORPHAN CLEANUP, RACE GUARD, FIXED CANCEL UX & FALLBACK]`:
+    - `cancelActiveWebCapture()` gọi CDP `Browser.close` và `cleanupOrphanAuthChrome(profileDir)` (kể cả khi `activeCaptureSession === null` nhưng còn orphan `chrome_auth_profile*`). Khối `finally` của `autoCaptureGeminiWebSession()` chỉ dọn `profileDir` khi phiên hiện tại vẫn là chủ sở hữu (`!active || active.id === session.id || active.profileDir !== profileDir`). Trong `public/js/switch-view.js`, bấm `Hủy Phiên Này` thành công phải đặt `#web-capture-stale-warning` về `display: 'none'`. `rotator.ts` không tự mở Chrome khi gặp 403. Modal hiển thị nút chuyển nhanh sang Cách 2 khi Google chặn đăng nhập hoặc timeout.
+    - Logic: `orphanKilledOnCancel === true && raceKilledNewSession === false && staleWarningDisplayAfterCancel === 'none' && rotatorAutoSpawnOn403 === false`.
+
+27. `MAC-27 [AUTOMATED UNIT TEST COVERAGE & FRESH LIVE DAEMON]`:
+    - `tests/webAuthAutomator.test.ts` có đầy đủ unit test cô lập bao phủ `MAC-24`, `MAC-25`, `MAC-26`; `npm run verify:autonomous` đạt `Exit Code: 0`; và LaunchDaemon chạy bản `dist/` mới nhất (thời điểm khởi động PID daemon `>=` mtime của `dist/services/webAuthAutomator.js`).
+    - Logic: `verifyAutonomousExitCode === 0 && daemonStartTime >= distMtime`.
 
 ---
 

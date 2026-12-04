@@ -1564,12 +1564,81 @@
 .mitm-banner {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-left: 3px solid var(--brand);
+  border-left: 3px solid var(--border-strong);
   border-radius: var(--radius-lg);
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.mitm-banner--native {
+  border-left-color: var(--border-strong);
+}
+
+.mitm-banner--active {
+  border-color: var(--brand-border);
+  border-left: 4px solid var(--brand);
+  box-shadow: var(--brand-glow);
+}
+
+.mitm-banner--stale {
+  border-color: var(--status-err-border);
+  border-left: 4px solid var(--status-err);
+}
+
+.mitm-stale-alert {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--status-err-soft);
+  border: 1px solid var(--status-err-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mitm-stale-alert-title {
+  font-weight: 700;
+  color: var(--status-err);
+  font-size: 0.88rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mitm-stale-alert-desc {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.mitm-stale-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mitm-stale-pill {
+  background: var(--bg-surface);
+  border: 1px solid var(--status-err-border);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+}
+
+.mitm-stale-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.mitm-stale-actions .btn {
+  min-height: 38px;
 }
 
 .mitm-commands {

@@ -36,6 +36,22 @@ exports.DEFAULT_PROVIDERS = [
         isFree: true
     },
     {
+        id: 'nvidia_nim',
+        name: 'NVIDIA NIM (Build Free Tier - 40 RPM)',
+        baseUrl: 'https://integrate.api.nvidia.com/v1',
+        apiKey: '',
+        enabled: false,
+        priority: 4,
+        models: [
+            'moonshotai/kimi-k3.1-pro',
+            'nvidia/nemotron-3-ultra-550b-a55b',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
+            'minimaxai/minimax-m3.1-flash',
+            'z-ai/glm-5.3-flash'
+        ],
+        isFree: false
+    },
+    {
         id: 'cerebras',
         name: 'Cerebras Cloud (Siêu Tốc 1800+ tok/s)',
         baseUrl: 'https://api.cerebras.ai/v1',
@@ -82,7 +98,7 @@ exports.DEFAULT_PROVIDERS = [
         apiKey: '',
         enabled: false,
         priority: 8,
-        models: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
+        models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
         isFree: true
     },
     {
@@ -137,12 +153,20 @@ exports.DEFAULT_PROVIDERS = [
     },
     {
         id: 'openrouter',
-        name: 'OpenRouter.ai (Toàn bộ 200+ models)',
+        name: 'OpenRouter.ai (Toàn bộ 200+ models & Free Tier)',
         baseUrl: 'https://openrouter.ai/api/v1',
         apiKey: '',
         enabled: false,
-        priority: 14,
-        models: ['anthropic/claude-3.7-sonnet', 'deepseek/deepseek-r1', 'meta-llama/llama-3.3-70b-instruct'],
+        priority: 15,
+        models: [
+            'nvidia/nemotron-3-ultra-550b-a55b:free',
+            'particle-ai/particle-1:free',
+            'nvidia/nemotron-3.5-super-vl:free',
+            'nvidia/nemotron-3.5-lightning:free',
+            'google/gemma-4-31b-it:free',
+            'baidu/ernie-5.5-flash-preview:free',
+            'openrouter/free'
+        ],
         isFree: false
     }
 ];
@@ -223,29 +247,70 @@ class ExternalProviderManager {
         return active.length > 0 ? active[0] : null;
     }
     /**
-     * Tìm Provider thích hợp nhất phục vụ một Model cụ thể
+     * Tách định danh model dạng "providerId::modelName" thành { providerId, modelName }.
+     * Nếu không có "::", trả về { providerId: null, modelName: raw }.
      */
-    static findProviderByModel(sqlite, modelName) {
+    static parseProviderModelSpec(spec) {
+        const raw = (spec || '').trim();
+        const sepIdx = raw.indexOf('::');
+        if (sepIdx > 0) {
+            return {
+                providerId: raw.slice(0, sepIdx).trim(),
+                modelName: raw.slice(sepIdx + 2).trim()
+            };
+        }
+        return { providerId: null, modelName: raw };
+    }
+    /**
+     * Tìm Provider thích hợp nhất phục vụ một Model cụ thể.
+     * Hỗ trợ 2 cú pháp:
+     *  - Đích danh: "providerId::modelName" (ví dụ: "google_ai_studio::gemini-2.5-pro") -> chỉ khớp đúng providerId đang bật.
+     *  - Tên thuần: "modelName" -> chỉ khớp chính xác (case-insensitive) hoặc khớp hậu tố sau "/" (vd "deepseek-r1" khớp "deepseek/deepseek-r1"), KHÔNG dùng .includes() lỏng lẻo dễ định tuyến nhầm hãng.
+     */
+    static resolveProviderForModel(sqlite, modelSpec) {
+        if (!modelSpec)
+            return null;
+        const { providerId, modelName } = this.parseProviderModelSpec(modelSpec);
         if (!modelName)
             return null;
-        const clean = modelName.trim().toLowerCase();
         const activeList = this.getActiveFallbackProviders(sqlite);
-        // 1. Khớp chính xác model trong mảng models
+        if (providerId) {
+            const exactProvider = activeList.find((p) => p.id.toLowerCase() === providerId.toLowerCase());
+            if (!exactProvider)
+                return null;
+            return { provider: exactProvider, modelName };
+        }
+        const clean = modelName.toLowerCase();
+        // 1. Khớp chính xác tên model trong mảng models
         for (const p of activeList) {
-            if ((p.models || []).some((m) => m.toLowerCase() === clean)) {
-                return p;
+            const matched = (p.models || []).find((m) => m.toLowerCase() === clean);
+            if (matched) {
+                return { provider: p, modelName: matched };
             }
         }
-        // 2. Khớp theo prefix hoặc chứa tên model (nếu model có dạng provider/model hoặc đặc thù)
+        // 2. Khớp chính xác hậu tố sau dấu "/" (ví dụ "deepseek/deepseek-r1" với "deepseek-r1")
         for (const p of activeList) {
-            if ((p.models || []).some((m) => clean.includes(m.toLowerCase()) || m.toLowerCase().includes(clean))) {
-                return p;
+            const matched = (p.models || []).find((m) => {
+                const ml = m.toLowerCase();
+                const slashIdx = ml.lastIndexOf('/');
+                return slashIdx >= 0 && ml.slice(slashIdx + 1) === clean;
+            });
+            if (matched) {
+                return { provider: p, modelName: matched };
             }
         }
         return null;
     }
     /**
-     * Lấy toàn bộ danh sách Model từ các External Provider đang kích hoạt
+     * Tìm Provider thích hợp nhất phục vụ một Model cụ thể (tương thích ngược)
+     */
+    static findProviderByModel(sqlite, modelName) {
+        const resolved = this.resolveProviderForModel(sqlite, modelName);
+        return resolved ? resolved.provider : null;
+    }
+    /**
+     * Lấy toàn bộ danh sách Model từ các External Provider đang kích hoạt.
+     * Trả kèm cả qualifiedId ("providerId::model") để Model Combo định danh chính xác nhà cung cấp.
      */
     static getAllExternalModels(sqlite) {
         const activeList = this.getActiveFallbackProviders(sqlite);
@@ -253,10 +318,13 @@ class ExternalProviderManager {
         const seen = new Set();
         for (const p of activeList) {
             for (const m of p.models || []) {
-                if (!seen.has(m)) {
-                    seen.add(m);
+                const qualifiedId = `${p.id}::${m}`;
+                if (!seen.has(qualifiedId)) {
+                    seen.add(qualifiedId);
                     result.push({
-                        id: m,
+                        id: qualifiedId,
+                        qualifiedId,
+                        rawModel: m,
                         label: `${m} (${p.name}${p.isFree ? ' - Miễn phí' : ''})`,
                         providerName: p.name,
                         providerId: p.id,

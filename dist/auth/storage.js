@@ -171,10 +171,11 @@ class ProfileStorage {
         }
     }
     getCombos() {
-        return this.load().combos || [];
+        // Luôn đọc mới từ SQLite để tránh cache 2s gây stale combo models
+        return this.sqlite.getCombos();
     }
-    createCombo(name, strategy, models) {
-        const combo = this.sqlite.createCombo(name, strategy, models);
+    createCombo(name, strategy, models, options) {
+        const combo = this.sqlite.createCombo(name, strategy, models, options);
         this.invalidateCache();
         this.save(this.load());
         return combo;

@@ -13,6 +13,7 @@
     analytics: 'Phân Tích Token',
     quotas: 'Quota Model',
     combos: 'Model Combos',
+    'smart-routing': 'Smart-Routing Inspector & Simulator',
     keys: 'Virtual API Keys',
     providers: 'Dịch Vụ AI (Multi-Providers)',
     subscriptions: 'Gói Đăng Ký & Thời Hạn',
@@ -178,6 +179,14 @@
       window.loadDetailedAnalytics?.();
     } else if (tabKey === 'combos') {
       window.fetchCombos?.();
+    } else if (tabKey === 'smart-routing') {
+      window.fetchCombos?.();
+      window.fetchSmartRoutingTraces?.();
+      setTimeout(() => {
+        if (typeof window.renderSmartRoutingTopology === 'function') {
+          window.renderSmartRoutingTopology();
+        }
+      }, 80);
     } else if (tabKey === 'keys') {
       window.fetchApiKeys?.();
     } else if (tabKey === 'providers') {
@@ -204,6 +213,7 @@
       { label: 'Chuyển đến: Phân Tích Token', sub: 'View', keywords: 'analytics chart stats token logs usage', run: () => window.navigateTab('analytics') },
       { label: 'Chuyển đến: Quota Model', sub: 'View', keywords: 'quotas limits rpm tpm models', run: () => window.navigateTab('quotas') },
       { label: 'Chuyển đến: Model Combos', sub: 'View', keywords: 'combos fallback preset models', run: () => window.navigateTab('combos') },
+      { label: 'Chuyển đến: Smart-Routing Inspector & Simulator', sub: 'View', keywords: 'smart routing inspector simulator trace topology latency', run: () => window.navigateTab('smart-routing') },
       { label: 'Chuyển đến: Virtual API Keys', sub: 'View', keywords: 'api keys virtual token secret', run: () => window.navigateTab('keys') },
       { label: 'Chuyển đến: Dịch Vụ AI', sub: 'View', keywords: 'providers ai models failover external', run: () => window.navigateTab('providers') },
       { label: 'Chuyển đến: Gói Đăng Ký & Thời Hạn', sub: 'View', keywords: 'subscriptions plans expire package account', run: () => window.navigateTab('subscriptions') },
@@ -214,10 +224,10 @@
       { label: 'Ping kiểm tra tất cả cổng Google', sub: 'Action', keywords: 'ping health latency test network', run: () => window.runPingAllPorts?.() },
       { label: 'Sao chép Base URL Gateway', sub: 'Copy', keywords: 'copy base url gateway endpoint v1', run: () => window.copyGatewayBaseUrl() },
       { label: 'Chuyển đổi giao diện Sáng / Tối', sub: 'Theme', keywords: 'theme dark light mode appearance', run: () => window.toggleTheme() },
-      { label: 'Chiến lược: Least-Traffic', sub: 'Route', keywords: 'strategy least traffic load balance', run: () => window.selectStrategyMode?.('least-traffic') },
-      { label: 'Chiến lược: Round-Robin', sub: 'Route', keywords: 'strategy round robin rotate', run: () => window.selectStrategyMode?.('round-robin') },
-      { label: 'Chiến lược: Fallback', sub: 'Route', keywords: 'strategy fallback priority', run: () => window.selectStrategyMode?.('fallback') },
-      { label: 'Chiến lược: Fixed', sub: 'Route', keywords: 'strategy fixed single default', run: () => window.selectStrategyMode?.('fixed') }
+      { label: 'Chiến lược: Cân Bằng Tải', sub: 'Route', keywords: 'strategy least traffic load balance can bang tai', run: () => window.selectStrategyMode?.('least-traffic') },
+      { label: 'Chiến lược: Xoay Vòng', sub: 'Route', keywords: 'strategy round robin rotate xoay vong', run: () => window.selectStrategyMode?.('round-robin') },
+      { label: 'Chiến lược: Dự Phòng', sub: 'Route', keywords: 'strategy fallback priority du phong', run: () => window.selectStrategyMode?.('fallback') },
+      { label: 'Chiến lược: Cố Định', sub: 'Route', keywords: 'strategy fixed single default co dinh', run: () => window.selectStrategyMode?.('fixed') }
     ];
 
     (window.SG.cachedPorts || []).forEach((p) => {

@@ -45,12 +45,37 @@ class CertManager {
     static caKeyPath = path.join(CertManager.mitmDir, 'rootCA.key');
     static caCertPath = path.join(CertManager.mitmDir, 'rootCA.crt');
     static combinedBundlePath = path.join(CertManager.mitmDir, 'combined-ca-bundle.pem');
+    static settingsBackupPath = path.join(CertManager.mitmDir, 'antigravity-settings-backup.json');
     static certsDir = path.join(CertManager.mitmDir, 'certs');
+    static INJECTED_SETTINGS_KEYS = [
+        'antigravity.caCertificates',
+        'geminicodeassist.agent.additionalTrustedCertificates',
+        'http.proxyStrictSSL'
+    ];
     static getMitmDir() {
         return this.mitmDir;
     }
     static getCombinedCaBundlePath() {
         return this.combinedBundlePath;
+    }
+    static getSettingsBackupPath(backupPathOverride) {
+        return backupPathOverride || this.settingsBackupPath;
+    }
+    static getAntigravitySettingsCandidates(customCandidates) {
+        if (Array.isArray(customCandidates) && customCandidates.length > 0) {
+            return customCandidates;
+        }
+        const home = os.homedir();
+        const candidates = [
+            path.join(home, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'settings.json'),
+            path.join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'settings.json'),
+            path.join(home, '.config', 'Antigravity IDE', 'User', 'settings.json'),
+            path.join(home, '.config', 'Antigravity', 'User', 'settings.json')
+        ];
+        if (process.env.APPDATA) {
+            candidates.push(path.join(process.env.APPDATA, 'Antigravity IDE', 'User', 'settings.json'), path.join(process.env.APPDATA, 'Antigravity', 'User', 'settings.json'));
+        }
+        return candidates;
     }
     static ensureRootCA() {
         if (!fs.existsSync(this.mitmDir)) {
@@ -115,10 +140,6 @@ class CertManager {
             fs.writeFileSync(this.caCertPath, pemCert, { encoding: 'utf8', mode: 0o644 });
         }
         this.ensureCombinedCaBundle();
-        try {
-            this.injectAntigravityIdeSettings();
-        }
-        catch (_) { }
         return {
             key: fs.readFileSync(this.caKeyPath),
             cert: fs.readFileSync(this.caCertPath)
@@ -199,24 +220,56 @@ class CertManager {
         }
         return this.combinedBundlePath;
     }
-    static injectAntigravityIdeSettings() {
-        this.ensureCombinedCaBundle();
-        const home = os.homedir();
-        const candidates = [
-            path.join(home, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'settings.json'),
-            path.join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'settings.json'),
-            path.join(home, '.config', 'Antigravity IDE', 'User', 'settings.json'),
-            path.join(home, '.config', 'Antigravity', 'User', 'settings.json')
-        ];
-        if (process.env.APPDATA) {
-            candidates.push(path.join(process.env.APPDATA, 'Antigravity IDE', 'User', 'settings.json'), path.join(process.env.APPDATA, 'Antigravity', 'User', 'settings.json'));
+    static isAntigravitySettingsInjected(options) {
+        const candidates = this.getAntigravitySettingsCandidates(options?.settingsPaths);
+        const expectedBundle = options?.bundlePath || this.combinedBundlePath;
+        for (const settingsPath of candidates) {
+            if (!fs.existsSync(settingsPath))
+                continue;
+            try {
+                const raw = fs.readFileSync(settingsPath, 'utf8').trim();
+                if (!raw)
+                    continue;
+                const parsed = JSON.parse(raw);
+                const caCert = parsed['antigravity.caCertificates'];
+                const extraCert = parsed['geminicodeassist.agent.additionalTrustedCertificates'];
+                const strictSsl = parsed['http.proxyStrictSSL'];
+                if ((typeof caCert === 'string' && (caCert === expectedBundle || caCert.includes('switch-google'))) ||
+                    (typeof extraCert === 'string' && (extraCert === expectedBundle || extraCert.includes('switch-google'))) ||
+                    (strictSsl === false && (typeof caCert === 'string' || typeof extraCert === 'string'))) {
+                    return true;
+                }
+            }
+            catch {
+                // Ignore unparseable settings.json
+            }
+        }
+        return false;
+    }
+    static injectAntigravityIdeSettings(options) {
+        if (!options?.skipBundleGeneration) {
+            this.ensureCombinedCaBundle();
+        }
+        const candidates = this.getAntigravitySettingsCandidates(options?.settingsPaths);
+        const backupFile = this.getSettingsBackupPath(options?.backupPath);
+        const bundlePath = options?.bundlePath || this.combinedBundlePath;
+        let backupMap = {};
+        if (fs.existsSync(backupFile)) {
+            try {
+                const parsedBackup = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+                if (parsedBackup && typeof parsedBackup === 'object') {
+                    backupMap = parsedBackup;
+                }
+            }
+            catch (_) { }
         }
         let updatedAny = false;
         let firstUpdatedPath = null;
+        let backupDirty = false;
         for (const settingsPath of candidates) {
             const userDir = path.dirname(settingsPath);
             const appDir = path.dirname(userDir);
-            if (!fs.existsSync(settingsPath) && !fs.existsSync(appDir)) {
+            if (!options?.settingsPaths && !fs.existsSync(settingsPath) && !fs.existsSync(appDir)) {
                 continue;
             }
             try {
@@ -230,7 +283,19 @@ class CertManager {
                         currentSettings = JSON.parse(raw);
                     }
                 }
-                const bundlePath = this.combinedBundlePath;
+                // Idempotent Backup: chỉ lưu trạng thái gốc của 3 khóa nếu chưa có backup cho file này
+                if (!backupMap[settingsPath]) {
+                    const snapshotKeys = {};
+                    for (const key of this.INJECTED_SETTINGS_KEYS) {
+                        const existed = Object.prototype.hasOwnProperty.call(currentSettings, key);
+                        snapshotKeys[key] = { existed, value: existed ? currentSettings[key] : null };
+                    }
+                    backupMap[settingsPath] = {
+                        injectedAt: new Date().toISOString(),
+                        keys: snapshotKeys
+                    };
+                    backupDirty = true;
+                }
                 const needUpdate = currentSettings['antigravity.caCertificates'] !== bundlePath ||
                     currentSettings['geminicodeassist.agent.additionalTrustedCertificates'] !== bundlePath ||
                     currentSettings['http.proxyStrictSSL'] !== false;
@@ -251,16 +316,137 @@ class CertManager {
                 console.warn(`[CertManager] Không thể cập nhật settings.json tại ${settingsPath}:`, e.message);
             }
         }
+        if (backupDirty) {
+            try {
+                const backupDir = path.dirname(backupFile);
+                if (!fs.existsSync(backupDir)) {
+                    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+                }
+                fs.writeFileSync(backupFile, JSON.stringify(backupMap, null, 2), {
+                    encoding: 'utf8',
+                    mode: 0o600
+                });
+            }
+            catch (e) {
+                console.warn('[CertManager] Không thể lưu backup settings.json:', e.message);
+            }
+        }
         return { updated: updatedAny, settingsPath: firstUpdatedPath };
     }
-    static syncSystemSslCertPem() {
-        if (process.platform !== 'darwin' && process.platform !== 'linux')
+    static removeAntigravityIdeSettings(options) {
+        const candidates = this.getAntigravitySettingsCandidates(options?.settingsPaths);
+        const backupFile = this.getSettingsBackupPath(options?.backupPath);
+        const expectedBundle = options?.bundlePath || this.combinedBundlePath;
+        let backupMap = {};
+        const hasBackupFile = fs.existsSync(backupFile);
+        if (hasBackupFile) {
+            try {
+                const parsedBackup = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+                if (parsedBackup && typeof parsedBackup === 'object') {
+                    backupMap = parsedBackup;
+                }
+            }
+            catch (_) { }
+        }
+        const allPaths = Array.from(new Set([...candidates, ...Object.keys(backupMap)]));
+        const restoredPaths = [];
+        const errors = [];
+        for (const settingsPath of allPaths) {
+            if (!fs.existsSync(settingsPath))
+                continue;
+            try {
+                const raw = fs.readFileSync(settingsPath, 'utf8').trim();
+                if (!raw)
+                    continue;
+                const currentSettings = JSON.parse(raw);
+                let modified = false;
+                const entryBackup = backupMap[settingsPath];
+                if (entryBackup && entryBackup.keys) {
+                    for (const key of this.INJECTED_SETTINGS_KEYS) {
+                        const orig = entryBackup.keys[key];
+                        if (!orig)
+                            continue;
+                        if (orig.existed) {
+                            if (currentSettings[key] !== orig.value) {
+                                currentSettings[key] = orig.value;
+                                modified = true;
+                            }
+                        }
+                        else if (Object.prototype.hasOwnProperty.call(currentSettings, key)) {
+                            delete currentSettings[key];
+                            modified = true;
+                        }
+                    }
+                }
+                else {
+                    // Không có file backup (trường hợp đã bị tiêm trước phiên bản này):
+                    // Chỉ gỡ các khóa do switch-google tiêm, giữ nguyên mọi cài đặt cá nhân khác
+                    const caCert = currentSettings['antigravity.caCertificates'];
+                    const extraCert = currentSettings['geminicodeassist.agent.additionalTrustedCertificates'];
+                    const hasSwitchGoogleCa = (typeof caCert === 'string' && (caCert === expectedBundle || caCert.includes('switch-google'))) ||
+                        (typeof extraCert === 'string' && (extraCert === expectedBundle || extraCert.includes('switch-google')));
+                    if (typeof caCert === 'string' && (caCert === expectedBundle || caCert.includes('switch-google'))) {
+                        delete currentSettings['antigravity.caCertificates'];
+                        modified = true;
+                    }
+                    if (typeof extraCert === 'string' && (extraCert === expectedBundle || extraCert.includes('switch-google'))) {
+                        delete currentSettings['geminicodeassist.agent.additionalTrustedCertificates'];
+                        modified = true;
+                    }
+                    if (hasSwitchGoogleCa && currentSettings['http.proxyStrictSSL'] === false) {
+                        delete currentSettings['http.proxyStrictSSL'];
+                        modified = true;
+                    }
+                }
+                if (modified) {
+                    fs.writeFileSync(settingsPath, JSON.stringify(currentSettings, null, 4) + '\n', {
+                        encoding: 'utf8',
+                        mode: 0o644
+                    });
+                    restoredPaths.push(settingsPath);
+                }
+            }
+            catch (e) {
+                errors.push(`${settingsPath}: ${e?.message || 'JSON parse error'}`);
+            }
+        }
+        if (hasBackupFile && errors.length === 0) {
+            try {
+                fs.unlinkSync(backupFile);
+            }
+            catch (_) { }
+        }
+        return {
+            restored: errors.length === 0,
+            restoredPaths,
+            errors
+        };
+    }
+    static isSystemSslCertPemInjected(options) {
+        const currentPlatform = options?.platform || process.platform;
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'linux')
             return false;
-        const sysCertPemPath = '/etc/ssl/cert.pem';
-        if (!fs.existsSync(sysCertPemPath) || !fs.existsSync(this.caCertPath))
+        const targetPath = options?.sysCertPemPath || '/etc/ssl/cert.pem';
+        try {
+            if (!fs.existsSync(targetPath))
+                return false;
+            const content = fs.readFileSync(targetPath, 'utf8');
+            return content.includes('# BEGIN SWITCH-GOOGLE ROOT CA') || content.includes('# END SWITCH-GOOGLE ROOT CA');
+        }
+        catch {
+            return false;
+        }
+    }
+    static syncSystemSslCertPem(options) {
+        const currentPlatform = options?.platform || process.platform;
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'linux')
+            return false;
+        const sysCertPemPath = options?.sysCertPemPath || '/etc/ssl/cert.pem';
+        const caPath = options?.caCertPath || this.caCertPath;
+        if (!fs.existsSync(sysCertPemPath) || !fs.existsSync(caPath))
             return false;
         try {
-            const rootCertPem = fs.readFileSync(this.caCertPath, 'utf8').trim();
+            const rootCertPem = fs.readFileSync(caPath, 'utf8').trim();
             const currentSysPem = fs.readFileSync(sysCertPemPath, 'utf8');
             // Kiểm tra idempotent: nếu đã chứa đúng cert hiện tại thì không ghi lại
             if (currentSysPem.includes(rootCertPem)) {
@@ -275,6 +461,65 @@ class CertManager {
         }
         catch {
             return false;
+        }
+    }
+    static getRemoveSystemSslCertPemCommand(platformOverride) {
+        const platform = platformOverride || process.platform;
+        if (platform === 'darwin') {
+            return `sudo sed -i '' '/# BEGIN SWITCH-GOOGLE ROOT CA/,/# END SWITCH-GOOGLE ROOT CA/d' /etc/ssl/cert.pem`;
+        }
+        if (platform === 'linux') {
+            return `sudo sed -i '/# BEGIN SWITCH-GOOGLE ROOT CA/,/# END SWITCH-GOOGLE ROOT CA/d' /etc/ssl/cert.pem`;
+        }
+        return '';
+    }
+    static removeSystemSslCertPem(options) {
+        const currentPlatform = options?.platform || process.platform;
+        const command = this.getRemoveSystemSslCertPemCommand(currentPlatform);
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'linux') {
+            return { removed: true, hadBlock: false, remainingCerts: 0, needsSudo: false, command };
+        }
+        const sysCertPemPath = options?.sysCertPemPath || '/etc/ssl/cert.pem';
+        try {
+            if (!fs.existsSync(sysCertPemPath)) {
+                return { removed: true, hadBlock: false, remainingCerts: 0, needsSudo: false, command };
+            }
+            const currentSysPem = fs.readFileSync(sysCertPemPath, 'utf8');
+            const hadBlock = currentSysPem.includes('# BEGIN SWITCH-GOOGLE ROOT CA') ||
+                currentSysPem.includes('# END SWITCH-GOOGLE ROOT CA');
+            if (!hadBlock) {
+                const currentCount = currentSysPem.split('-----BEGIN CERTIFICATE-----').length - 1;
+                return { removed: true, hadBlock: false, remainingCerts: currentCount, needsSudo: false, command };
+            }
+            const cleaned = currentSysPem
+                .replace(/\r?\n*# BEGIN SWITCH-GOOGLE ROOT CA[\s\S]*?# END SWITCH-GOOGLE ROOT CA\r?\n*/g, '\n')
+                .trimEnd() + '\n';
+            // Khóa an toàn Data Safety == 100/100: Bắt buộc còn > 50 chứng chỉ gốc hệ điều hành trước khi ghi lại
+            const remainingCerts = cleaned.split('-----BEGIN CERTIFICATE-----').length - 1;
+            if (remainingCerts <= 50) {
+                return {
+                    removed: false,
+                    hadBlock: true,
+                    remainingCerts,
+                    needsSudo: false,
+                    command,
+                    error: `Safety guard triggered: chỉ còn ${remainingCerts} chứng chỉ (yêu cầu > 50) trong ${sysCertPemPath}`
+                };
+            }
+            fs.writeFileSync(sysCertPemPath, cleaned, { encoding: 'utf8' });
+            return { removed: true, hadBlock: true, remainingCerts, needsSudo: false, command };
+        }
+        catch (err) {
+            const code = err?.code || '';
+            const needsSudo = code === 'EACCES' || code === 'EPERM';
+            return {
+                removed: false,
+                hadBlock: true,
+                remainingCerts: 0,
+                needsSudo,
+                command,
+                error: err?.message || 'Không thể gỡ block Root CA khỏi /etc/ssl/cert.pem'
+            };
         }
     }
     static getCertForDomain(domain) {
@@ -423,22 +668,27 @@ class CertManager {
             keychainFingerprint: diskFingerprint || 'non-darwin'
         };
     }
-    static syncRootCAToKeychain(platformOverride) {
+    static syncRootCAToKeychain(platformOverride, options) {
         this.ensureRootCA();
         const currentPlatform = platformOverride || process.platform;
+        const shouldInjectIde = options?.injectIde === true;
         const combinedBundlePath = this.ensureCombinedCaBundle(currentPlatform);
-        try {
-            this.injectAntigravityIdeSettings();
+        if (shouldInjectIde) {
+            try {
+                this.injectAntigravityIdeSettings();
+            }
+            catch (_) { }
         }
-        catch (_) { }
-        let systemCertPemSynced = this.syncSystemSslCertPem();
+        let systemCertPemSynced = shouldInjectIde ? this.syncSystemSslCertPem() : false;
         if (currentPlatform === 'darwin') {
             try {
                 const { execSync } = require('child_process');
                 if (typeof process.getuid === 'function' && process.getuid() === 0) {
                     execSync(`security delete-certificate -c "Switch Google Root CA" /Library/Keychains/System.keychain 2>/dev/null || true`, { stdio: 'ignore' });
                     execSync(`security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${this.caCertPath}"`, { stdio: 'ignore' });
-                    systemCertPemSynced = this.syncSystemSslCertPem();
+                    if (shouldInjectIde) {
+                        systemCertPemSynced = this.syncSystemSslCertPem();
+                    }
                 }
                 else {
                     // Thêm vào user login keychain không cần quyền root/sudo

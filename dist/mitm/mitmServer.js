@@ -40,6 +40,7 @@ const https = __importStar(require("https"));
 const tls = __importStar(require("tls"));
 const dns = __importStar(require("dns"));
 const certManager_1 = require("./certManager");
+const dnsManager_1 = require("./dnsManager");
 const modelFallback_1 = require("../services/modelFallback");
 const smartRouter_1 = require("../services/smartRouter");
 const tracker_1 = require("../usage/tracker");
@@ -194,11 +195,6 @@ class MitmServer {
             return;
         this.port = port;
         const rootCA = certManager_1.CertManager.ensureRootCA();
-        try {
-            certManager_1.CertManager.syncSystemSslCertPem();
-            this.profileManager.exportActiveSessionToAntigravityKeychain();
-        }
-        catch (_) { }
         const options = {
             key: rootCA.key,
             cert: rootCA.cert,
@@ -248,19 +244,57 @@ class MitmServer {
                 this.server.listen(listenPort, '127.0.0.1');
             });
         };
-        return tryListen(this.port);
+        await tryListen(this.port);
+        // MAC-22: Chỉ tiêm cấu hình IDE / cert.pem / Keychain SAU KHI tryListen() thành công
+        try {
+            certManager_1.CertManager.injectAntigravityIdeSettings();
+            certManager_1.CertManager.syncSystemSslCertPem();
+            this.profileManager.exportActiveSessionToAntigravityKeychain();
+        }
+        catch (_) { }
+    }
+    restoreNativeAntigravityState() {
+        const dns = dnsManager_1.DnsManager.disable();
+        const settings = certManager_1.CertManager.removeAntigravityIdeSettings();
+        const systemCertPem = certManager_1.CertManager.removeSystemSslCertPem();
+        const keychain = this.profileManager.restoreAntigravityKeychain();
+        const commands = [];
+        if (!dns.removed && dns.command)
+            commands.push(dns.command);
+        if (!systemCertPem.removed && systemCertPem.needsSudo && systemCertPem.command) {
+            commands.push(systemCertPem.command);
+        }
+        const needsSudo = Boolean((!dns.removed && dns.needsSudo) ||
+            (!systemCertPem.removed && systemCertPem.needsSudo));
+        const restoreCommand = commands.join(' && ');
+        const fullyRestored = dns.removed && settings.restored && systemCertPem.removed && keychain.restored;
+        return {
+            dns,
+            settings,
+            systemCertPem,
+            keychain,
+            needsSudo,
+            restoreCommand,
+            fullyRestored
+        };
     }
     stop() {
         return new Promise((resolve) => {
+            const finalize = () => {
+                this.isRunning = false;
+                try {
+                    this.restoreNativeAntigravityState();
+                }
+                catch (_) { }
+                resolve();
+            };
             if (this.server && this.isRunning) {
                 this.server.close(() => {
-                    this.isRunning = false;
-                    resolve();
+                    finalize();
                 });
             }
             else {
-                this.isRunning = false;
-                resolve();
+                finalize();
             }
         });
     }
@@ -683,7 +717,7 @@ class MitmServer {
             }
             catch (err) {
                 lastError = err;
-                this.rotator.clearCooldowns();
+                // Không gọi this.rotator.clearCooldowns() để bảo vệ circuit breaker / backoff chống 429/403
                 console.warn(`[MitmFastPipe] Model [${targetModel}] gặp lỗi/hết quota (${err.status || ''} ${err.message || ''}). Thử model kế tiếp...`);
             }
         }

@@ -14,6 +14,10 @@ const TARGET_DOMAINS = [
 ];
 
 export class DnsManager {
+  public static getHostsFilePath(hostsFileOverride?: string): string {
+    return hostsFileOverride || HOSTS_FILE;
+  }
+
   public static hasValidHostEntries(content: string): boolean {
     if (!content) return false;
     return TARGET_DOMAINS.every((domain) => {
@@ -23,13 +27,95 @@ export class DnsManager {
     });
   }
 
-  public static isEnabled(): boolean {
+  public static hasAnyRedirectInContent(content: string): boolean {
+    if (!content) return false;
+    if (content.includes(START_MARKER) || content.includes(END_MARKER)) {
+      return true;
+    }
+    return TARGET_DOMAINS.some((domain) => {
+      const escaped = domain.replace(/\./g, '\\.');
+      const regex = new RegExp(`^\\s*(?:127\\.0\\.0\\.1|::1)\\s+${escaped}(?:\\s|#|$)`, 'm');
+      return regex.test(content);
+    });
+  }
+
+  public static hasAnyRedirect(hostsFileOverride?: string): boolean {
     try {
-      if (!fs.existsSync(HOSTS_FILE)) return false;
-      const content = fs.readFileSync(HOSTS_FILE, 'utf8');
+      const targetFile = this.getHostsFilePath(hostsFileOverride);
+      if (!fs.existsSync(targetFile)) return false;
+      const content = fs.readFileSync(targetFile, 'utf8');
+      return this.hasAnyRedirectInContent(content);
+    } catch {
+      return false;
+    }
+  }
+
+  public static isEnabled(hostsFileOverride?: string): boolean {
+    try {
+      const targetFile = this.getHostsFilePath(hostsFileOverride);
+      if (!fs.existsSync(targetFile)) return false;
+      const content = fs.readFileSync(targetFile, 'utf8');
       return this.hasValidHostEntries(content);
     } catch {
       return false;
+    }
+  }
+
+  public static stripRedirectEntries(content: string): string {
+    if (!content) return content;
+    let cleaned = content.replace(
+      new RegExp(`(?:\\r?\\n)*${START_MARKER}[\\s\\S]*?${END_MARKER}\\r?\\n?`, 'g'),
+      '\n'
+    );
+    for (const domain of TARGET_DOMAINS) {
+      const escaped = domain.replace(/\./g, '\\.');
+      cleaned = cleaned.replace(
+        new RegExp(`^\\s*(?:127\\.0\\.0\\.1|::1)\\s+${escaped}(?:\\s.*)?\\r?\\n?`, 'gm'),
+        ''
+      );
+    }
+    cleaned = cleaned.replace(new RegExp(`^\\s*${START_MARKER}\\s*\\r?\\n?`, 'gm'), '');
+    cleaned = cleaned.replace(new RegExp(`^\\s*${END_MARKER}\\s*\\r?\\n?`, 'gm'), '');
+    return cleaned.replace(/\n{3,}/g, '\n\n');
+  }
+
+  public static disable(options?: {
+    hostsFile?: string;
+    platform?: string;
+  }): {
+    removed: boolean;
+    hadEntries: boolean;
+    needsSudo: boolean;
+    command: string;
+    error?: string;
+  } {
+    const targetFile = this.getHostsFilePath(options?.hostsFile);
+    const platform = options?.platform || process.platform;
+    const command = this.getDisableCommand(platform);
+
+    try {
+      if (!fs.existsSync(targetFile)) {
+        return { removed: true, hadEntries: false, needsSudo: false, command };
+      }
+      const content = fs.readFileSync(targetFile, 'utf8');
+      const hadEntries = this.hasAnyRedirectInContent(content);
+      if (!hadEntries) {
+        return { removed: true, hadEntries: false, needsSudo: false, command };
+      }
+
+      const cleaned = this.stripRedirectEntries(content);
+      fs.writeFileSync(targetFile, cleaned, 'utf8');
+      return { removed: true, hadEntries: true, needsSudo: false, command };
+    } catch (err: any) {
+      const code = err?.code || '';
+      const needsSudo = code === 'EACCES' || code === 'EPERM';
+      return {
+        removed: false,
+        hadEntries: true,
+        needsSudo,
+        command,
+        error: err?.message || 'Không thể ghi vào tệp hosts'
+      };
     }
   }
 
@@ -69,12 +155,8 @@ export class DnsManager {
   public static registerExitRollback(): void {
     const rollback = () => {
       try {
-        if (DnsManager.isEnabled()) {
-          // Chỉ cố gắng gỡ nếu có quyền write hoặc chạy ngầm an toàn
-          const content = fs.readFileSync(HOSTS_FILE, 'utf8');
-          const reg = new RegExp(`${START_MARKER}[\\s\\S]*?${END_MARKER}\\n?`, 'g');
-          const clean = content.replace(reg, '');
-          fs.writeFileSync(HOSTS_FILE, clean, 'utf8');
+        if (DnsManager.hasAnyRedirect()) {
+          DnsManager.disable();
         }
       } catch {}
     };

@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { ProfileManager } from '../profiles/manager';
 import { AccountRotator } from '../profiles/rotator';
 import { generateContentGeminiWeb } from '../services/geminiWebClient';
@@ -8,6 +9,234 @@ import { usageTracker } from '../usage/tracker';
 import { ModelFallbackManager } from '../services/modelFallback';
 import { ExternalProviderManager } from '../services/externalProviders';
 import { SmartRouter } from '../services/smartRouter';
+
+// Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
+const proxyAgentCache = new Map<string, ProxyAgent>();
+
+/**
+ * Chuẩn hóa chuỗi Proxy đầu vào từ người dùng sang URL HTTP/HTTPS hợp lệ.
+ * Hỗ trợ các định dạng phổ biến:
+ * - http://user:pass@ip:port hoặc https://user:pass@ip:port (kể cả mật khẩu có @, #, :)
+ * - user:pass@ip:port (tự thêm http://)
+ * - ip:port (tự thêm http://)
+ * - ip:port:user:pass (định dạng nhà cung cấp proxy, tự chuyển sang http://user:pass@ip:port)
+ */
+export function normalizeProxyUrl(raw?: string): { normalized?: string; error?: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { normalized: undefined };
+
+  // Chặn rõ ràng các giao thức không được undici ProxyAgent hỗ trợ (vd socks5://, socks4://)
+  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return {
+        error: `Proxy chỉ hỗ trợ giao thức http:// hoặc https:// (chưa hỗ trợ ${scheme}://). Ví dụ: http://user:pass@ip:port, ip:port hoặc ip:port:user:pass`
+      };
+    }
+  }
+
+  let candidate = trimmed;
+
+  if (!schemeMatch) {
+    // Ưu tiên nhận diện dạng host:port:user:pass (kể cả khi pass chứa '@', '#', ':')
+    // Ví dụ: 45.155.226.177:3128:myuser:p@ss#1:extra
+    const parts = candidate.split(':');
+    if (
+      !candidate.startsWith('[') &&
+      parts.length >= 4 &&
+      /^[a-zA-Z0-9.-]+$/.test(parts[0].trim()) &&
+      /^\d{1,5}$/.test(parts[1].trim())
+    ) {
+      const host = parts[0].trim();
+      const port = parts[1].trim();
+      const user = parts[2];
+      const pass = parts.slice(3).join(':');
+      candidate = `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+    } else {
+      candidate = `http://${candidate}`;
+    }
+  }
+
+  const parseWithAuthRepair = (urlStr: string): URL => {
+    const m = urlStr.match(/^(https?):\/\/(.+)$/i);
+    if (m) {
+      const proto = m[1].toLowerCase();
+      const rest = m[2];
+      const lastAt = rest.lastIndexOf('@');
+      if (lastAt >= 0) {
+        const authPart = rest.slice(0, lastAt);
+        const afterAt = rest.slice(lastAt + 1);
+        const slashIdx = afterAt.indexOf('/');
+        const hostPart = slashIdx >= 0 ? afterAt.slice(0, slashIdx) : afterAt;
+        const tail = slashIdx >= 0 ? afterAt.slice(slashIdx) : '';
+        // Nếu auth chứa ký tự đặc biệt chưa encode (@, #, ?, space, hoặc nhiều dấu ':'), encode an toàn trước khi parse
+        const needsRepair =
+          authPart.includes('@') ||
+          authPart.includes('#') ||
+          authPart.includes('?') ||
+          authPart.includes(' ') ||
+          authPart.indexOf(':') !== authPart.lastIndexOf(':');
+        if (needsRepair) {
+          const firstColon = authPart.indexOf(':');
+          let encodedAuth: string;
+          if (firstColon >= 0) {
+            const u = authPart.slice(0, firstColon);
+            const p = authPart.slice(firstColon + 1);
+            encodedAuth = `${encodeURIComponent(u)}:${encodeURIComponent(p)}`;
+          } else {
+            encodedAuth = encodeURIComponent(authPart);
+          }
+          return new URL(`${proto}://${encodedAuth}@${hostPart}${tail}`);
+        }
+      }
+    }
+    return new URL(urlStr);
+  };
+
+  try {
+    const parsed = parseWithAuthRepair(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return {
+        error: 'Proxy chỉ hỗ trợ giao thức http:// hoặc https:// (ví dụ: http://user:pass@ip:port, ip:port hoặc ip:port:user:pass)'
+      };
+    }
+    if (!parsed.hostname) {
+      return { error: 'Định dạng Proxy URL không hợp lệ (thiếu địa chỉ host/IP)' };
+    }
+    if (parsed.port) {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return { error: `Cổng Proxy không hợp lệ (${parsed.port})` };
+      }
+    }
+    // Bỏ dấu "/" dư ở cuối khi không có path/query để khóa cache đồng nhất
+    let normalized = parsed.toString();
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash && normalized.endsWith('/')) {
+      normalized = normalized.slice(0, -1);
+    }
+    return { normalized };
+  } catch (_) {
+    return {
+      error: 'Định dạng Proxy URL không hợp lệ (hỗ trợ: http://user:pass@ip:port, ip:port hoặc ip:port:user:pass)'
+    };
+  }
+}
+
+/**
+ * Ẩn thông tin đăng nhập (user:pass) của Proxy khi ghi log / trả thông báo lỗi.
+ */
+export function formatProxyLabel(proxyUrl: string): string {
+  try {
+    const u = new URL(proxyUrl);
+    return u.host || proxyUrl;
+  } catch (_) {
+    return proxyUrl.replace(/\/\/[^/@]+@/, '//***@');
+  }
+}
+
+/**
+ * Hủy và xóa ProxyAgent bị lỗi khỏi cache để lần gọi sau tạo kết nối sạch mới.
+ */
+export function evictProxyAgent(proxyUrl?: string): void {
+  const { normalized } = normalizeProxyUrl(proxyUrl);
+  const keys = new Set<string>();
+  if (normalized) keys.add(normalized);
+  if (proxyUrl && proxyUrl.trim()) keys.add(proxyUrl.trim());
+  for (const key of keys) {
+    const existing = proxyAgentCache.get(key);
+    if (existing) {
+      proxyAgentCache.delete(key);
+      existing.close().catch(() => {});
+    }
+  }
+}
+
+export function getOrCreateProxyAgent(proxyUrl?: string): ProxyAgent | undefined {
+  const { normalized } = normalizeProxyUrl(proxyUrl);
+  const key = normalized || (proxyUrl || '').trim();
+  if (!key) return undefined;
+  let agent = proxyAgentCache.get(key);
+  if (!agent) {
+    agent = new ProxyAgent({
+      uri: key,
+      connectTimeout: 12_000,
+      headersTimeout: 45_000,
+      bodyTimeout: 120_000,
+      keepAliveTimeout: 10_000,
+      keepAliveMaxTimeout: 20_000,
+      connections: 10,
+      requestTls: { timeout: 12_000 },
+      proxyTls: { timeout: 12_000 }
+    });
+    proxyAgentCache.set(key, agent);
+  }
+  return agent;
+}
+
+function isRetryableProxySocketError(err: any): boolean {
+  const code = String(err?.cause?.code || err?.code || '');
+  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`.toLowerCase();
+  return (
+    code === 'UND_ERR_SOCKET' ||
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    msg.includes('other side closed') ||
+    msg.includes('socket hang up') ||
+    msg.includes('econnreset')
+  );
+}
+
+function buildProxyError(err: any, proxyUrl: string): Error {
+  const label = formatProxyLabel(proxyUrl);
+  const causeCode = err?.cause?.code ? `[${err.cause.code}] ` : '';
+  const causeMsg = err?.cause?.message || err?.message || 'Không thể kết nối qua Proxy';
+  const wrapped: any = new Error(`Proxy [${label}] lỗi kết nối: ${causeCode}${causeMsg}`);
+  wrapped.cause = err?.cause || err;
+  wrapped.isProxyError = true;
+  if (err?.status) wrapped.status = err.status;
+  return wrapped;
+}
+
+/**
+ * Thực hiện fetch có hỗ trợ undici ProxyAgent (tự dọn pool hỏng, retry 1 lần khi socket cũ bị ngắt,
+ * và trả thông điệp lỗi nguyên nhân cụ thể thay vì "fetch failed" chung chung).
+ */
+export async function fetchWithOptionalProxy(url: string, init: any, proxyUrl?: string): Promise<any> {
+  const raw = (proxyUrl || '').trim();
+  if (!raw) {
+    return fetch(url, init);
+  }
+
+  const { normalized, error } = normalizeProxyUrl(raw);
+  if (error || !normalized) {
+    throw new Error(error || 'Định dạng Proxy URL không hợp lệ');
+  }
+
+  const attemptFetch = async () => {
+    const dispatcher = getOrCreateProxyAgent(normalized);
+    return undiciFetch(url, { ...init, dispatcher });
+  };
+
+  try {
+    return await attemptFetch();
+  } catch (err: any) {
+    // Luôn dọn ProxyAgent khỏi cache nếu gặp lỗi transport để tránh tái sử dụng tunnel hỏng
+    evictProxyAgent(normalized);
+
+    const isAbortedByCaller = Boolean(init?.signal?.aborted);
+    if (!isAbortedByCaller && isRetryableProxySocketError(err)) {
+      try {
+        return await attemptFetch();
+      } catch (retryErr: any) {
+        evictProxyAgent(normalized);
+        throw buildProxyError(retryErr, normalized);
+      }
+    }
+
+    throw buildProxyError(err, normalized);
+  }
+}
 
 const ANTIGRAVITY_SYSTEM_INSTRUCTION =
   'You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding. You are pair programming with a USER to solve their coding task.';
@@ -31,10 +260,13 @@ const DEFAULT_THINKING_AG_SIGNATURE =
   'EuwGCukGAXLI2nxwZIq54WWSoL/YN0P3TsDZ7zRnLi8g0S4aVr2HUGxvaHKySuY6HAVzcE0GPGjXrytLIldxthSvfxgUlJh6Qa9Z+Oj5QZBlYdg6HaJ6yuY5R7waE6rdwBsRf7Ft2j3DJ9rMi9qhWFqApewYtPhls3VHtuvND3l8Rm09+lbAXQs6KKWEWrxNLKTBkfpMgXhRERc/TQRMZu1twAablm6/Zk1tsYRvfWKLsNbeKF+CCojJdXJKvnR/8Ouuoa+Y2Ti20hcW7aZIIjZDFYPU//k6Ybmhg69J/imbFai2ckhfLaisqdDkdoIiBJScTOUvYqP6AE9d4MsydSC+UlhIMk4hoP76R8vUSCZRMkjOaDXstf/QoVZKbt94wyRZgAJ1G0BqI8L5ow86kLpA4wJEtxsRGymOE4bKUvApveBakYDNM9APkf+LbtbzWSseGjoZcSlycF9iN8Q2XNYKRrHbv3Lr5Y8JjdH/5y/6SHkNehTEZugaeGnSPSyCTWto1kQgHpxdWmhkLfJGNUGLmue7Mesj4TSms4J33mRpYVhNB/J333FCqIP0hr/E7BkkjEn7yZ4X7SQlh+xKPurapsnHRwiKmtsilmEFrnTE9iQr+pMr6M29qqFNv1tr5yumbaJw8JW9sB15tNsRv+dW6BjNanbsKz7HCgKUBc8tGy+7YuhXzAfViyRefcjK7eZW0Fbyt7AbybJTKz78W8NH7ye6LAwzOebXpeZ4D43fNIt8bKh26qgduSQv/7o+pAflkuqHZ99YWgHQ8h8OkZFi3eOiSYjsjhdZ/czWOdoPI/OnqIldzMPF5YlrKBLFX8VhRKVmqgsmWf5PHGulHhMkVlS+XG2UIseGy69ARa93D78Gsa+1n1kJr7EEB7Rh+27vUMxVYLdz1yMSvE5nalTAlg/ZeG8+XQ0cHuAI3KbQpHW2Q++RdXfm5JzD5WdJZUU+Zn8t8UUn85BH4RxZLeE0qJikgSsKoYVBc6YhiMjhPgkR95ReimY4Z0xCJdRo1gjexOFeODZMpQF6Yxnoic7IrdgsFA3iePTbFnPp3IAM1fAThWhXJUn3QInUOTd5o1qmTmn6REbL15g/JQNl+dqUoPkhleeb2V3kjqp1okmO3wMZbPknR3S1LZNmlS72/iBQUm+n2b/RCn4PjmM2';
 
 /**
- * Ánh xạ model request từ client (Hermes/OpenAI) sang upstream model của Antigravity
+ * Ánh xạ model request từ client (Hermes/OpenAI) sang upstream model của Antigravity.
+ * Lưu ý: KHÔNG ánh xạ mù quáng các model hãng thứ 3 (như deepseek, gpt-4o, baidu/*) sang gemini-4-neon-high
+ * khi đang đi qua Model Combo an toàn để tránh rò rỉ nhầm sang CloudCode.
  */
 function resolveUpstreamModel(model: string): string {
-  const m = model.toLowerCase();
+  const { modelName } = ExternalProviderManager.parseProviderModelSpec(model);
+  const m = modelName.toLowerCase();
   if (m.includes('claude-3-7-sonnet') || m.includes('claude-3.7-sonnet') || m.includes('claude-3-5-sonnet') || m.includes('claude-sonnet')) {
     return 'claude-sonnet-5-5-high';
   }
@@ -47,18 +279,32 @@ function resolveUpstreamModel(model: string): string {
   if (m === 'gemini-4-argon-high' || m === 'gemini-4-argon' || m === 'gemini-3.8-pro' || m === 'gemini-pro' || m === 'gemini-4' || m.includes('argon')) {
     return 'gemini-4-neon-high';
   }
-  if (m === 'gpt-4o' || m === 'gpt-4' || m.includes('deepseek')) {
-    return 'gemini-4-neon-high';
+  return modelName;
+}
+
+/**
+ * Kiểm tra xem model có phải là dòng Google/Gemini có thể phục vụ bằng Google Official API Key hay không.
+ */
+export function isGoogleOfficialModel(modelSpec: string): boolean {
+  const { providerId, modelName } = ExternalProviderManager.parseProviderModelSpec(modelSpec);
+  if (providerId) {
+    return providerId.toLowerCase() === 'google_official' || providerId.toLowerCase() === 'google';
   }
-  return model;
+  const m = modelName.toLowerCase();
+  return m.startsWith('gemini-') || m === 'gemini-pro' || m === 'gemini-flash';
 }
 
 function resolveGenerativeLanguageModel(model: string): string {
-  const m = model.toLowerCase();
-  if (m.includes('flash')) return 'gemini-1.5-flash';
-  if (m.includes('pro') || m.includes('sonnet') || m.includes('argon') || m.includes('opus')) return 'gemini-1.5-pro';
-  if (m.startsWith('gemini-')) return model;
-  return 'gemini-1.5-flash';
+  const { modelName } = ExternalProviderManager.parseProviderModelSpec(model);
+  const m = modelName.toLowerCase();
+  if (m === 'gemini-2.5-pro' || m === 'gemini-2.5-flash' || m === 'gemini-2.5-flash-lite' || m === 'gemini-2.0-flash' || m === 'gemini-1.5-pro' || m === 'gemini-1.5-flash') {
+    return m;
+  }
+  if (m.includes('flash-lite')) return 'gemini-2.5-flash-lite';
+  if (m.includes('flash')) return 'gemini-2.5-flash';
+  if (m.includes('pro') || m.includes('sonnet') || m.includes('neon') || m.includes('hydrogen') || m.includes('carbon') || m.includes('argon') || m.includes('opus')) return 'gemini-2.5-pro';
+  if (m.startsWith('gemini-')) return modelName;
+  return 'gemini-2.5-flash';
 }
 
 async function callUpstreamGoogle(creds: any, actualModel: string, geminiBody: any, stream: boolean): Promise<any> {
@@ -126,11 +372,15 @@ async function callUpstreamGoogle(creds: any, actualModel: string, geminiBody: a
   if (isApiKey) {
     const glModel = resolveGenerativeLanguageModel(actualModel);
     const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${glModel}:${stream ? 'streamGenerateContent?alt=sse&key=' : 'generateContent?key='}${creds.apiKey}`;
-    const res = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(geminiBody)
-    });
+    const res = await fetchWithOptionalProxy(
+      apiUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(geminiBody)
+      },
+      creds.deviceProfile?.proxyUrl
+    );
     if (!res.ok) {
       const errText = await res.text();
       const err: any = new Error(errText);
@@ -144,13 +394,22 @@ async function callUpstreamGoogle(creds: any, actualModel: string, geminiBody: a
   const apiUrl = `https://daily-cloudcode-pa.googleapis.com/v1internal:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
   const activityId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
   const clientRequestId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
-  const headers = {
+
+  // Lấy thông số deviceProfile giả lập riêng cho profile này (nếu có), hoặc sinh ngẫu nhiên chống đồng nhất
+  const dp = creds.deviceProfile || {};
+  const osType = dp.osType || 'darwin';
+  const arch = dp.arch || 'arm64';
+  const changelist = dp.changelist || String(996000000 + Math.floor(Math.random() * 2000000));
+  const userAgent = dp.userAgent || `antigravity/cli/1.3.3 (aidev_client; os_type=${osType}; arch=${arch}; cl=${changelist}; auth_method=consumer)`;
+
+  const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
+    'User-Agent': userAgent,
     'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
     'x-activity-request-id': activityId,
     'Authorization': `Bearer ${creds.access_token}`
   };
+
   const requestPayload = {
     project: 'aicode-consumers',
     model: actualModel,
@@ -159,11 +418,14 @@ async function callUpstreamGoogle(creds: any, actualModel: string, geminiBody: a
     request: geminiBody
   };
 
-  const res = await fetch(apiUrl, {
+  // Hỗ trợ cấu hình ProxyAgent riêng cho từng tài khoản/port nếu có proxyUrl (dùng undici.fetch đồng bộ)
+  const fetchOptions: any = {
     method: 'POST',
     headers,
     body: JSON.stringify(requestPayload)
-  });
+  };
+
+  const res = await fetchWithOptionalProxy(apiUrl, fetchOptions, dp.proxyUrl);
 
   if (res.ok) return res;
 
@@ -174,11 +436,15 @@ async function callUpstreamGoogle(creds: any, actualModel: string, geminiBody: a
     try {
       const glModel = resolveGenerativeLanguageModel(actualModel);
       const glUrl = `https://generativelanguage.googleapis.com/v1beta/models/${glModel}:${stream ? 'streamGenerateContent?alt=sse&key=' : 'generateContent?key='}${creds.apiKey}`;
-      const glRes = await fetch(glUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(geminiBody)
-      });
+      const glRes = await fetchWithOptionalProxy(
+        glUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(geminiBody)
+        },
+        dp.proxyUrl
+      );
       if (glRes.ok) return glRes;
     } catch (_) {}
   }
@@ -236,9 +502,17 @@ function sanitizePromptForAntigravity(text: string): string {
 }
 
 /**
- * Chuyển đổi danh sách tin nhắn OpenAI (kèm Tool Calls & Tool Responses) sang Gemini Contents
+ * Chuyển đổi danh sách tin nhắn OpenAI (kèm Tool Calls & Tool Responses) sang Gemini Contents.
+ * - preserveOriginalPrompt=true (Official API): giữ nguyên 100% system prompt & nội dung gốc,
+ *   KHÔNG nhồi ANTIGRAVITY_SYSTEM_INSTRUCTION, KHÔNG rewrite chữ, KHÔNG chèn thoughtSignature giả
+ *   để bảo toàn ngữ cảnh tuyệt đối và giữ prefix KV-Cache.
+ * - preserveOriginalPrompt=false (CloudCode nội bộ): giữ tương thích ngược cho luồng Antigravity.
  */
-function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; contents: any[] } {
+function convertMessagesToGemini(
+  messages: any[],
+  options?: { preserveOriginalPrompt?: boolean }
+): { systemInstruction?: any; contents: any[] } {
+  const preserveOriginal = Boolean(options?.preserveOriginalPrompt);
   let clientSystemText = '';
   const contents: any[] = [];
   const toolCallMap = new Map<string, string>(); // tool_call_id -> function name
@@ -246,7 +520,7 @@ function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; co
   for (const msg of messages) {
     if (msg.role === 'system') {
       const rawText = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-      const text = sanitizePromptForAntigravity(rawText);
+      const text = preserveOriginal ? rawText : sanitizePromptForAntigravity(rawText);
       clientSystemText = clientSystemText ? `${clientSystemText}\n\n${text}` : text;
       continue;
     }
@@ -272,14 +546,17 @@ function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; co
           } catch (_) {
             args = {};
           }
-          parts.push({
+          const fnCallPart: any = {
             functionCall: {
-              id: callId,
+              ...(preserveOriginal ? {} : { id: callId }),
               name: tc.function?.name || 'function',
               args
-            },
-            thoughtSignature: DEFAULT_THINKING_AG_SIGNATURE
-          });
+            }
+          };
+          if (!preserveOriginal) {
+            fnCallPart.thoughtSignature = DEFAULT_THINKING_AG_SIGNATURE;
+          }
+          parts.push(fnCallPart);
         }
       }
 
@@ -293,7 +570,7 @@ function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; co
     }
 
     if (msg.role === 'tool') {
-      // Tin nhắn phản hồi kết quả Tool từ Hermes Agent
+      // Tin nhắn phản hồi kết quả Tool từ Agent
       const fnName = msg.name || toolCallMap.get(msg.tool_call_id) || 'tool_function';
       let responseObj: any;
       try {
@@ -309,7 +586,7 @@ function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; co
         parts: [
           {
             functionResponse: {
-              ...(msg.tool_call_id ? { id: msg.tool_call_id } : {}),
+              ...(!preserveOriginal && msg.tool_call_id ? { id: msg.tool_call_id } : {}),
               name: fnName,
               response: responseObj
             }
@@ -321,11 +598,18 @@ function convertMessagesToGemini(messages: any[]): { systemInstruction?: any; co
 
     // Default: User message
     const rawText = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-    const text = sanitizePromptForAntigravity(rawText);
+    const text = preserveOriginal ? rawText : sanitizePromptForAntigravity(rawText);
     contents.push({
       role: 'user',
       parts: [{ text }]
     });
+  }
+
+  if (preserveOriginal) {
+    return {
+      ...(clientSystemText ? { systemInstruction: { parts: [{ text: clientSystemText }] } } : {}),
+      contents
+    };
   }
 
   if (clientSystemText) {
@@ -400,6 +684,133 @@ function compactMessagesWindow(messages: any[], maxNonSystem = 35): any[] {
 
 // Bộ nhớ tạm lưu thời điểm model bị cạn quota toàn cục (modelName -> hết hạn lúc timestamp)
 const exhaustedModelsCache = new Map<string, number>();
+
+// Bộ nhớ Sticky Pinning: ghim model đang phục vụ phiên hội thoại/chuỗi tool để bảo toàn KV-Cache và không nhảy model giữa chừng
+const stickySessionModelCache = new Map<string, { model: string; updatedAt: number }>();
+const STICKY_SESSION_TTL_MS = 20 * 60 * 1000;
+
+/**
+ * Tạo khóa định danh ổn định cho một phiên hội thoại (conversation prefix) dựa trên system prompt + user message đầu tiên.
+ * Các lượt gọi tool nối tiếp trong cùng 1 phiên sẽ luôn ra cùng sessionKey -> ghim đúng 1 model.
+ */
+export function computeStickySessionKey(comboId: string, messages: any[]): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  const sysMsg = messages.find((m) => m && m.role === 'system');
+  const firstUser = messages.find((m) => m && m.role === 'user');
+  const sysText = sysMsg ? (typeof sysMsg.content === 'string' ? sysMsg.content.slice(0, 500) : JSON.stringify(sysMsg.content).slice(0, 500)) : '';
+  const userText = firstUser ? (typeof firstUser.content === 'string' ? firstUser.content.slice(0, 500) : JSON.stringify(firstUser.content).slice(0, 500)) : '';
+  if (!sysText && !userText) return null;
+  const hash = crypto.createHash('sha256').update(`${comboId}|${sysText}|${userText}`).digest('hex').slice(0, 24);
+  return hash;
+}
+
+/**
+ * Kiểm tra xem request hiện tại có đang nằm trong chuỗi tool calling hoặc hội thoại nhiều lượt hay không.
+ */
+export function isMidToolOrMultiTurnConversation(messages: any[]): boolean {
+  if (!Array.isArray(messages) || messages.length < 3) return false;
+  const last = messages[messages.length - 1];
+  if (last && last.role === 'tool') return true;
+  return messages.some((m) => m && (m.role === 'tool' || (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0)));
+}
+
+function getStickyPinnedModel(sessionKey: string | null, allowedModels: string[]): string | null {
+  if (!sessionKey) return null;
+  const entry = stickySessionModelCache.get(sessionKey);
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAt > STICKY_SESSION_TTL_MS) {
+    stickySessionModelCache.delete(sessionKey);
+    return null;
+  }
+  if (!allowedModels.includes(entry.model)) return null;
+  return entry.model;
+}
+
+function setStickyPinnedModel(sessionKey: string | null, model: string): void {
+  if (!sessionKey || !model) return;
+  stickySessionModelCache.set(sessionKey, { model, updatedAt: Date.now() });
+  // Dọn bớt nếu cache quá lớn
+  if (stickySessionModelCache.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of stickySessionModelCache.entries()) {
+      if (now - v.updatedAt > STICKY_SESSION_TTL_MS) {
+        stickySessionModelCache.delete(k);
+      }
+    }
+  }
+}
+
+export function clearRoutingCachesForTesting(): void {
+  exhaustedModelsCache.clear();
+  stickySessionModelCache.clear();
+}
+
+/**
+ * Xây dựng Gemini request body từ messages + tools.
+ * Hỗ trợ chế độ preserveOriginalPrompt=true cho Official API (giữ 100% ngữ cảnh & KV-Cache).
+ */
+function buildGeminiRequestBody(
+  messages: any[],
+  tools: any,
+  tool_choice: any,
+  temperature: any,
+  max_tokens: any,
+  options?: { preserveOriginalPrompt?: boolean; enableCompact?: boolean }
+): any {
+  const preserveOriginal = Boolean(options?.preserveOriginalPrompt);
+  const effectiveMessages =
+    !preserveOriginal && options?.enableCompact
+      ? compactMessagesWindow(messages, 40)
+      : messages;
+
+  const { systemInstruction, contents } = convertMessagesToGemini(effectiveMessages, {
+    preserveOriginalPrompt: preserveOriginal
+  });
+
+  const geminiBody: any = { contents };
+  if (systemInstruction) {
+    geminiBody.systemInstruction = systemInstruction;
+  }
+
+  const geminiTools = convertToolsToGemini(tools);
+  if (geminiTools.length > 0) {
+    geminiBody.tools = geminiTools;
+  }
+
+  if (tool_choice) {
+    if (typeof tool_choice === 'string') {
+      if (tool_choice.toUpperCase() === 'NONE') {
+        geminiBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+      } else if (tool_choice.toUpperCase() === 'REQUIRED' || tool_choice.toUpperCase() === 'ANY') {
+        geminiBody.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
+      } else {
+        geminiBody.toolConfig = { functionCallingConfig: { mode: 'VALIDATED' } };
+      }
+    } else if (tool_choice.type === 'function' && tool_choice.function?.name) {
+      geminiBody.toolConfig = {
+        functionCallingConfig: {
+          mode: 'ANY',
+          allowedFunctionNames: [tool_choice.function.name]
+        }
+      };
+    }
+  } else if (geminiTools.length > 0) {
+    geminiBody.toolConfig = { functionCallingConfig: { mode: 'VALIDATED' } };
+  }
+
+  if (!preserveOriginal) {
+    geminiBody.sessionId = String(Math.floor(Date.now() / 1000));
+  }
+
+  const generationConfig: any = {};
+  if (temperature !== undefined) generationConfig.temperature = temperature;
+  if (max_tokens !== undefined) generationConfig.maxOutputTokens = max_tokens;
+  if (Object.keys(generationConfig).length > 0) {
+    geminiBody.generationConfig = generationConfig;
+  }
+
+  return geminiBody;
+}
 
 /**
  * Chuẩn hóa đọc usageMetadata từ cả top-level lẫn data.response (SPEC-006 B1).
@@ -641,6 +1052,13 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
         }
       }
 
+      const sqlite = manager.getStorage().getSqlite();
+      const activeProfileName = manager.getActiveProfileName();
+      const strictOfficialOnly = false;
+      const stickyPinningEnabled = combo ? combo.stickyPinning !== false : false;
+      const stickySessionKey = combo && stickyPinningEnabled ? computeStickySessionKey(combo.id, messages) : null;
+      const nowTs = Date.now();
+
       if (combo && combo.models.length > 0) {
         if (combo.strategy === 'smart-routing') {
           const prioritized = SmartRouter.prioritizeModels(combo.models, analysis.isComplex);
@@ -650,18 +1068,29 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
           const chosen = combo.activeModel && combo.models.includes(combo.activeModel) ? combo.activeModel : combo.models[0];
           const remaining = combo.models.filter((m) => m !== chosen);
           modelCandidates = [chosen, ...remaining];
-          // Xoay tự động activeModel sang model kế tiếp cho lượt sau (chạy bất đồng bộ không chặn request)
-          const nextIdx = (combo.models.indexOf(chosen) + 1) % combo.models.length;
-          setImmediate(() => {
-            try {
-              manager.setActiveModelInCombo(combo.id, combo.models[nextIdx]);
-            } catch (_) {}
-          });
+          // Chỉ xoay lượt khi KHÔNG đang nằm giữa chuỗi tool calling đã ghim
+          if (!stickyPinningEnabled || !isMidToolOrMultiTurnConversation(messages)) {
+            const nextIdx = (combo.models.indexOf(chosen) + 1) % combo.models.length;
+            setImmediate(() => {
+              try {
+                manager.setActiveModelInCombo(combo.id, combo.models[nextIdx]);
+              } catch (_) {}
+            });
+          }
         } else {
           // Fallback strategy: Luôn ưu tiên model được chọn trong combo trước, sau đó là các model dự phòng còn lại
           const chosen = combo.activeModel || combo.models[0];
           const remaining = combo.models.filter((m) => m !== chosen);
           modelCandidates = [chosen, ...remaining];
+        }
+
+        // Sticky Pinning: Nếu phiên hội thoại/chuỗi tool đã ghim 1 model còn khỏe (chưa cạn quota), giữ nguyên model đó lên đầu để bảo toàn KV-Cache & không làm model mất mạch
+        if (stickyPinningEnabled && stickySessionKey && isMidToolOrMultiTurnConversation(messages)) {
+          const pinned = getStickyPinnedModel(stickySessionKey, modelCandidates);
+          if (pinned && (exhaustedModelsCache.get(pinned) || 0) <= nowTs) {
+            modelCandidates = [pinned, ...modelCandidates.filter((m) => m !== pinned)];
+            console.log(`[StickyPinning] 📌 Giữ nguyên model [${pinned}] cho chuỗi hội thoại/tool của Combo "${combo.name}" (bảo toàn KV-Cache)`);
+          }
         }
       } else {
         const fallbackMgr = new ModelFallbackManager(manager);
@@ -674,20 +1103,28 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
         userPromptPreview: userPromptPreview || '(No user text)',
         isComplex: analysis.isComplex,
         score: analysis.score,
-        reasons: [analysis.reason],
+        reasons: [
+          analysis.reason,
+          ...(strictOfficialOnly ? ['Strict Safe Mode (0% CloudCode Leak)'] : [])
+        ],
         candidateModels: [...modelCandidates],
         chosenModel: modelCandidates[0] || model || 'unknown',
         status: 'pending',
         stream: Boolean(stream)
       });
 
-      // Khử trùng lặp theo Upstream Model để không thử lại 2 model khác tên nhưng trỏ về cùng 1 upstream trên Google CloudCode
-      const seenUpstreams = new Set<string>();
+      // Khử trùng lặp THÔNG MINH:
+      // - Đối với External Provider: giữ nguyên từng cặp (providerId::model), tuyệt đối KHÔNG gộp bằng resolveUpstreamModel.
+      // - Đối với Google nội bộ: chỉ khử trùng lặp nếu 2 model khác tên trỏ về cùng 1 upstream Google.
+      const seenKeys = new Set<string>();
       const dedupedCandidates: string[] = [];
       for (const candidate of modelCandidates) {
-        const up = resolveUpstreamModel(candidate);
-        if (!seenUpstreams.has(up)) {
-          seenUpstreams.add(up);
+        const extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, candidate);
+        const dedupKey = extResolved
+          ? `ext:${extResolved.provider.id}:${extResolved.modelName.toLowerCase()}`
+          : `google:${resolveUpstreamModel(candidate).toLowerCase()}`;
+        if (!seenKeys.has(dedupKey)) {
+          seenKeys.add(dedupKey);
           dedupedCandidates.push(candidate);
         }
       }
@@ -695,86 +1132,92 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
         modelCandidates = dedupedCandidates;
       }
 
-      // Đưa các model đang bị cạn quota toàn cục (trong vòng 15 phút gần đây) xuống cuối danh sách ưu tiên
-      const nowTs = Date.now();
-      const readyModels = modelCandidates.filter((m) => (exhaustedModelsCache.get(m) || 0) <= nowTs);
-      const exhaustedModels = modelCandidates.filter((m) => (exhaustedModelsCache.get(m) || 0) > nowTs);
+      // Đưa các model đang bị cạn quota toàn cục hoặc External Provider đang cooldown xuống cuối danh sách ưu tiên
+      const readyModels: string[] = [];
+      const exhaustedModels: string[] = [];
+      for (const m of modelCandidates) {
+        const extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, m);
+        const extCooldownKey = extResolved ? `ext:${extResolved.provider.id}:${extResolved.modelName}` : null;
+        const isModelExhausted = (exhaustedModelsCache.get(m) || 0) > nowTs;
+        const isExtExhausted = extCooldownKey ? (exhaustedModelsCache.get(extCooldownKey) || 0) > nowTs : false;
+        if (isModelExhausted || isExtExhausted) {
+          exhaustedModels.push(m);
+        } else {
+          readyModels.push(m);
+        }
+      }
       if (readyModels.length > 0 && exhaustedModels.length > 0) {
         modelCandidates = [...readyModels, ...exhaustedModels];
       }
 
-      // Tự động nén bớt lịch sử quá dài (> 60 messages) để tăng tốc độ phản hồi gấp 4 lần cho coding assistant (có thể tắt bằng SG_ENABLE_CONTEXT_COMPACT=0)
-      const compactedMessages =
-        process.env.SG_ENABLE_CONTEXT_COMPACT === '0'
-          ? messages
-          : compactMessagesWindow(messages, 40);
-
-      // Multi-Provider Direct Model Routing & Fallback Execution
-      const sqlite = manager.getStorage().getSqlite();
-      const activeProfileName = manager.getActiveProfileName();
-
-      // Convert messages (including tool calls & function results) to Gemini format
-      const { systemInstruction, contents } = convertMessagesToGemini(compactedMessages);
-
-      const geminiBody: any = {
-        contents
+      // Xây dựng 2 payload lazy-cached:
+      // 1. Official Gemini API: giữ 100% nguyên gốc (KHÔNG compact, KHÔNG rewrite prompt -> bảo toàn 100% ngữ cảnh & KV-Cache)
+      // 2. CloudCode nội bộ: chỉ bật compact khi người dùng chủ động đặt SG_ENABLE_CONTEXT_COMPACT=1
+      let officialGeminiBodyCache: any = null;
+      let cloudCodeGeminiBodyCache: any = null;
+      const getGeminiBodyForCreds = (creds: any) => {
+        const isOfficial = creds.type === 'api_key' && Boolean(creds.apiKey);
+        if (isOfficial) {
+          if (!officialGeminiBodyCache) {
+            officialGeminiBodyCache = buildGeminiRequestBody(
+              messages,
+              tools,
+              tool_choice,
+              temperature,
+              max_tokens,
+              { preserveOriginalPrompt: true, enableCompact: false }
+            );
+          }
+          return officialGeminiBodyCache;
+        }
+        if (!cloudCodeGeminiBodyCache) {
+          cloudCodeGeminiBodyCache = buildGeminiRequestBody(
+            messages,
+            tools,
+            tool_choice,
+            temperature,
+            max_tokens,
+            { preserveOriginalPrompt: false, enableCompact: process.env.SG_ENABLE_CONTEXT_COMPACT === '1' }
+          );
+        }
+        return cloudCodeGeminiBodyCache;
       };
 
-      if (systemInstruction) {
-        geminiBody.systemInstruction = systemInstruction;
-      }
-
-      // Convert tools
-      const geminiTools = convertToolsToGemini(tools);
-      if (geminiTools.length > 0) {
-        geminiBody.tools = geminiTools;
-      }
-
-      // Convert tool_choice
-      if (tool_choice) {
-        if (typeof tool_choice === 'string') {
-          if (tool_choice.toUpperCase() === 'NONE') {
-            geminiBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
-          } else if (tool_choice.toUpperCase() === 'REQUIRED' || tool_choice.toUpperCase() === 'ANY') {
-            geminiBody.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
-          } else {
-            geminiBody.toolConfig = { functionCallingConfig: { mode: 'VALIDATED' } };
-          }
-        } else if (tool_choice.type === 'function' && tool_choice.function?.name) {
-          geminiBody.toolConfig = {
-            functionCallingConfig: {
-              mode: 'ANY',
-              allowedFunctionNames: [tool_choice.function.name]
-            }
-          };
-        }
-      } else if (geminiTools.length > 0) {
-        geminiBody.toolConfig = { functionCallingConfig: { mode: 'VALIDATED' } };
-      }
-
-      geminiBody.sessionId = String(Math.floor(Date.now() / 1000));
-
-      const generationConfig: any = {};
-      if (temperature !== undefined) generationConfig.temperature = temperature;
-      if (max_tokens !== undefined) generationConfig.maxOutputTokens = max_tokens;
-      if (Object.keys(generationConfig).length > 0) {
-        geminiBody.generationConfig = generationConfig;
-      }
-
       let lastError: any = null;
+      const triedExternalProviderModels = new Set<string>();
 
       for (const targetModel of modelCandidates) {
-        // Kiểm tra xem targetModel có thuộc về một External Provider đang kích hoạt không (hoặc cổng mặc định đang là ext:*)
-        let extProv = ExternalProviderManager.findProviderByModel(sqlite, targetModel);
-        if (!extProv && activeProfileName && activeProfileName.startsWith('ext:')) {
+        // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)
+        let extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, targetModel);
+        if (!extResolved && !strictOfficialOnly && activeProfileName && activeProfileName.startsWith('ext:')) {
           const provId = activeProfileName.replace('ext:', '');
           const allActive = ExternalProviderManager.getActiveFallbackProviders(sqlite);
-          extProv = allActive.find((p) => p.id === provId) || null;
+          const fallbackActiveProv = allActive.find((p) => p.id === provId);
+          if (fallbackActiveProv) {
+            const { modelName } = ExternalProviderManager.parseProviderModelSpec(targetModel);
+            const chosenModel = fallbackActiveProv.models.includes(modelName)
+              ? modelName
+              : (fallbackActiveProv.models[0] || modelName);
+            extResolved = { provider: fallbackActiveProv, modelName: chosenModel };
+          }
         }
 
-        if (extProv) {
+        if (extResolved) {
+          const extProv = extResolved.provider;
+          const chosenExtModel = extResolved.modelName;
           const providerKey = `ext:${extProv.id}`;
-          console.log(`[Direct Routing] Chuyển tiếp model [${targetModel}] sang Dịch Vụ AI Mở Rộng: ${extProv.name} (${extProv.baseUrl})`);
+          const extModelKey = `ext:${extProv.id}:${chosenExtModel}`;
+          triedExternalProviderModels.add(extModelKey);
+
+          // Tôn trọng cooldown của từng cặp (provider, model) để không bắn lặp vào endpoint vừa bị 429
+          const extCooldownUntil = exhaustedModelsCache.get(extModelKey) || 0;
+          if (extCooldownUntil > Date.now() && modelCandidates.length > 1 && readyModels.length > 0) {
+            const remainSec = Math.ceil((extCooldownUntil - Date.now()) / 1000);
+            console.log(`[Cooldown] ⏳ Bỏ qua tạm thời [${extProv.name} :: ${chosenExtModel}] (đang nghỉ ${remainSec}s)`);
+            continue;
+          }
+
+          console.log(`[Direct Routing] Chuyển tiếp model [${targetModel}] -> [${extProv.name} :: ${chosenExtModel}] (${extProv.baseUrl}) [Full Context 100%]`);
           rotator.setCurrentlyServing(providerKey);
           try {
             const upstreamHeaders: Record<string, string> = {
@@ -784,15 +1227,14 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               upstreamHeaders['Authorization'] = `Bearer ${extProv.apiKey}`;
             }
 
-            const chosenExtModel = extProv.models.includes(targetModel)
-              ? targetModel
-              : (extProv.models[0] || targetModel);
+            // Gửi NGUYÊN BẢN req.body (giữ 100% messages, system prompt, tools -> giữ trọn KV-Cache phía provider)
             const providerBody = {
               ...req.body,
               model: chosenExtModel
             };
 
-            const proxyRes = await fetch(`${extProv.baseUrl}/chat/completions`, {
+            const normalizedBaseUrl = extProv.baseUrl.replace(/\/+$/, '');
+            const proxyRes = await fetch(`${normalizedBaseUrl}/chat/completions`, {
               method: 'POST',
               headers: upstreamHeaders,
               body: JSON.stringify(providerBody)
@@ -800,9 +1242,19 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
             if (!proxyRes.ok) {
               const errText = await proxyRes.text();
-              rotator.markCooldown(providerKey, 60);
-              throw new Error(`Provider ${extProv.name} error: ${proxyRes.status} ${errText}`);
+              const cooldownSec = proxyRes.status === 429 ? 60 : proxyRes.status >= 500 ? 30 : 20;
+              rotator.markCooldown(providerKey, cooldownSec);
+              exhaustedModelsCache.set(extModelKey, Date.now() + cooldownSec * 1000);
+              const extHttpErr: any = new Error(`Provider ${extProv.name} (${chosenExtModel}) error: ${proxyRes.status} ${errText}`);
+              extHttpErr.status = proxyRes.status;
+              throw extHttpErr;
             }
+
+            // Thành công -> gỡ cooldown và cập nhật Sticky Pinning + SmartRouter telemetry
+            exhaustedModelsCache.delete(extModelKey);
+            exhaustedModelsCache.delete(targetModel);
+            setStickyPinnedModel(stickySessionKey, targetModel);
+            SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
 
             if (stream) {
               res.setHeader('Content-Type', 'text/event-stream');
@@ -810,6 +1262,7 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               res.setHeader('Connection', 'keep-alive');
               res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
               res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
+              res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
               if (proxyRes.body) {
                 const reader = (proxyRes.body as any).getReader();
                 let providerTokens = 0;
@@ -842,9 +1295,16 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
                 });
                 if (routingTraceId) {
                   SmartRouter.updateTrace(routingTraceId, {
-                    chosenModel: chosenExtModel,
+                    chosenModel: `${extProv.id}::${chosenExtModel}`,
                     latencyMs: Date.now() - requestStartTime,
                     status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                  });
+                }
+                if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
+                  setImmediate(() => {
+                    try {
+                      manager.setActiveModelInCombo(combo.id, targetModel);
+                    } catch (_) {}
                   });
                 }
               }
@@ -853,6 +1313,7 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               const resJson: any = await proxyRes.json();
               res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
               res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
+              res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
               const usedTok = resJson.usage?.total_tokens || 150;
               rotator.recordSuccess(providerKey, usedTok);
               usageTracker.record({
@@ -869,9 +1330,16 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               });
               if (routingTraceId) {
                 SmartRouter.updateTrace(routingTraceId, {
-                  chosenModel: chosenExtModel,
+                  chosenModel: `${extProv.id}::${chosenExtModel}`,
                   latencyMs: Date.now() - requestStartTime,
                   status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                });
+              }
+              if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
+                setImmediate(() => {
+                  try {
+                    manager.setActiveModelInCombo(combo.id, targetModel);
+                  } catch (_) {}
                 });
               }
               res.json(resJson);
@@ -879,27 +1347,57 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
             }
           } catch (extErr: any) {
             lastError = extErr;
+            SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
             console.warn(`[Failover] Dịch vụ mở rộng [${extProv.name}] lỗi với model [${targetModel}]: ${extErr.message}. Thử model kế tiếp...`);
             continue;
           }
         }
 
+        // 2. CHỐNG RÒ RỈ CLOUDCODE (STRICT SAFE MODE):
+        // Nếu Combo bật strictOfficialOnly=true:
+        // - Model hãng thứ 3 (như deepseek-v3, baidu/*, providerId::model chưa bật) -> TUYỆT ĐỐI KHÔNG rơi xuống Google CloudCode OAuth!
+        // - Model dòng Google/Gemini -> chỉ được phép chạy qua profile loại 'api_key' (Google Official API), cấm tuyệt đối OAuth/Token/Web Session.
+        const parsedSpec = ExternalProviderManager.parseProviderModelSpec(targetModel);
+        if (strictOfficialOnly) {
+          if (parsedSpec.providerId && !isGoogleOfficialModel(targetModel)) {
+            const msg = `[Strict Safe Mode] Đã chặn rò rỉ CloudCode: Provider "${parsedSpec.providerId}" chưa bật hoặc thiếu API Key cho model "${targetModel}".`;
+            console.warn(msg);
+            lastError = Object.assign(new Error(msg), { status: 503 });
+            continue;
+          }
+          if (!isGoogleOfficialModel(targetModel)) {
+            const msg = `[Strict Safe Mode] Đã chặn rò rỉ CloudCode: Model "${targetModel}" không có External Provider nào đang kích hoạt (cấm fallback về tài khoản Google OAuth/Antigravity).`;
+            console.warn(msg);
+            lastError = Object.assign(new Error(msg), { status: 503 });
+            continue;
+          }
+        } else if (parsedSpec.providerId && !isGoogleOfficialModel(targetModel)) {
+          // Ngay cả khi không bật Strict Safe Mode, model có prefix "providerId::model" (External Provider đích danh) nhưng provider đang tắt thì bỏ qua sang ứng viên tiếp theo thay vì gửi nhầm sang Google CloudCode
+          const msg = `[Direct Routing] Bỏ qua "${targetModel}" vì External Provider "${parsedSpec.providerId}" hiện đang tắt hoặc thiếu API Key.`;
+          console.warn(msg);
+          lastError = Object.assign(new Error(msg), { status: 503 });
+          continue;
+        }
+
         const actualModel = resolveUpstreamModel(targetModel);
+        const failoverOptions = strictOfficialOnly ? { allowedTypes: ['api_key' as const] } : undefined;
         try {
           if (stream) {
             // Streaming SSE response
             const { result } = await rotator.executeWithFailover(async (creds) => {
-              const res = await callUpstreamGoogle(creds, actualModel, geminiBody, true);
-              return { geminiRes: res, account: creds.profile };
-            });
+              const bodyForCreds = getGeminiBodyForCreds(creds);
+              const res = await callUpstreamGoogle(creds, actualModel, bodyForCreds, true);
+              return { geminiRes: res, account: creds.profile, isOfficialApiKey: creds.type === 'api_key' };
+            }, failoverOptions);
 
-            const { geminiRes, account } = result;
+            const { geminiRes, account, isOfficialApiKey } = result;
             res.setHeader('Content-Type', 'text/event-stream');
             res.setHeader('Cache-Control', 'no-cache, no-transform');
             res.setHeader('Connection', 'keep-alive');
             res.setHeader('X-Accel-Buffering', 'no');
             res.setHeader('X-Account-Used', sanitizeHeaderValue(account));
             res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
+            res.setHeader('X-Route-Mode', isOfficialApiKey ? 'google-official-api' : 'google-cloudcode');
             if (typeof (res as any).flushHeaders === 'function') {
               (res as any).flushHeaders();
             }
@@ -931,8 +1429,9 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               }
             };
 
+            const streamGenConfig = (isOfficialApiKey ? officialGeminiBodyCache : cloudCodeGeminiBodyCache)?.generationConfig;
             const processDataJson = (data: any) => {
-              logUpstreamStructure('stream', targetModel, actualModel, geminiBody.generationConfig, data);
+              logUpstreamStructure('stream', targetModel, actualModel, streamGenConfig, data);
               const usageMeta = data.usageMetadata || data.response?.usageMetadata;
               if (usageMeta) {
                 const extracted = extractUsageTokens(data);
@@ -1082,6 +1581,8 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
               stream: true
             });
             rotator.recordSuccess(account, streamTotalTokens);
+            setStickyPinnedModel(stickySessionKey, targetModel);
+            SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
             if (routingTraceId) {
               SmartRouter.updateTrace(routingTraceId, {
                 chosenModel: targetModel,
@@ -1100,12 +1601,18 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
           }
 
           // Non-streaming response with failover
-          const { result: data, accountUsed } = await rotator.executeWithFailover(async (creds) => {
-            const res = await callUpstreamGoogle(creds, actualModel, geminiBody, false);
-            return await res.json();
-          });
+          const { result: nonStreamResult, accountUsed } = await rotator.executeWithFailover(async (creds) => {
+            const bodyForCreds = getGeminiBodyForCreds(creds);
+            const res = await callUpstreamGoogle(creds, actualModel, bodyForCreds, false);
+            return {
+              data: await res.json(),
+              isOfficialApiKey: creds.type === 'api_key',
+              generationConfig: bodyForCreds.generationConfig
+            };
+          }, failoverOptions);
 
-          logUpstreamStructure('non-stream', targetModel, actualModel, geminiBody.generationConfig, data);
+          const { data, isOfficialApiKey, generationConfig: usedGenConfig } = nonStreamResult;
+          logUpstreamStructure('non-stream', targetModel, actualModel, usedGenConfig, data);
 
           const candidate = (data.candidates || data.response?.candidates || [])[0] || {};
           const parts = candidate.content?.parts || [];
@@ -1147,6 +1654,7 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
           res.setHeader('X-Account-Used', sanitizeHeaderValue(accountUsed));
           res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
+          res.setHeader('X-Route-Mode', isOfficialApiKey ? 'google-official-api' : 'google-cloudcode');
 
           const choiceMessage: any = {
             role: 'assistant',
@@ -1194,6 +1702,8 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
             stream: false
           });
           rotator.recordSuccess(accountUsed, nonStreamTotal);
+          setStickyPinnedModel(stickySessionKey, targetModel);
+          SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
           if (routingTraceId) {
             SmartRouter.updateTrace(routingTraceId, {
               chosenModel: targetModel,
@@ -1211,20 +1721,44 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
           return;
         } catch (err: any) {
           lastError = err;
+          SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
+          // Nếu kết nối SSE đã bắt đầu gửi header/chunk cho client mà bị proxy/upstream cắt giữa chừng,
+          // đóng stream an toàn và dừng ngay để tránh lỗi ERR_HTTP_HEADERS_SENT khi failover sang model khác.
+          if (res.headersSent) {
+            console.warn(`[Stream] Kết nối SSE cho model [${targetModel}] bị gián đoạn giữa chừng: ${err.message}`);
+            if (!res.writableEnded) {
+              try {
+                res.write('data: [DONE]\n\n');
+                res.end();
+              } catch (_) {}
+            }
+            return;
+          }
           // Ghi nhớ model đã cạn quota trên toàn bộ pool trong 15 phút để các request sau không mất 3s-4s thử lại vô ích
           if (err.status === 429 || (err.message && (err.message.includes('QUOTA_EXHAUSTED') || err.message.includes('quota reached')))) {
             exhaustedModelsCache.set(targetModel, Date.now() + 15 * 60 * 1000);
           }
-          rotator.clearCooldowns();
+          // KHÔNG gọi rotator.clearCooldowns() tại đây để bảo vệ circuit breaker & backoff chống 429/403
           console.warn(`[Failover] Model [${targetModel}] gặp lỗi hoặc cạn quota: ${err.message}. Tiếp tục thử model dự phòng...`);
         }
       }
 
-      // Multi-Provider Cascading Fallback & Execution (khi toàn bộ pool Google cạn quota hoặc khi chọn provider)
-      const fallbackProviders = ExternalProviderManager.getActiveFallbackProviders(sqlite);
+      // Multi-Provider Cascading Fallback & Execution:
+      // - Khi combo KHÔNG bật Strict Safe Mode (hoặc không có combo), cho phép fallback sang các External Providers đang bật khác (bỏ qua những provider đã thử hoặc đang cooldown).
+      // - Khi combo BẬT Strict Safe Mode: chỉ chạy đúng danh sách model trong Combo (vẫn thử các External Provider đã bật chưa thử nếu người dùng muốn cứu request? KHÔNG — Strict Combo chỉ chạy các model đã khai báo trong Combo để không tự ý đổi sang model ngoài dự kiến; nếu người dùng muốn thêm dự phòng chỉ cần thêm model vào Combo).
+      const fallbackProviders = strictOfficialOnly ? [] : ExternalProviderManager.getActiveFallbackProviders(sqlite);
       if (fallbackProviders.length > 0) {
         for (const fallbackProvider of fallbackProviders) {
           const providerKey = `ext:${fallbackProvider.id}`;
+          const fallbackModelName = fallbackProvider.models[0] || model;
+          const extModelKey = `ext:${fallbackProvider.id}:${fallbackModelName}`;
+          if (triedExternalProviderModels.has(extModelKey)) {
+            continue;
+          }
+          const extCooldownUntil = exhaustedModelsCache.get(extModelKey) || 0;
+          if (extCooldownUntil > Date.now()) {
+            continue;
+          }
           console.log(`[Failover] Chuyển mạch sang Provider dự phòng: ${fallbackProvider.name} (${fallbackProvider.baseUrl})`);
           rotator.setCurrentlyServing(providerKey);
           try {
@@ -1237,10 +1771,11 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
             const fallbackBody = {
               ...req.body,
-              model: fallbackProvider.models[0] || model
+              model: fallbackModelName
             };
 
-            const proxyRes = await fetch(`${fallbackProvider.baseUrl}/chat/completions`, {
+            const normalizedFallbackUrl = fallbackProvider.baseUrl.replace(/\/+$/, '');
+            const proxyRes = await fetch(`${normalizedFallbackUrl}/chat/completions`, {
               method: 'POST',
               headers: upstreamHeaders,
               body: JSON.stringify(fallbackBody)
@@ -1248,7 +1783,9 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
             if (!proxyRes.ok) {
               const errText = await proxyRes.text();
-              rotator.markCooldown(providerKey, 60);
+              const cooldownSec = proxyRes.status === 429 ? 60 : 30;
+              rotator.markCooldown(providerKey, cooldownSec);
+              exhaustedModelsCache.set(extModelKey, Date.now() + cooldownSec * 1000);
               throw new Error(`Provider ${fallbackProvider.name} error: ${proxyRes.status} ${errText}`);
             }
 
@@ -1342,6 +1879,14 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
       throw lastError || new Error('All model candidates and fallback providers failed.');
     } catch (err: any) {
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          try {
+            res.end();
+          } catch (_) {}
+        }
+        return;
+      }
       const errMsg = err.message || 'Internal Server Error';
       const isNoAccount = errMsg.includes('Chưa có tài khoản nào') || errMsg.includes('Tất cả tài khoản trong pool');
       const statusCode = isNoAccount ? 503 : (err.status || 500);

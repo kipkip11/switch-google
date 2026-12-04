@@ -118,4 +118,38 @@ describe('SqliteStorage Engine', () => {
     sqlite2.close();
     fs.rmSync(tempDir2, { recursive: true, force: true });
   });
+
+  test('should CRUD multi-service subscriptions (ChatGPT, Claude, etc.) cleanly', () => {
+    expect(sqlite.listServiceSubscriptions()).toEqual([]);
+
+    const created = sqlite.upsertServiceSubscription({
+      id: 'sub_chatgpt_1',
+      serviceName: 'ChatGPT',
+      accountLabel: 'dev@example.com',
+      planTier: 'ChatGPT Plus',
+      planExpiresAt: '31/12/2026',
+      priceVnd: 520000,
+      manageUrl: 'https://chatgpt.com/#settings/Subscription',
+      notes: 'Visa 1234',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    expect(created.serviceName).toBe('ChatGPT');
+
+    const list1 = sqlite.listServiceSubscriptions();
+    expect(list1).toHaveLength(1);
+    expect(list1[0].planTier).toBe('ChatGPT Plus');
+
+    sqlite.upsertServiceSubscription({
+      ...created,
+      planTier: 'ChatGPT Pro',
+      planExpiresAt: '31/01/2027'
+    });
+    const list2 = sqlite.listServiceSubscriptions();
+    expect(list2).toHaveLength(1);
+    expect(list2[0].planTier).toBe('ChatGPT Pro');
+
+    expect(sqlite.deleteServiceSubscription('sub_chatgpt_1')).toBe(true);
+    expect(sqlite.listServiceSubscriptions()).toHaveLength(0);
+  });
 });

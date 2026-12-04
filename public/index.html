@@ -72,6 +72,14 @@
           <span class="rail-label-mobile">Model Combos</span>
         </button>
 
+        <button class="rail-btn" role="tab" aria-selected="false" data-tab="smart-routing" data-tooltip="Smart-Routing Inspector" onclick="navigateTab('smart-routing')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"></path>
+          </svg>
+          <span class="rail-label-mobile">Smart-Routing</span>
+        </button>
+
         <button class="rail-btn" role="tab" aria-selected="false" data-tab="keys" data-tooltip="Virtual API Keys" onclick="navigateTab('keys')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
@@ -195,7 +203,7 @@
             </svg>
           </button>
 
-          <span class="version-chip" id="app-version-badge">v1.3.7</span>
+          <span class="version-chip" id="app-version-badge">v1.3.8</span>
           <span class="ci-chip" id="app-cicd-badge">CI OK</span>
 
           <button class="btn btn-sm" onclick="downloadBackup()" title="Sao lưu nhanh danh sách tài khoản ra file JSON">
@@ -267,10 +275,10 @@
                 <span class="badge badge-primary" id="port-counter-text">0/0 UP</span>
 
                 <div class="strategy-segmented" role="group" aria-label="Chiến lược cân bằng tải">
-                  <button class="strategy-pill active" data-strategy="least-traffic" onclick="selectStrategyMode('least-traffic')">Least-Traffic</button>
-                  <button class="strategy-pill" data-strategy="round-robin" onclick="selectStrategyMode('round-robin')">Round-Robin</button>
-                  <button class="strategy-pill" data-strategy="fallback" onclick="selectStrategyMode('fallback')">Fallback</button>
-                  <button class="strategy-pill" data-strategy="fixed" onclick="selectStrategyMode('fixed')">Fixed</button>
+                  <button class="strategy-pill active" data-strategy="least-traffic" onclick="selectStrategyMode('least-traffic')">Cân Bằng Tải</button>
+                  <button class="strategy-pill" data-strategy="round-robin" onclick="selectStrategyMode('round-robin')">Xoay Vòng</button>
+                  <button class="strategy-pill" data-strategy="fallback" onclick="selectStrategyMode('fallback')">Dự Phòng</button>
+                  <button class="strategy-pill" data-strategy="fixed" onclick="selectStrategyMode('fixed')">Cố Định</button>
                 </div>
               </div>
 
@@ -283,6 +291,26 @@
                 <label class="compact-param" title="Hạn mức token tối đa mỗi lượt">
                   <span>Tok/lượt</span>
                   <input type="number" id="config-tokens-per-turn" class="wide" min="1000" step="1000" value="50000" onchange="saveRotationConfig()" />
+                </label>
+
+                <label class="compact-param" title="Bật/tắt chế độ Bảo Vệ Lưu Lượng: chống gọi song song, giới hạn RPM mềm và giãn cách lượt gọi mỗi tài khoản" style="cursor: pointer;">
+                  <input type="checkbox" id="config-safeguard-enabled" checked onchange="saveRotationConfig()" style="width: auto; margin-right: 4px;" />
+                  <span>🛡️ Bảo vệ lưu lượng</span>
+                </label>
+
+                <label class="compact-param" title="Giới hạn số request tối đa mỗi phút trên 1 tài khoản (ngưỡng mềm tránh 429)">
+                  <span>RPM/TK</span>
+                  <input type="number" id="config-max-rpm" min="1" max="120" value="12" onchange="saveRotationConfig()" />
+                </label>
+
+                <label class="compact-param" title="Khoảng nghỉ tối thiểu (giây) giữa 2 lượt gọi trên cùng 1 tài khoản">
+                  <span>Nghỉ (s)</span>
+                  <input type="number" id="config-min-pacing" min="0" max="60" value="3" onchange="saveRotationConfig()" />
+                </label>
+
+                <label class="compact-param" title="Số luồng xử lý đồng thời tối đa trên 1 tài khoản (1 = chống bắn song song)">
+                  <span>Luồng/TK</span>
+                  <input type="number" id="config-max-concurrent" min="1" max="10" value="1" onchange="saveRotationConfig()" />
                 </label>
 
                 <button class="btn btn-sm btn-ghost" id="btn-reset-bans" onclick="resetAllBannedPorts()" title="Khôi phục tất cả cổng bị cấm hoặc cooldown">
@@ -316,7 +344,7 @@
               <div class="unifi-lcm" aria-label="Màn hình trạng thái Switch">
                 <div class="lcm-top">
                   <span>LCM</span>
-                  <span id="lcm-mode-tag">LEAST-TRAFFIC</span>
+                  <span id="lcm-mode-tag">CÂN BẰNG TẢI</span>
                 </div>
                 <div>
                   <div class="lcm-port-num" id="lcm-port-num">PORT 01</div>
@@ -359,7 +387,7 @@
             </div>
 
             <div class="unifi-footer-bar">
-              <span id="strategy-explanation">Least-Traffic: tự động chọn cổng có lượng token thấp nhất để san tải đồng đều và cách ly lỗi 429.</span>
+              <span id="strategy-explanation">Cân Bằng Tải: tự động chọn cổng có lượng token thấp nhất để san tải đồng đều và cách ly lỗi 429.</span>
               <div class="ether-legend">
                 <span class="legend-item"><span class="legend-dot" style="background: #14d4b6;"></span>Đang phục vụ</span>
                 <span class="legend-item"><span class="legend-dot" style="background: var(--status-up);"></span>Sẵn sàng</span>
@@ -638,6 +666,7 @@
                 <p class="card-desc">Gộp nhiều model thành một tên gọi duy nhất với cơ chế fallback hoặc luân phiên tự động.</p>
               </div>
               <div class="card-actions">
+                <button class="btn btn-sm btn-primary" onclick="applySmartPreset('safe-official')" title="Chỉ dùng External Providers & Google Official API Key, 0% rò rỉ CloudCode">🛡 Preset: Safe Official</button>
                 <button class="btn btn-sm" onclick="applySmartPreset('smart-pro')">Preset: Smart Coder</button>
                 <button class="btn btn-sm" onclick="applySmartPreset('fast-pro')">Preset: Pro Fast</button>
                 <button class="btn btn-sm" onclick="applySmartPreset('claude')">Preset: Claude Chain</button>
@@ -648,11 +677,18 @@
               <div class="combo-builder-row">
                 <input type="text" id="combo-title" class="input-control" style="flex: 1.6; min-width: 180px;" placeholder="Tên Combo mới (vd: AI, pro-coder)..." aria-label="Tên Model Combo" />
                 <select id="combo-mode" class="input-control" style="flex: 1.2; min-width: 200px;" aria-label="Chiến lược Combo">
-                  <option value="fallback">Chiến lược: Fallback (Ưu tiên tuần tự)</option>
-                  <option value="round-robin">Chiến lược: Round-Robin (Luân phiên)</option>
+                  <option value="fallback">Chiến lược: Dự Phòng (Ưu tiên tuần tự)</option>
+                  <option value="round-robin">Chiến lược: Xoay Vòng (Luân phiên)</option>
                   <option value="smart-routing">Chiến lược: 🧠 Smart-Routing (Tự động theo Logic &amp; Code)</option>
                 </select>
                 <button class="btn btn-primary" onclick="submitCreateCombo()">Lưu Model Combo</button>
+              </div>
+
+              <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 10px 12px; margin-top: 8px; border-radius: var(--radius-sm); background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(16, 185, 129, 0.22);">
+                <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 0.8rem; font-weight: 600; color: var(--text-primary); cursor: pointer;" title="Ghim cố định 1 model trong suốt chuỗi tool calling & hội thoại nhiều lượt để giữ trọn KV-Cache, không làm model mất mạch.">
+                  <input type="checkbox" id="combo-sticky-pinning" checked />
+                  <span>📌 Ghim Model theo phiên (Sticky KV-Cache)</span>
+                </label>
               </div>
 
               <div class="chips-panel">
@@ -660,8 +696,21 @@
                   Chọn các model đưa vào Combo
                 </div>
 
+                <!-- Dynamic External Provider Models Row (Ưu tiên hiển thị lên đầu để chọn Combo An Toàn nhanh) -->
+                <div class="chips-group-row" id="external-models-chips-row" style="display: none;">
+                  <span class="chips-group-title" style="color: #0284c7; font-weight: 700;">🌐 AI Mở Rộng</span>
+                  <div id="external-models-chips-container" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
+                </div>
+
                 <div class="chips-group-row">
-                  <span class="chips-group-title">Google Gemini</span>
+                  <span class="chips-group-title" style="color: #059669; font-weight: 700;">🛡 Google Official</span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)" title="Chỉ chạy qua Google Official API Key"><span>google_official::gemini-2.5-pro</span><input type="checkbox" value="google_official::gemini-2.5-pro" class="combo-box" hidden /></span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)" title="Chỉ chạy qua Google Official API Key"><span>google_official::gemini-2.5-flash</span><input type="checkbox" value="google_official::gemini-2.5-flash" class="combo-box" hidden /></span>
+                  <span class="model-toggle-chip" onclick="toggleModelChip(this)" title="Chỉ chạy qua Google Official API Key"><span>google_official::gemini-2.5-flash-lite</span><input type="checkbox" value="google_official::gemini-2.5-flash-lite" class="combo-box" hidden /></span>
+                </div>
+
+                <div class="chips-group-row">
+                  <span class="chips-group-title">Google CloudCode</span>
                   <span class="model-toggle-chip active" onclick="toggleModelChip(this)"><span>gemini-4-neon-high</span><input type="checkbox" value="gemini-4-neon-high" class="combo-box" checked hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-neon-medium</span><input type="checkbox" value="gemini-4-neon-medium" class="combo-box" hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gemini-4-hydrogen-high</span><input type="checkbox" value="gemini-4-hydrogen-high" class="combo-box" hidden /></span>
@@ -679,19 +728,6 @@
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>claude-3-7-sonnet-thinking</span><input type="checkbox" value="claude-3-7-sonnet-thinking" class="combo-box" hidden /></span>
                   <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>claude-3-5-sonnet</span><input type="checkbox" value="claude-3-5-sonnet" class="combo-box" hidden /></span>
                 </div>
-
-                <div class="chips-group-row">
-                  <span class="chips-group-title">OpenAI / DeepSeek</span>
-                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>gpt-4o</span><input type="checkbox" value="gpt-4o" class="combo-box" hidden /></span>
-                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>deepseek-r1</span><input type="checkbox" value="deepseek-r1" class="combo-box" hidden /></span>
-                  <span class="model-toggle-chip" onclick="toggleModelChip(this)"><span>deepseek-v3</span><input type="checkbox" value="deepseek-v3" class="combo-box" hidden /></span>
-                </div>
-
-                <!-- Dynamic External Provider Models Row -->
-                <div class="chips-group-row" id="external-models-chips-row" style="display: none;">
-                  <span class="chips-group-title" style="color: #0284c7; font-weight: 700;">🌐 AI Mở Rộng</span>
-                  <div id="external-models-chips-container" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
-                </div>
               </div>
             </div>
 
@@ -704,11 +740,13 @@
               <div style="color: var(--text-muted); font-size: 0.82rem;">Đang tải danh sách Combos...</div>
             </div>
           </div>
+        </section>
 
-          <!-- ============================================================ -->
-          <!-- SUB-CARD: SMART-ROUTING LIVE INSPECTOR & SIMULATOR           -->
-          <!-- ============================================================ -->
-          <div class="card" style="margin-top: 24px; border: 1px solid var(--border-default); border-radius: 12px;">
+        <!-- ============================================================ -->
+        <!-- PANE 4B: SMART-ROUTING LIVE INSPECTOR & SIMULATOR (TAB RIÊNG)-->
+        <!-- ============================================================ -->
+        <section class="view-pane" id="pane-smart-routing" role="tabpanel">
+          <div class="card" style="border: 1px solid var(--border-default); border-radius: 12px;">
             <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
               <div class="card-title-group">
                 <div style="display: flex; align-items: center; gap: 8px;">
@@ -932,20 +970,26 @@
         <!-- PANE: SUBSCRIPTIONS & PLANS                                  -->
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-subscriptions" role="tabpanel">
-          <div class="card" style="margin-bottom: 24px; border-radius: 12px; border: 1px solid var(--border-default);">
+          <div class="card" style="margin-bottom: 18px; border-radius: 12px; border: 1px solid var(--border-default);">
             <div class="card-header" style="padding: 20px 24px;">
               <div class="card-title-group">
                 <div class="card-title" style="display: flex; align-items: center; gap: 10px;">
-                  <span style="font-size: 1.15rem; font-weight: 700;">📅 Quản Lý Gói Đăng Ký &amp; Thời Hạn Tài Khoản</span>
+                  <span style="font-size: 1.15rem; font-weight: 700;">📅 Quản Lý Gói Dịch Vụ &amp; Thời Hạn Gia Hạn</span>
                   <span class="badge badge-success" id="sub-active-count-badge">Active</span>
                 </div>
                 <p class="card-desc" style="margin-top: 6px; color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
-                  Theo dõi gói đăng ký (Google Workspace, AI Premium, Free Tier), hạn mức và thời gian hết hạn của từng tài khoản Google trong hệ thống để kịp thời gia hạn hoặc làm mới token.
+                  Theo dõi tập trung tất cả gói dịch vụ (Google AI Pro, ChatGPT Plus/Pro, Claude Pro/Max, Cursor, Copilot, VPS, Domain...) và ngày hết hạn để kịp thời gia hạn.
                 </p>
               </div>
-              <div style="display: flex; gap: 8px;">
-                <button class="btn btn-primary btn-sm" onclick="downloadBackup()" title="Xuất sao lưu toàn bộ danh sách tài khoản và gói đăng ký">
-                  💾 Xuất Sao Lưu TK
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button class="btn btn-primary btn-sm" onclick="openAddServiceSubscriptionModal()" title="Thêm tài khoản dịch vụ khác (ChatGPT, Claude, Cursor, VPS, ...)">
+                  ➕ Thêm Dịch Vụ
+                </button>
+                <button class="btn btn-secondary btn-sm" id="btn-sync-subscriptions" onclick="syncSubscriptionsFromGoogle()" title="Tự động quét gói dịch vụ thật (Google AI Pro / Ultra / Free) từ Google">
+                  🔍 Quét Gói Google
+                </button>
+                <button class="btn btn-sm" onclick="downloadBackup()" title="Xuất sao lưu toàn bộ danh sách tài khoản và gói đăng ký">
+                  💾 Sao Lưu
                 </button>
                 <button class="btn btn-sm" onclick="document.getElementById('file-import-json').click()" title="Khôi phục tài khoản từ file JSON">
                   📥 Nạp Sao Lưu
@@ -961,26 +1005,143 @@
             </div>
           </div>
 
-          <!-- Subscriptions Table / Cards -->
+          <!-- KPI Summary Strip -->
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 14px;">
+            <div class="card" style="padding: 14px 18px; border-radius: 10px; border: 1px solid var(--border-default);">
+              <div style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">TỔNG TÀI KHOẢN / DỊCH VỤ</div>
+              <div id="sub-kpi-total" style="font-size: 1.45rem; font-weight: 700; color: var(--text-primary); margin-top: 4px;">0</div>
+            </div>
+            <div class="card" style="padding: 14px 18px; border-radius: 10px; border: 1px solid var(--border-default);">
+              <div style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">GÓI TRẢ PHÍ (PRO / PLUS / ULTRA)</div>
+              <div id="sub-kpi-paid" style="font-size: 1.45rem; font-weight: 700; color: var(--brand-text); margin-top: 4px;">0</div>
+            </div>
+            <div class="card" style="padding: 14px 18px; border-radius: 10px; border: 1px solid var(--border-default);">
+              <div style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">SẮP HẾT HẠN (≤ 7 NGÀY)</div>
+              <div id="sub-kpi-expiring" style="font-size: 1.45rem; font-weight: 700; color: #d97706; margin-top: 4px;">0</div>
+            </div>
+            <div class="card" style="padding: 14px 18px; border-radius: 10px; border: 1px solid var(--border-default);">
+              <div style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">ĐÃ HẾT HẠN (CẦN GIA HẠN)</div>
+              <div id="sub-kpi-expired" style="font-size: 1.45rem; font-weight: 700; color: var(--status-err); margin-top: 4px;">0</div>
+            </div>
+          </div>
+
+          <!-- Filter Pills by Service -->
+          <div id="sub-service-filter-bar" style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;"></div>
+
+          <!-- Subscriptions Table -->
           <div class="card" style="border-radius: 12px; border: 1px solid var(--border-default); overflow: hidden;">
             <div style="overflow-x: auto;">
               <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem;">
                 <thead>
                   <tr style="background: var(--bg-subtle); border-bottom: 1px solid var(--border-default); color: var(--text-muted);">
-                    <th style="padding: 14px 20px;">TÀI KHOẢN</th>
-                    <th style="padding: 14px 20px;">LOẠI KẾT NỐI</th>
-                    <th style="padding: 14px 20px;">GÓI ĐĂNG KÝ</th>
-                    <th style="padding: 14px 20px;">THỜI HẠN / HẾT HẠN</th>
-                    <th style="padding: 14px 20px;">TRẠNG THÁI</th>
-                    <th style="padding: 14px 20px; text-align: right;">THAO TÁC</th>
+                    <th style="padding: 14px 18px;">DỊCH VỤ</th>
+                    <th style="padding: 14px 18px;">TÀI KHOẢN / GHI CHÚ</th>
+                    <th style="padding: 14px 18px;">GÓI DỊCH VỤ</th>
+                    <th style="padding: 14px 18px;">NGÀY HẾT HẠN</th>
+                    <th style="padding: 14px 18px;">CÒN LẠI</th>
+                    <th style="padding: 14px 18px;">TRẠNG THÁI</th>
+                    <th style="padding: 14px 18px; text-align: right;">THAO TÁC</th>
                   </tr>
                 </thead>
                 <tbody id="subscriptions-table-body">
                   <tr>
-                    <td colspan="6" style="padding: 30px; text-align: center; color: var(--text-muted);">Đang tải danh sách tài khoản...</td>
+                    <td colspan="7" style="padding: 30px; text-align: center; color: var(--text-muted);">Đang tải danh sách gói dịch vụ...</td>
                   </tr>
                 </tbody>
               </table>
+            </div>
+          </div>
+
+          <!-- Modal Thêm / Chỉnh Sửa Gói Dịch Vụ & Ngày Hết Hạn -->
+          <div id="modal-edit-subscription" style="display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); z-index: 9999; align-items: center; justify-content: center; padding: 16px;">
+            <div class="card" style="width: 100%; max-width: 520px; max-height: 92vh; overflow-y: auto; border-radius: 14px; border: 1px solid var(--border-default); background: var(--bg-surface); box-shadow: 0 20px 50px rgba(0,0,0,0.35);">
+              <div style="padding: 18px 22px; border-bottom: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                  <div id="sub-modal-title" style="font-weight: 700; font-size: 1rem;">✏️ Cập Nhật Gói Dịch Vụ &amp; Ngày Gia Hạn</div>
+                  <div id="sub-modal-account-label" style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px; font-family: var(--font-mono);"></div>
+                </div>
+                <button class="btn btn-sm" onclick="closeEditSubscriptionModal()" style="padding: 4px 10px;">✕</button>
+              </div>
+              <div style="padding: 20px 22px; display: flex; flex-direction: column; gap: 13px;">
+                <input type="hidden" id="sub-modal-mode" value="google" />
+                <input type="hidden" id="sub-modal-item-id" />
+
+                <!-- Chỉ hiện khi thêm/sửa dịch vụ ngoài (ChatGPT, Claude, Cursor, ...) -->
+                <div id="sub-modal-external-fields" style="display: none; flex-direction: column; gap: 12px;">
+                  <div>
+                    <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Dịch vụ</label>
+                    <select id="sub-modal-service-select" onchange="onSubServiceSelectChange()" style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;">
+                      <option value="ChatGPT">ChatGPT (OpenAI)</option>
+                      <option value="Claude">Claude (Anthropic)</option>
+                      <option value="Cursor">Cursor IDE</option>
+                      <option value="GitHub Copilot">GitHub Copilot</option>
+                      <option value="Midjourney">Midjourney</option>
+                      <option value="OpenRouter">OpenRouter</option>
+                      <option value="Google One">Google One / Gemini</option>
+                      <option value="VPS / Hosting">VPS / Hosting</option>
+                      <option value="Domain">Tên miền (Domain)</option>
+                      <option value="__custom__">Dịch vụ khác (tự nhập)...</option>
+                    </select>
+                    <input type="text" id="sub-modal-service-custom" placeholder="Nhập tên dịch vụ (VD: Netflix, Canva, Perplexity...)" style="display: none; width: 100%; margin-top: 8px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                  </div>
+                  <div>
+                    <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Tài khoản / Email</label>
+                    <input type="text" id="sub-modal-account-input" placeholder="VD: user@gmail.com hoặc tên máy chủ..." style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                  </div>
+                </div>
+
+                <div>
+                  <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Gói dịch vụ đang sử dụng</label>
+                  <select id="sub-modal-plan-select" onchange="onSubPlanSelectChange()" style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;">
+                    <option value="Google AI Pro">Google AI Pro</option>
+                    <option value="Google AI Ultra">Google AI Ultra</option>
+                    <option value="ChatGPT Plus">ChatGPT Plus</option>
+                    <option value="ChatGPT Pro">ChatGPT Pro</option>
+                    <option value="ChatGPT Team">ChatGPT Team</option>
+                    <option value="Claude Pro">Claude Pro</option>
+                    <option value="Claude Max">Claude Max</option>
+                    <option value="Cursor Pro">Cursor Pro</option>
+                    <option value="Pro">Pro</option>
+                    <option value="Plus">Plus</option>
+                    <option value="Enterprise">Enterprise</option>
+                    <option value="Free">Free (Miễn phí)</option>
+                    <option value="__custom__">Khác (tự nhập tên gói)...</option>
+                  </select>
+                  <input type="text" id="sub-modal-plan-custom" placeholder="Nhập tên gói dịch vụ..." style="display: none; width: 100%; margin-top: 8px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                </div>
+
+                <div>
+                  <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Ngày hết hạn gói (để nhắc gia hạn)</label>
+                  <input type="date" id="sub-modal-expiry-date" style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                  <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px;">
+                    <button type="button" class="btn btn-sm" onclick="quickSetSubExpiry(30)">+1 tháng</button>
+                    <button type="button" class="btn btn-sm" onclick="quickSetSubExpiry(90)">+3 tháng</button>
+                    <button type="button" class="btn btn-sm" onclick="quickSetSubExpiry(365)">+1 năm</button>
+                    <button type="button" class="btn btn-sm" onclick="quickSetSubExpiry(0)">Không hết hạn</button>
+                  </div>
+                </div>
+
+                <div id="sub-modal-extra-fields" style="display: none; flex-direction: column; gap: 12px;">
+                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                    <div>
+                      <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Chi phí gia hạn (VNĐ, tùy chọn)</label>
+                      <input type="number" id="sub-modal-price-input" placeholder="VD: 500000" min="0" style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                    </div>
+                    <div>
+                      <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Link gia hạn (tùy chọn)</label>
+                      <input type="url" id="sub-modal-url-input" placeholder="https://chatgpt.com/..." style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                    </div>
+                  </div>
+                  <div>
+                    <label style="display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px;">Ghi chú (tùy chọn)</label>
+                    <input type="text" id="sub-modal-notes-input" placeholder="VD: Thẻ Visa đuôi 1234, gia hạn tự động..." style="width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-subtle); color: var(--text-primary); font-size: 0.88rem;" />
+                  </div>
+                </div>
+              </div>
+              <div style="padding: 14px 22px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; gap: 8px;">
+                <button class="btn btn-sm" onclick="closeEditSubscriptionModal()">Hủy</button>
+                <button class="btn btn-primary btn-sm" onclick="submitEditSubscriptionModal()">💾 Lưu Thay Đổi</button>
+              </div>
             </div>
           </div>
         </section>
@@ -1050,17 +1211,17 @@
         <!-- PANE 6: INTEGRATION & ANTIGRAVITY DIRECT LINK                -->
         <!-- ============================================================ -->
         <section class="view-pane" id="pane-integration" role="tabpanel">
-          <div class="mitm-banner">
+          <div class="mitm-banner mitm-banner--native" id="mitm-banner-root">
             <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 12px;">
               <div class="card-title-group">
                 <div class="card-title" style="flex-wrap: wrap; gap: 8px;">
                   <span>Antigravity IDE Direct Link (Zero-Translation Fast-Pipe)</span>
-                  <span class="badge badge-neutral" id="mitm-status-badge">CHƯA BẬT</span>
+                  <span class="badge badge-neutral" id="mitm-status-badge">MẶC ĐỊNH · ANTIGRAVITY GỐC</span>
                   <span class="badge badge-info" id="mitm-port-badge" style="display: none;">Port 8443</span>
                   <span class="badge badge-primary" id="mitm-active-model-badge">Đang chạy Model: Theo IDE</span>
                 </div>
-                <p class="card-desc">
-                  Chuyển tiếp trực tiếp luồng chat gốc của Antigravity IDE qua Switch Google với độ trễ &lt; 5ms (In-Memory DNS Cache) và giữ nguyên Native Headers.
+                <p class="card-desc" id="mitm-mode-desc">
+                  Khi tắt, Antigravity IDE hoạt động nguyên bản 100% (kết nối thẳng tới Google, không bị tiêm CA/hosts/Keychain). Chỉ khi bật Direct Link mới chuyển tiếp luồng chat qua Switch Google.
                 </p>
               </div>
               <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -1092,6 +1253,8 @@
                 <button class="btn btn-primary" id="btn-toggle-mitm" onclick="toggleMitmDirectLink()">Kích Hoạt Direct Link</button>
               </div>
             </div>
+
+            <div id="mitm-stale-redirect-alert" class="mitm-stale-alert" style="display: none;"></div>
 
             <div class="mitm-commands">
               <div class="command-row" id="win-oneclick-row" style="display: none; background: rgba(37, 99, 235, 0.08); border-left: 3px solid var(--primary);">
@@ -1217,7 +1380,7 @@ coding-agent --model gemini-3-flash</pre>
                   <p class="card-desc">Quản lý tiến trình chạy ngầm, cập nhật CI/CD và phục hồi cổng tự động.</p>
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
-                  <span class="badge badge-neutral" id="sys-current-version">v1.3.7</span>
+                  <span class="badge badge-neutral" id="sys-current-version">v1.3.8</span>
                   <span class="badge badge-neutral" id="sys-ci-status">Local Build</span>
                 </div>
               </div>
@@ -1479,13 +1642,24 @@ coding-agent --model gemini-3-flash</pre>
         Tài khoản đang bị giới hạn CloudCode/Antigravity API. Gemini Web Mode kết nối trực tiếp tới <code>gemini.google.com</code> để tiếp tục phục vụ bình thường.
       </div>
 
-      <div class="option-panel">
+      <div class="option-panel" id="web-capture-option-panel">
         <div class="option-panel-title">Cách 1: Tự động bắt Cookie qua Chrome (1-Click)</div>
-        <div class="option-panel-desc">Mở cửa sổ Chrome để đăng nhập Google, hệ thống sẽ tự thu thập Cookie trong nền.</div>
+        <div class="option-panel-desc">Mở cửa sổ Chrome ở chế độ người dùng thật (không chạy sandbox tự động) để đăng nhập Google, hệ thống sẽ tự thu thập Cookie trong nền.</div>
+        <div id="web-capture-stale-warning" style="display: none; background: var(--status-err-soft); border: 1px solid var(--status-err-border); border-radius: var(--radius-md); padding: 10px 12px; margin-bottom: 10px; font-size: 0.78rem; color: var(--status-err);">
+          <div style="font-weight: 700; margin-bottom: 6px;">⚠️ Phát hiện tiến trình đăng nhập cũ đang bị treo hoặc Google chặn trình duyệt điều khiển từ xa</div>
+          <div style="margin-bottom: 8px; color: var(--text-secondary);">Hãy dọn sạch tiến trình cũ để thử lại, hoặc chuyển nhanh sang Cách 2 (dán Cookie từ Chrome thường):</div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-danger" style="flex: 1; min-width: 180px; min-height: 34px;" onclick="forceRestartAutoWebCapture()">🧹 Dọn Dẹp Tiến Trình Cũ &amp; Mở Lại Chrome</button>
+            <button class="btn" id="btn-fallback-manual-cookie" style="min-height: 34px;" onclick="focusManualWebCookie()">📋 Chuyển Sang Cách 2</button>
+          </div>
+        </div>
         <button class="btn btn-primary" id="btn-start-auto-web" style="width: 100%;" onclick="startAutoWebCapture()">Mở Chrome &amp; Tự Động Bắt Cookie</button>
-        <div id="auto-web-progress" style="display: none; align-items: center; gap: 8px; font-size: 0.76rem; color: var(--brand-text);">
-          <span class="ether-led led-live" style="position: static;"></span>
-          <span id="auto-web-status-text">Đang mở Chrome...</span>
+        <div id="auto-web-progress" style="display: none; flex-direction: column; align-items: flex-start; gap: 8px; font-size: 0.76rem; color: var(--brand-text);">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="ether-led led-live" style="position: static;"></span>
+            <span id="auto-web-status-text">Đang mở Chrome...</span>
+          </div>
+          <button class="btn btn-sm" style="align-self: flex-end; min-height: 28px; padding: 2px 10px; font-size: 0.72rem;" onclick="cancelActiveWebCapture()">Hủy Phiên Này</button>
         </div>
       </div>
 
@@ -1521,11 +1695,18 @@ coding-agent --model gemini-3-flash</pre>
         <div class="field-group">
           <label class="field-label" for="edit-combo-strategy">Chiến lược</label>
           <select id="edit-combo-strategy" class="input-control">
-            <option value="fallback">Fallback (Tuần tự khi lỗi)</option>
-            <option value="round-robin">Round-Robin (Luân phiên)</option>
+            <option value="fallback">Dự Phòng (Tuần tự khi lỗi)</option>
+            <option value="round-robin">Xoay Vòng (Luân phiên)</option>
             <option value="smart-routing">🧠 Smart-Routing (Tự động theo độ phức tạp logic/code)</option>
           </select>
         </div>
+      </div>
+
+      <div class="field-group" style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(16, 185, 129, 0.22);">
+        <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 0.82rem; font-weight: 600; cursor: pointer;">
+          <input type="checkbox" id="edit-combo-sticky-pinning" checked />
+          <span>📌 Ghim Model theo phiên (Sticky KV-Cache, không nhảy model giữa chuỗi tool)</span>
+        </label>
       </div>
 
       <div class="field-group">

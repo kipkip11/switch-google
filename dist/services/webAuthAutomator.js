@@ -1,45 +1,22 @@
 "use strict";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || (function () {
-    var ownKeys = function(o) {
-        ownKeys = Object.getOwnPropertyNames || function (o) {
-            var ar = [];
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
-            return ar;
-        };
-        return ownKeys(o);
-    };
-    return function (mod) {
-        if (mod && mod.__esModule) return mod;
-        var result = {};
-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
-        __setModuleDefault(result, mod);
-        return result;
-    };
-})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.findChromiumExecutable = findChromiumExecutable;
+exports.getIsolatedAuthProfileDir = getIsolatedAuthProfileDir;
+exports.evaluateCapturedEmailMatch = evaluateCapturedEmailMatch;
+exports.buildChromeLaunchArgs = buildChromeLaunchArgs;
 exports.connectCdp = connectCdp;
 exports.getFreePort = getFreePort;
 exports.isCdpAlive = isCdpAlive;
+exports.__setActiveCaptureSessionForTesting = __setActiveCaptureSessionForTesting;
+exports.shouldCleanupProfileDirInFinally = shouldCleanupProfileDirInFinally;
+exports.getActiveWebCaptureStatus = getActiveWebCaptureStatus;
+exports.ensureOwnedDirectoryHierarchy = ensureOwnedDirectoryHierarchy;
+exports.cleanupOrphanAuthChrome = cleanupOrphanAuthChrome;
+exports.cleanupAllOrphanAuthProfiles = cleanupAllOrphanAuthProfiles;
+exports.cancelActiveWebCapture = cancelActiveWebCapture;
 exports.autoCaptureGeminiWebSession = autoCaptureGeminiWebSession;
 const http_1 = __importDefault(require("http"));
 const net_1 = __importDefault(require("net"));
@@ -83,8 +60,11 @@ function findChromiumExecutable() {
         : ['google-chrome-stable', 'google-chrome', 'chromium-browser', 'chromium', 'microsoft-edge-stable', 'microsoft-edge', 'brave-browser'];
     for (const bin of binNames) {
         try {
-            const lookupCmd = platform === 'win32' ? `where ${bin}` : `which ${bin}`;
-            const foundPath = (0, child_process_1.execSync)(lookupCmd, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().split(/\r?\n/)[0];
+            const lookupBin = platform === 'win32' ? 'where' : 'which';
+            const foundPath = (0, child_process_1.execFileSync)(lookupBin, [bin], { stdio: ['ignore', 'pipe', 'ignore'] })
+                .toString()
+                .trim()
+                .split(/\r?\n/)[0];
             if (foundPath && fs_1.default.existsSync(foundPath)) {
                 return foundPath;
             }
@@ -92,6 +72,56 @@ function findChromiumExecutable() {
         catch (_) { }
     }
     return null;
+}
+/**
+ * Tạo đường dẫn profile Chrome bền vững cô lập theo từng email mục tiêu (MAC-24):
+ * ~/.switch-google/chrome_auth_profiles/<sha256(email).slice(0,12)> hoặc 'default'.
+ * Giữ được trust score cho từng tài khoản mà tuyệt đối không rò rỉ/nhiễm chéo Cookie giữa tài khoản A và B.
+ */
+function getIsolatedAuthProfileDir(targetEmail, baseHomeDir) {
+    const home = baseHomeDir || os_1.default.homedir();
+    const profilesRoot = path_1.default.join(home, '.switch-google', 'chrome_auth_profiles');
+    const normalizedEmail = (targetEmail || '').trim().toLowerCase();
+    const bucket = normalizedEmail
+        ? crypto_1.default.createHash('sha256').update(normalizedEmail).digest('hex').slice(0, 12)
+        : 'default';
+    return path_1.default.join(profilesRoot, bucket);
+}
+/**
+ * Kiểm tra khớp email trích xuất từ phiên trình duyệt với email mục tiêu (MAC-24).
+ * Chống ghi nhầm cookie tài khoản A cho profile tài khoản B.
+ */
+function evaluateCapturedEmailMatch(detectedEmail, targetEmail) {
+    const normTarget = (targetEmail || '').trim().toLowerCase();
+    const normDetected = (detectedEmail || '').trim().toLowerCase();
+    if (normTarget && normTarget.includes('@') && normDetected && normDetected.includes('@')) {
+        if (normDetected !== normTarget) {
+            return { matched: false, reason: 'email_mismatch' };
+        }
+    }
+    return { matched: true };
+}
+/**
+ * Dựng danh sách cờ khởi chạy Chrome sạch chuẩn người dùng thật (MAC-25).
+ * Không chứa bất kỳ cờ automation/ChromeDriver giả nào trên macOS/Windows.
+ */
+function buildChromeLaunchArgs(profileDir, startUrl, options) {
+    const platform = options?.platform || process.platform;
+    const args = [
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profileDir}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-blink-features=AutomationControlled',
+        '--window-position=120,80',
+        '--window-size=1100,800',
+        startUrl
+    ];
+    // Chỉ thêm --no-sandbox khi thật sự chạy trong Docker/root Linux không hạ được quyền
+    if (platform === 'linux' && options?.isRootWithoutDrop) {
+        args.push('--no-sandbox', '--disable-dev-shm-usage');
+    }
+    return args;
 }
 /**
  * Tạo kết nối CDP an toàn tương thích mọi phiên bản Node.js (Node 20, 22, 24+)
@@ -278,33 +308,289 @@ async function isCdpAlive(port) {
         });
     });
 }
+let activeCaptureSession = null;
+/**
+ * Helper test-only (hermetic) để kiểm chứng trạng thái session & Race Guard trong unit tests
+ */
+function __setActiveCaptureSessionForTesting(session) {
+    activeCaptureSession = session;
+}
+/**
+ * Helper kiểm tra Race Condition Guard cho khối finally (MAC-26):
+ * Chỉ cho phép dọn orphan profileDir nếu phiên hiện tại vẫn là chủ sở hữu hoặc không còn phiên nào bám vào cùng profileDir.
+ */
+function shouldCleanupProfileDirInFinally(currentSessionId, profileDir, activeSession = activeCaptureSession) {
+    if (!activeSession)
+        return true;
+    if (activeSession.id === currentSessionId)
+        return true;
+    return activeSession.profileDir !== profileDir;
+}
+/**
+ * Kiểm tra có tiến trình bắt Cookie nào đang chạy không
+ */
+function getActiveWebCaptureStatus() {
+    if (!activeCaptureSession) {
+        return { active: false };
+    }
+    return {
+        active: true,
+        targetEmail: activeCaptureSession.targetEmail,
+        profileDir: activeCaptureSession.profileDir,
+        startedAt: activeCaptureSession.startedAt,
+        elapsedMs: Date.now() - activeCaptureSession.startedAt
+    };
+}
+/**
+ * Đảm bảo thư mục và các thư mục cha trong phạm vi ~/.switch-google thuộc quyền sở hữu của user desktop
+ * khi daemon chạy dưới quyền root (MAC-24).
+ */
+function ensureOwnedDirectoryHierarchy(targetDir, stopAtRootDir, uid, gid) {
+    fs_1.default.mkdirSync(targetDir, { recursive: true });
+    if (!uid || !gid)
+        return;
+    const resolvedStop = path_1.default.resolve(stopAtRootDir);
+    let cursor = path_1.default.resolve(targetDir);
+    const dirsToCheck = [];
+    while (cursor.startsWith(resolvedStop)) {
+        dirsToCheck.push(cursor);
+        if (cursor === resolvedStop)
+            break;
+        const parent = path_1.default.dirname(cursor);
+        if (parent === cursor)
+            break;
+        cursor = parent;
+    }
+    // Đổi chủ sở hữu từ cha xuống con nếu đang thuộc root (uid === 0)
+    for (const dir of dirsToCheck.reverse()) {
+        try {
+            const st = fs_1.default.statSync(dir);
+            if (st.uid === 0) {
+                fs_1.default.chownSync(dir, uid, gid);
+            }
+        }
+        catch (_) { }
+    }
+}
+/**
+ * Lấy danh sách UID/GID của user desktop thật khi daemon đang chạy bằng root (LaunchDaemon trên macOS/Linux).
+ * Dùng hoàn toàn execFileSync để chống Shell Injection (MAC-25).
+ */
+function resolveDesktopUserExec() {
+    const homedir = os_1.default.homedir();
+    if (process.platform === 'win32') {
+        return { homedir };
+    }
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+    if (currentUid !== 0) {
+        return { homedir };
+    }
+    // Daemon chạy với quyền root (ví dụ LaunchDaemon) -> tìm chủ sở hữu thư mục HOME hoặc console user
+    try {
+        if (process.platform === 'darwin') {
+            const consoleUser = (0, child_process_1.execFileSync)('stat', ['-f', '%Su', '/dev/console'], {
+                stdio: ['ignore', 'pipe', 'ignore']
+            })
+                .toString('utf8')
+                .trim();
+            if (consoleUser && consoleUser !== 'root' && consoleUser !== 'loginwindow') {
+                const uid = parseInt((0, child_process_1.execFileSync)('id', ['-u', consoleUser], { stdio: ['ignore', 'pipe', 'ignore'] })
+                    .toString('utf8')
+                    .trim(), 10);
+                const gid = parseInt((0, child_process_1.execFileSync)('id', ['-g', consoleUser], { stdio: ['ignore', 'pipe', 'ignore'] })
+                    .toString('utf8')
+                    .trim(), 10);
+                const userHome = `/Users/${consoleUser}`;
+                if (!Number.isNaN(uid) && !Number.isNaN(gid)) {
+                    return { uid, gid, username: consoleUser, homedir: fs_1.default.existsSync(userHome) ? userHome : homedir };
+                }
+            }
+        }
+        const stat = fs_1.default.statSync(homedir);
+        if (stat.uid > 0) {
+            return { uid: stat.uid, gid: stat.gid, homedir };
+        }
+    }
+    catch (_) { }
+    return { homedir };
+}
+/**
+ * Dọn sạch các tiến trình Chrome CDP mồ côi đang bám vào profileDir và xóa file lock tạm (MAC-25, MAC-26).
+ * Dùng hoàn toàn execFileSync để chống Shell Injection.
+ */
+function cleanupOrphanAuthChrome(profileDir, options) {
+    const platform = options?.platform || process.platform;
+    let killedProcesses = false;
+    const removedLockFiles = [];
+    try {
+        if (platform === 'darwin' || platform === 'linux') {
+            const pattern = `--user-data-dir=${profileDir}`;
+            if (options?.pkillRunner) {
+                options.pkillRunner(pattern);
+                killedProcesses = true;
+            }
+            else {
+                (0, child_process_1.execFileSync)('pkill', ['-f', pattern], { stdio: 'ignore' });
+                killedProcesses = true;
+            }
+        }
+    }
+    catch (_) {
+        // pkill trả về exit code 1 nếu không có tiến trình khớp — hoàn toàn bình thường
+    }
+    try {
+        const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort'];
+        for (const f of lockFiles) {
+            const p = path_1.default.join(profileDir, f);
+            if (fs_1.default.existsSync(p)) {
+                try {
+                    fs_1.default.unlinkSync(p);
+                    removedLockFiles.push(f);
+                }
+                catch (_) { }
+            }
+        }
+    }
+    catch (_) { }
+    return { killedProcesses, removedLockFiles };
+}
+/**
+ * Quét dọn tất cả các thư mục chrome_auth_profile* mồ côi (kể cả legacy chrome_auth_profile và chrome_auth_profiles/*)
+ */
+function cleanupAllOrphanAuthProfiles(baseHomeDir, options) {
+    const home = baseHomeDir || resolveDesktopUserExec().homedir;
+    const cleanedDirs = [];
+    const legacyDir = path_1.default.join(home, '.switch-google', 'chrome_auth_profile');
+    const profilesRoot = path_1.default.join(home, '.switch-google', 'chrome_auth_profiles');
+    if (fs_1.default.existsSync(legacyDir)) {
+        cleanupOrphanAuthChrome(legacyDir, options);
+        cleanedDirs.push(legacyDir);
+    }
+    if (fs_1.default.existsSync(profilesRoot)) {
+        try {
+            const entries = fs_1.default.readdirSync(profilesRoot, { withFileTypes: true });
+            for (const entry of entries) {
+                if (!entry.isDirectory())
+                    continue;
+                const fullDir = path_1.default.join(profilesRoot, entry.name);
+                cleanupOrphanAuthChrome(fullDir, options);
+                cleanedDirs.push(fullDir);
+            }
+        }
+        catch (_) { }
+    }
+    return cleanedDirs;
+}
+/**
+ * Buộc dừng và dọn dẹp tiến trình bắt Cookie hiện tại (hoặc quét dọn Chrome mồ côi nếu không còn session trong RAM)
+ * Đáp ứng BUG-01 & MAC-26.
+ */
+function cancelActiveWebCapture(reason = 'Đã hủy phiên đăng nhập cũ để khởi chạy phiên mới.', options) {
+    const session = activeCaptureSession;
+    if (!session) {
+        // Ngay cả khi activeCaptureSession === null, vẫn quét dọn các Chrome/lock mồ côi an toàn
+        const cleaned = cleanupAllOrphanAuthProfiles(options?.baseHomeDir, {
+            platform: options?.platform,
+            pkillRunner: options?.pkillRunner
+        });
+        return cleaned.length > 0;
+    }
+    session.aborted = true;
+    session.abortReason = reason;
+    try {
+        if (session.cdpClient) {
+            // Gửi Browser.close không block trước khi đóng kết nối CDP để đóng sạch cửa sổ Chrome con dưới UID 501
+            try {
+                void Promise.resolve(session.cdpClient.send('Browser.close')).catch(() => { });
+            }
+            catch (_) { }
+            session.cdpClient.close();
+        }
+    }
+    catch (_) { }
+    try {
+        const proc = session.browserProcess;
+        if (proc && !proc.killed) {
+            if ((options?.platform || process.platform) === 'win32' && proc.pid) {
+                try {
+                    (0, child_process_1.execFileSync)('taskkill', ['/F', '/T', '/PID', String(proc.pid)], {
+                        windowsHide: true,
+                        stdio: 'ignore'
+                    });
+                }
+                catch (_) { }
+            }
+            else if (proc.pid) {
+                try {
+                    process.kill(-proc.pid, 'SIGTERM');
+                }
+                catch (_) {
+                    try {
+                        proc.kill('SIGTERM');
+                    }
+                    catch (_) { }
+                }
+            }
+            else {
+                proc.kill('SIGTERM');
+            }
+        }
+    }
+    catch (_) { }
+    // BUG-01: Dọn sạch tiến trình Chrome con chạy dưới UID user desktop và file lock của đúng profileDir
+    if (session.profileDir) {
+        cleanupOrphanAuthChrome(session.profileDir, {
+            platform: options?.platform,
+            pkillRunner: options?.pkillRunner
+        });
+    }
+    if (activeCaptureSession && activeCaptureSession.id === session.id) {
+        activeCaptureSession = null;
+    }
+    return true;
+}
 /**
  * Đăng nhập tự động vào Gemini Web qua Chrome CDP:
- * 1. Khởi chạy Chrome với isolate data-dir và mở cổng CDP
+ * 1. Khởi chạy Chrome dưới đúng user desktop (KHÔNG dùng --no-sandbox / --disable-gpu / automation flags)
+ *    với profile bền vững ~/.switch-google/chrome_auth_profile để vượt qua Google anti-automation check
  * 2. Mở sẵn trang gemini.google.com để người dùng đăng nhập bằng Google
  * 3. Tự động lắng nghe Cookie `__Secure-1PSID` và `__Secure-1PSIDTS`
  * 4. Tự động lấy email và xác thực SNlM0e token
- * 5. Tự đóng browser và trả về WebAuthResult
+ * 5. Tự đóng browser an toàn (giữ lại profile bền vững) và trả về WebAuthResult
  */
-async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
+async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail, options) {
     const chromePath = findChromiumExecutable();
     if (!chromePath) {
         throw new Error('Không tìm thấy Google Chrome hoặc trình duyệt Chromium trên máy để tự động đăng nhập.');
     }
-    // Sử dụng thư mục tạm riêng biệt, đảm bảo môi trường Chromium hoàn toàn độc lập.
-    // Trên Linux/Ubuntu, nếu dùng Snap chromium hoặc container, lưu trong $HOME/.config/switch-google/cdp_temp
-    // để tránh bị AppArmor/Snap chặn truy cập /tmp
-    let baseTmpDir = os_1.default.tmpdir();
-    if (os_1.default.platform() === 'linux') {
-        const snapHomeDir = path_1.default.join(os_1.default.homedir(), '.config', 'switch-google', 'cdp_temp');
-        try {
-            fs_1.default.mkdirSync(snapHomeDir, { recursive: true });
-            baseTmpDir = snapHomeDir;
+    // Nếu đang có phiên cũ bị kẹt hoặc user yêu cầu forceRestart, dọn sạch phiên cũ trước khi mở mới
+    if (activeCaptureSession) {
+        const elapsed = Date.now() - activeCaptureSession.startedAt;
+        const isStale = elapsed > 185000 || !activeCaptureSession.browserProcess || activeCaptureSession.browserProcess.killed;
+        if (options?.forceRestart || isStale) {
+            cancelActiveWebCapture('Phiên đăng nhập trước đã được dọn dẹp để mở phiên mới.');
+            await new Promise((r) => setTimeout(r, 350));
         }
-        catch (_) { }
+        else {
+            throw new Error('Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc bấm "Hủy & Mở Lại".');
+        }
     }
-    const tempProfileDir = path_1.default.join(baseTmpDir, `switch_google_cdp_${Date.now()}`);
-    fs_1.default.mkdirSync(tempProfileDir, { recursive: true });
+    const desktopUser = resolveDesktopUserExec();
+    const switchGoogleRoot = path_1.default.join(desktopUser.homedir, '.switch-google');
+    const profileDir = getIsolatedAuthProfileDir(targetEmail, desktopUser.homedir);
+    ensureOwnedDirectoryHierarchy(profileDir, switchGoogleRoot, desktopUser.uid, desktopUser.gid);
+    // Dọn Chrome CDP mồ côi nếu còn sót từ lần crash trước
+    cleanupOrphanAuthChrome(profileDir);
+    const session = {
+        id: `webcap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        targetEmail,
+        profileDir,
+        startedAt: Date.now(),
+        browserProcess: null,
+        cdpClient: null,
+        aborted: false
+    };
+    activeCaptureSession = session;
     let browserProcess = null;
     let cdpClient = null;
     let cdpPort = 0;
@@ -312,43 +598,86 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
         const startUrl = targetEmail && targetEmail.includes('@')
             ? `https://accounts.google.com/ServiceLogin?Email=${encodeURIComponent(targetEmail)}&continue=https://gemini.google.com/app`
             : 'https://gemini.google.com/app';
-        // Khởi chạy với --remote-debugging-port=0 (chuẩn Puppeteer/Chromium)
-        // Cấp phát cổng động an toàn trực tiếp từ Chromium, tránh triệt để lỗi WSAEADDRINUSE / TIME_WAIT trên Windows
-        const launchArgs = [
-            '--remote-debugging-port=0',
-            `--user-data-dir=${tempProfileDir}`,
-            '--no-first-run',
-            '--no-default-browser-check',
-            '--disable-dev-shm-usage',
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-gpu',
-            '--disable-background-networking',
-            '--disable-features=Translate,OptimizationHints',
-            '--window-position=120,80',
-            '--window-size=1100,800',
-            startUrl
-        ];
-        let spawnError = null;
-        browserProcess = (0, child_process_1.spawn)(chromePath, launchArgs, {
-            detached: false,
-            stdio: 'ignore'
+        // CHỐNG CHẶN "Trình duyệt hoặc ứng dụng này có thể không an toàn" của Google (MAC-25):
+        // - KHÔNG truyền --no-sandbox, --disable-setuid-sandbox, --disable-gpu, --exclude-switches=enable-automation, --disable-infobars
+        // - Chỉ bật --disable-blink-features=AutomationControlled để navigator.webdriver = false
+        // - Dùng profile cô lập theo từng email có quyền user desktop thật (không chạy Chrome bằng root)
+        const runningAsRootWithoutDrop = process.platform === 'linux' &&
+            typeof process.getuid === 'function' &&
+            process.getuid() === 0 &&
+            !desktopUser.uid;
+        const launchArgs = buildChromeLaunchArgs(profileDir, startUrl, {
+            platform: process.platform,
+            isRootWithoutDrop: runningAsRootWithoutDrop
         });
+        let spawnError = null;
+        const isDarwinRoot = process.platform === 'darwin' &&
+            typeof process.getuid === 'function' &&
+            process.getuid() === 0 &&
+            desktopUser.uid &&
+            desktopUser.username;
+        if (isDarwinRoot) {
+            // Trên macOS khi daemon chạy dưới LaunchDaemon (root), dùng `launchctl asuser <uid> sudo -n -H -u <user>`
+            // để mở Chrome trong đúng Aqua GUI session của user (non-interactive, đúng HOME, không cần --no-sandbox)
+            browserProcess = (0, child_process_1.spawn)('launchctl', ['asuser', String(desktopUser.uid), 'sudo', '-n', '-H', '-u', desktopUser.username, chromePath, ...launchArgs], {
+                detached: true,
+                stdio: 'ignore',
+                env: {
+                    ...process.env,
+                    HOME: desktopUser.homedir,
+                    USER: desktopUser.username
+                }
+            });
+        }
+        else {
+            const spawnOpts = {
+                detached: process.platform !== 'win32',
+                stdio: 'ignore',
+                env: {
+                    ...process.env,
+                    HOME: desktopUser.homedir
+                }
+            };
+            if (desktopUser.uid && desktopUser.gid) {
+                spawnOpts.uid = desktopUser.uid;
+                spawnOpts.gid = desktopUser.gid;
+            }
+            browserProcess = (0, child_process_1.spawn)(chromePath, launchArgs, spawnOpts);
+        }
+        session.browserProcess = browserProcess;
         browserProcess.on('error', (err) => {
             spawnError = err;
         });
         if (os_1.default.platform() === 'darwin') {
             try {
-                const { exec } = await Promise.resolve().then(() => __importStar(require('child_process')));
-                exec('osascript -e \'tell application "Google Chrome" to activate\'');
+                if (isDarwinRoot) {
+                    (0, child_process_1.execFile)('launchctl', [
+                        'asuser',
+                        String(desktopUser.uid),
+                        'sudo',
+                        '-n',
+                        '-H',
+                        '-u',
+                        desktopUser.username,
+                        'osascript',
+                        '-e',
+                        'tell application "Google Chrome" to activate'
+                    ], () => { });
+                }
+                else {
+                    (0, child_process_1.execFile)('osascript', ['-e', 'tell application "Google Chrome" to activate'], () => { });
+                }
             }
             catch (_) { }
         }
         // Chờ CDP server sẵn sàng: Đọc trực tiếp cổng và wsUrl từ file DevToolsActivePort được Chromium tạo tự động
         let wsUrl = null;
-        const activePortFile = path_1.default.join(tempProfileDir, 'DevToolsActivePort');
+        const activePortFile = path_1.default.join(profileDir, 'DevToolsActivePort');
         const startWait = Date.now();
-        while (Date.now() - startWait < 15000) {
+        while (Date.now() - startWait < 18000) {
+            if (session.aborted) {
+                throw new Error(session.abortReason || 'Phiên đăng nhập đã bị hủy.');
+            }
             if (spawnError) {
                 throw new Error(`Không thể khởi động trình duyệt: ${spawnError?.message || spawnError}`);
             }
@@ -402,6 +731,7 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
         }
         // Kết nối WebSocket CDP qua wrapper tương thích đa phiên bản
         cdpClient = await connectCdp(wsUrl);
+        session.cdpClient = cdpClient;
         // Bật Network & Storage nếu hỗ trợ
         try {
             await cdpClient.send('Storage.enable');
@@ -415,9 +745,52 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
         const startTime = Date.now();
         let detectedCookies = {};
         let detectedEmail = '';
+        // Ẩn navigator.webdriver trên mọi target/document mới để Google Accounts không nhận diện là trình duyệt tự động
+        try {
+            const initialTargets = await new Promise((resTargets) => {
+                const req = http_1.default.get(`http://127.0.0.1:${cdpPort}/json/list`, (res) => {
+                    let data = '';
+                    res.on('data', (d) => (data += d));
+                    res.on('end', () => {
+                        try {
+                            resTargets(JSON.parse(data));
+                        }
+                        catch (_) {
+                            resTargets([]);
+                        }
+                    });
+                });
+                req.on('error', () => resTargets([]));
+                req.setTimeout(800, () => req.destroy());
+            });
+            for (const t of initialTargets) {
+                if (t.type === 'page' && t.webSocketDebuggerUrl) {
+                    let initCdp = null;
+                    try {
+                        initCdp = await connectCdp(t.webSocketDebuggerUrl);
+                        await initCdp.send('Page.addScriptToEvaluateOnNewDocument', {
+                            source: `Object.defineProperty(navigator, 'webdriver', { get: () => undefined });`
+                        });
+                    }
+                    catch (_) {
+                    }
+                    finally {
+                        if (initCdp)
+                            try {
+                                initCdp.close();
+                            }
+                            catch (_) { }
+                    }
+                }
+            }
+        }
+        catch (_) { }
         while (Date.now() - startTime < timeoutMs) {
+            if (session.aborted) {
+                throw new Error(session.abortReason || 'Phiên đăng nhập đã bị hủy.');
+            }
             // 1. Kiểm tra tiến trình browser còn sống không
-            // Trên Windows, launcher process thường tự exit với code 0 nhưng Chrome vẫn chạy ngầm qua CDP port.
+            // Trên Windows/macOS, launcher process (launchctl) thường tự exit với code 0 nhưng Chrome vẫn chạy ngầm qua CDP port.
             // Chỉ coi là đã đóng nếu không còn kết nối được tới CDP port.
             if (browserProcess.killed) {
                 throw new Error('Người dùng đã đóng cửa sổ trình duyệt trước khi hoàn tất đăng nhập.');
@@ -609,6 +982,14 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
                         }
                         catch (_) { }
                     }
+                    // MAC-24: Chống nhiễm chéo Cookie giữa tài khoản A và B
+                    const emailMatchCheck = evaluateCapturedEmailMatch(detectedEmail, targetEmail);
+                    if (!emailMatchCheck.matched) {
+                        // Email đang đăng nhập trong cửa sổ Chrome khác targetEmail -> không vội chốt nhầm, chờ user chuyển đúng tài khoản
+                        detectedEmail = '';
+                        await new Promise((r) => setTimeout(r, 1000));
+                        continue;
+                    }
                     if (!detectedEmail && targetEmail) {
                         detectedEmail = targetEmail;
                     }
@@ -624,26 +1005,41 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
             }
             await new Promise((r) => setTimeout(r, 1000));
         }
-        throw new Error('Hết thời gian chờ đăng nhập Google Gemini (3 phút). Vui lòng thử lại.');
+        throw new Error('Hết thời gian chờ đăng nhập Google Gemini (3 phút). Nếu Google báo "Trình duyệt có thể không an toàn", hãy dùng Cách 2 (Dán Cookie từ Chrome thường).');
     }
     finally {
-        // Dọn dẹp an toàn
+        const canCleanupProfileDir = shouldCleanupProfileDirInFinally(session.id, profileDir);
+        // Giải phóng lock phiên hiện tại trước tiên để các lần gọi kế tiếp không bao giờ bị kẹt 409
+        if (activeCaptureSession && activeCaptureSession.id === session.id) {
+            activeCaptureSession = null;
+        }
+        // Dọn dẹp kết nối CDP và đóng Chrome an toàn (GIỮ LẠI profileDir bền vững để duy trì trust score)
         try {
-            if (cdpClient)
+            if (cdpClient) {
+                try {
+                    await Promise.race([
+                        cdpClient.send('Browser.close'),
+                        new Promise((r) => setTimeout(r, 800))
+                    ]);
+                }
+                catch (_) { }
                 cdpClient.close();
+            }
         }
         catch (_) { }
         try {
             if (browserProcess && !browserProcess.killed) {
                 if (process.platform === 'win32' && browserProcess.pid) {
                     try {
-                        (0, child_process_1.execSync)(`taskkill /F /T /PID ${browserProcess.pid}`, { windowsHide: true, stdio: 'ignore' });
+                        (0, child_process_1.execFileSync)('taskkill', ['/F', '/T', '/PID', String(browserProcess.pid)], {
+                            windowsHide: true,
+                            stdio: 'ignore'
+                        });
                     }
                     catch (_) { }
                 }
                 else if (browserProcess.pid) {
                     try {
-                        // Kill process tree trên Unix/Linux/macOS nếu process còn sót
                         process.kill(-browserProcess.pid, 'SIGTERM');
                     }
                     catch (_) {
@@ -659,17 +1055,9 @@ async function autoCaptureGeminiWebSession(timeoutMs = 180000, targetEmail) {
             }
         }
         catch (_) { }
-        const cleanupTempDir = () => {
-            try {
-                if (fs_1.default.existsSync(tempProfileDir)) {
-                    fs_1.default.rmSync(tempProfileDir, { recursive: true, force: true });
-                }
-            }
-            catch (_) { }
-        };
-        cleanupTempDir();
-        if (process.platform === 'win32') {
-            setTimeout(cleanupTempDir, 1500).unref();
+        // MAC-26 Race Guard: Chỉ dọn tiến trình bám vào profileDir nếu chưa có phiên mới chạy trên cùng profileDir
+        if (canCleanupProfileDir) {
+            cleanupOrphanAuthChrome(profileDir);
         }
     }
 }

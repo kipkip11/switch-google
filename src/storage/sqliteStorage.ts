@@ -20,6 +20,23 @@ export interface RotationConfig {
   requestsPerTurn: number;
   tokensPerTurn: number;
   strategy: 'round-robin' | 'least-traffic' | 'fallback' | 'fixed';
+  safeGuardEnabled?: boolean;
+  maxRpmPerAccount?: number;
+  minPacingSeconds?: number;
+  maxConcurrentPerAccount?: number;
+}
+
+export interface ServiceSubscription {
+  id: string;
+  serviceName: string;
+  accountLabel: string;
+  planTier: string;
+  planExpiresAt?: string;
+  priceVnd?: number;
+  manageUrl?: string;
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /**
@@ -108,7 +125,11 @@ class FallbackSqliteDb {
             tokens_json: args[5],
             created_at: args[6],
             updated_at: args[7],
-            is_blocked_antigravity: args[8] !== undefined ? args[8] : 0
+            is_blocked_antigravity: args[8] !== undefined ? args[8] : 0,
+            plan_tier: args[9] !== undefined ? args[9] : null,
+            plan_expires_at: args[10] !== undefined ? args[10] : null,
+            banned_until: args[11] !== undefined ? args[11] : null,
+            device_profile_json: args[12] !== undefined ? args[12] : null
           };
           this.persist();
           return { changes: 1 };
@@ -169,7 +190,9 @@ class FallbackSqliteDb {
             models_json: args[3],
             active_model: args[4] || null,
             is_active: args[5] ? 1 : 0,
-            created_at: args[6] || Date.now()
+            strict_official_only: args[6] ? 1 : 0,
+            sticky_pinning: args[7] === undefined ? 1 : (args[7] ? 1 : 0),
+            created_at: args[8] || Date.now()
           };
           this.persist();
           return { changes: 1 };
@@ -475,6 +498,7 @@ export class SqliteStorage {
         cookies TEXT,
         is_blocked_antigravity INTEGER DEFAULT 0,
         tokens_json TEXT,
+        device_profile_json TEXT,
         created_at INTEGER,
         updated_at INTEGER
       );
@@ -500,6 +524,8 @@ export class SqliteStorage {
         models_json TEXT,
         active_model TEXT,
         is_active INTEGER DEFAULT 0,
+        strict_official_only INTEGER DEFAULT 0,
+        sticky_pinning INTEGER DEFAULT 1,
         created_at INTEGER
       );
     `);
@@ -508,6 +534,12 @@ export class SqliteStorage {
     } catch (_) {}
     try {
       this.db.exec(`ALTER TABLE model_combos ADD COLUMN is_active INTEGER DEFAULT 0;`);
+    } catch (_) {}
+    try {
+      this.db.exec(`ALTER TABLE model_combos ADD COLUMN strict_official_only INTEGER DEFAULT 0;`);
+    } catch (_) {}
+    try {
+      this.db.exec(`ALTER TABLE model_combos ADD COLUMN sticky_pinning INTEGER DEFAULT 1;`);
     } catch (_) {}
 
     // Tạo bảng settings
@@ -659,10 +691,18 @@ export class SqliteStorage {
     const reqStr = this.getSetting('rotation_requests_per_turn', '1');
     const tokStr = this.getSetting('rotation_tokens_per_turn', '50000');
     const strat = this.getSetting('rotation_strategy', 'round-robin') as any;
+    const safeGuardStr = this.getSetting('rotation_safeguard_enabled', 'true');
+    const maxRpmStr = this.getSetting('rotation_max_rpm_per_account', '12');
+    const minPacingStr = this.getSetting('rotation_min_pacing_seconds', '3');
+    const maxConcStr = this.getSetting('rotation_max_concurrent_per_account', '1');
     return {
       requestsPerTurn: Math.max(1, parseInt(reqStr, 10) || 1),
       tokensPerTurn: Math.max(1000, parseInt(tokStr, 10) || 50000),
-      strategy: ['round-robin', 'least-traffic', 'fallback', 'fixed'].includes(strat) ? strat : 'round-robin'
+      strategy: ['round-robin', 'least-traffic', 'fallback', 'fixed'].includes(strat) ? strat : 'round-robin',
+      safeGuardEnabled: safeGuardStr !== 'false',
+      maxRpmPerAccount: Math.max(1, parseInt(maxRpmStr, 10) || 12),
+      minPacingSeconds: Math.max(0, parseInt(minPacingStr, 10) || 0),
+      maxConcurrentPerAccount: Math.max(1, parseInt(maxConcStr, 10) || 1)
     };
   }
 
@@ -676,6 +716,18 @@ export class SqliteStorage {
     if (config.strategy !== undefined) {
       this.setSetting('rotation_strategy', config.strategy);
     }
+    if (config.safeGuardEnabled !== undefined) {
+      this.setSetting('rotation_safeguard_enabled', config.safeGuardEnabled ? 'true' : 'false');
+    }
+    if (config.maxRpmPerAccount !== undefined) {
+      this.setSetting('rotation_max_rpm_per_account', String(Math.max(1, Math.min(120, Number(config.maxRpmPerAccount) || 12))));
+    }
+    if (config.minPacingSeconds !== undefined) {
+      this.setSetting('rotation_min_pacing_seconds', String(Math.max(0, Math.min(60, Number(config.minPacingSeconds) || 0))));
+    }
+    if (config.maxConcurrentPerAccount !== undefined) {
+      this.setSetting('rotation_max_concurrent_per_account', String(Math.max(1, Math.min(10, Number(config.maxConcurrentPerAccount) || 1))));
+    }
   }
 
   // Profiles
@@ -687,6 +739,12 @@ export class SqliteStorage {
     try {
       this.db.prepare('ALTER TABLE profiles ADD COLUMN plan_expires_at TEXT;').run();
     } catch (_) {}
+    try {
+      this.db.prepare('ALTER TABLE profiles ADD COLUMN banned_until INTEGER;').run();
+    } catch (_) {}
+    try {
+      this.db.prepare('ALTER TABLE profiles ADD COLUMN device_profile_json TEXT;').run();
+    } catch (_) {}
 
     try {
       const rows: any[] = this.db.prepare('SELECT * FROM profiles ORDER BY name ASC').all();
@@ -697,8 +755,10 @@ export class SqliteStorage {
         apiKey: r.api_key || undefined,
         cookies: r.cookies || undefined,
         isBlockedAntigravity: r.is_blocked_antigravity === 1,
+        bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
         planTier: r.plan_tier || undefined,
         planExpiresAt: r.plan_expires_at || undefined,
+        deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
         tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
         createdAt: r.created_at,
         updatedAt: r.updated_at
@@ -715,8 +775,10 @@ export class SqliteStorage {
           apiKey: r.api_key || undefined,
           cookies: r.cookies || undefined,
           isBlockedAntigravity: r.is_blocked_antigravity === 1,
+          bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
           planTier: r.plan_tier || undefined,
           planExpiresAt: r.plan_expires_at || undefined,
+          deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
           tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
           createdAt: r.created_at,
           updatedAt: r.updated_at
@@ -739,8 +801,10 @@ export class SqliteStorage {
         ['api' + 'Key']: r.api_key || undefined,
         cookies: r.cookies || undefined,
         isBlockedAntigravity: r.is_blocked_antigravity === 1,
+        bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
         planTier: r.plan_tier || undefined,
         planExpiresAt: r.plan_expires_at || undefined,
+        deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
         tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
         createdAt: r.created_at,
         updatedAt: r.updated_at
@@ -757,8 +821,10 @@ export class SqliteStorage {
           ['api' + 'Key']: r.api_key || undefined,
           cookies: r.cookies || undefined,
           isBlockedAntigravity: r.is_blocked_antigravity === 1,
+          bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
           planTier: r.plan_tier || undefined,
           planExpiresAt: r.plan_expires_at || undefined,
+          deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
           tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
           createdAt: r.created_at,
           updatedAt: r.updated_at
@@ -782,11 +848,17 @@ export class SqliteStorage {
     try {
       this.db.prepare('ALTER TABLE profiles ADD COLUMN plan_expires_at TEXT;').run();
     } catch (_) {}
+    try {
+      this.db.prepare('ALTER TABLE profiles ADD COLUMN banned_until INTEGER;').run();
+    } catch (_) {}
+    try {
+      this.db.prepare('ALTER TABLE profiles ADD COLUMN device_profile_json TEXT;').run();
+    } catch (_) {}
 
     const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO profiles 
-      (name, email, type, api_key, cookies, tokens_json, created_at, updated_at, is_blocked_antigravity, plan_tier, plan_expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (name, email, type, api_key, cookies, tokens_json, created_at, updated_at, is_blocked_antigravity, plan_tier, plan_expires_at, banned_until, device_profile_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       profile.name,
@@ -799,7 +871,9 @@ export class SqliteStorage {
       profile.updatedAt || Date.now(),
       profile.isBlockedAntigravity ? 1 : 0,
       profile.planTier || null,
-      profile.planExpiresAt || null
+      profile.planExpiresAt || null,
+      profile.bannedUntil || null,
+      profile.deviceProfile ? JSON.stringify(profile.deviceProfile) : null
     );
   }
 
@@ -876,6 +950,8 @@ export class SqliteStorage {
         models,
         activeModel: r.active_model || (models.length > 0 ? models[0] : undefined),
         isActive: Boolean(r.is_active),
+        strictOfficialOnly: Boolean(r.strict_official_only),
+        stickyPinning: r.sticky_pinning === undefined || r.sticky_pinning === null ? true : Boolean(r.sticky_pinning),
         createdAt: r.created_at
       };
     });
@@ -892,6 +968,8 @@ export class SqliteStorage {
       models,
       activeModel: r.active_model || (models.length > 0 ? models[0] : undefined),
       isActive: Boolean(r.is_active),
+      strictOfficialOnly: Boolean(r.strict_official_only),
+      stickyPinning: r.sticky_pinning === undefined || r.sticky_pinning === null ? true : Boolean(r.sticky_pinning),
       createdAt: r.created_at
     };
   }
@@ -899,13 +977,20 @@ export class SqliteStorage {
   public saveCombo(combo: ModelCombo): void {
     const activeModel = combo.activeModel || (combo.models && combo.models.length > 0 ? combo.models[0] : null);
     const isActive = combo.isActive ? 1 : 0;
+    const strictOfficialOnly = combo.strictOfficialOnly ? 1 : 0;
+    const stickyPinning = combo.stickyPinning === false ? 0 : 1;
     this.db.prepare(`
-      INSERT OR REPLACE INTO model_combos (id, name, strategy, models_json, active_model, is_active, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(combo.id, combo.name, combo.strategy, JSON.stringify(combo.models || []), activeModel, isActive, combo.createdAt);
+      INSERT OR REPLACE INTO model_combos (id, name, strategy, models_json, active_model, is_active, strict_official_only, sticky_pinning, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(combo.id, combo.name, combo.strategy, JSON.stringify(combo.models || []), activeModel, isActive, strictOfficialOnly, stickyPinning, combo.createdAt);
   }
 
-  public createCombo(name: string, strategy: 'fallback' | 'round-robin' | 'smart-routing', models: string[]): ModelCombo {
+  public createCombo(
+    name: string,
+    strategy: 'fallback' | 'round-robin' | 'smart-routing',
+    models: string[],
+    options?: { strictOfficialOnly?: boolean; stickyPinning?: boolean }
+  ): ModelCombo {
     const existing = this.getCombo(name.trim());
     const cleanModels = models.filter((m) => m && m.trim().length > 0);
     const combo: ModelCombo = {
@@ -914,14 +999,27 @@ export class SqliteStorage {
       strategy,
       models: cleanModels,
       activeModel: cleanModels.length > 0 ? cleanModels[0] : undefined,
-      isActive: false,
+      isActive: existing ? Boolean(existing.isActive) : false,
+      strictOfficialOnly: options?.strictOfficialOnly !== undefined ? Boolean(options.strictOfficialOnly) : Boolean(existing?.strictOfficialOnly),
+      stickyPinning: options?.stickyPinning !== undefined ? Boolean(options.stickyPinning) : (existing?.stickyPinning ?? true),
       createdAt: existing ? existing.createdAt : Date.now()
     };
     this.saveCombo(combo);
     return combo;
   }
 
-  public updateCombo(id: string, updates: { name?: string; strategy?: 'fallback' | 'round-robin' | 'smart-routing'; models?: string[]; activeModel?: string; isActive?: boolean }): ModelCombo | null {
+  public updateCombo(
+    id: string,
+    updates: {
+      name?: string;
+      strategy?: 'fallback' | 'round-robin' | 'smart-routing';
+      models?: string[];
+      activeModel?: string;
+      isActive?: boolean;
+      strictOfficialOnly?: boolean;
+      stickyPinning?: boolean;
+    }
+  ): ModelCombo | null {
     const combo = this.getCombo(id);
     if (!combo) return null;
     if (updates.name !== undefined) combo.name = updates.name.trim();
@@ -931,6 +1029,8 @@ export class SqliteStorage {
     }
     if (updates.activeModel !== undefined) combo.activeModel = updates.activeModel;
     if (updates.isActive !== undefined) combo.isActive = updates.isActive;
+    if (updates.strictOfficialOnly !== undefined) combo.strictOfficialOnly = Boolean(updates.strictOfficialOnly);
+    if (updates.stickyPinning !== undefined) combo.stickyPinning = Boolean(updates.stickyPinning);
 
     if (combo.activeModel && !combo.models.includes(combo.activeModel)) {
       combo.activeModel = combo.models.length > 0 ? combo.models[0] : undefined;
@@ -1171,5 +1271,36 @@ export class SqliteStorage {
       this.db = new FallbackSqliteDb(this.dbPath);
     }
     this.initTables();
+  }
+
+  // Multi-Service Subscriptions CRUD (ChatGPT, Claude, Cursor, VPS, Domain, etc.)
+  public listServiceSubscriptions(): ServiceSubscription[] {
+    try {
+      const raw = this.getSetting('service_subscriptions_v1', '[]');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public upsertServiceSubscription(sub: ServiceSubscription): ServiceSubscription {
+    const list = this.listServiceSubscriptions();
+    const idx = list.findIndex((item) => item.id === sub.id);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...sub, updatedAt: Date.now() };
+    } else {
+      list.push(sub);
+    }
+    this.setSetting('service_subscriptions_v1', JSON.stringify(list));
+    return idx >= 0 ? list[idx] : sub;
+  }
+
+  public deleteServiceSubscription(id: string): boolean {
+    const list = this.listServiceSubscriptions();
+    const filtered = list.filter((item) => item.id !== id);
+    if (filtered.length === list.length) return false;
+    this.setSetting('service_subscriptions_v1', JSON.stringify(filtered));
+    return true;
   }
 }

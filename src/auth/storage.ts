@@ -22,8 +22,19 @@ export interface GoogleProfile {
   cookies?: string;
   type?: ProfileType;
   isBlockedAntigravity?: boolean;
+  /** Mốc thời gian (epoch ms) hết hạn tạm khóa/ban; undefined = ban vô thời hạn cho tới khi gỡ thủ công */
+  bannedUntil?: number;
   planTier?: string;
   planExpiresAt?: string;
+  /** Cấu hình thông số thiết bị phần cứng & proxy riêng cho profile (Anti-Detect Fingerprint & Dedicated Proxy IP) */
+  deviceProfile?: {
+    userAgent?: string;
+    osType?: 'darwin' | 'linux' | 'win32';
+    arch?: 'arm64' | 'x64';
+    changelist?: string;
+    screenResolution?: string;
+    proxyUrl?: string; // Định dạng: http://user:pass@ip:port hoặc socks5://...
+  };
   createdAt: number;
   updatedAt: number;
 }
@@ -43,6 +54,10 @@ export interface ModelCombo {
   models: string[];
   activeModel?: string;
   isActive?: boolean;
+  /** Khi bật: Cấm hoàn toàn rò rỉ xuống Google CloudCode OAuth/Token/Web Session; chỉ chạy External Provider hoặc Google Official API Key */
+  strictOfficialOnly?: boolean;
+  /** Khi bật: Ghim model đang chạy ổn định xuyên suốt chuỗi Tool Calling để giữ nguyên ngữ cảnh & KV-Cache */
+  stickyPinning?: boolean;
   createdAt: number;
 }
 
@@ -232,17 +247,32 @@ export class ProfileStorage {
   }
 
   public getCombos(): ModelCombo[] {
-    return this.load().combos || [];
+    // Luôn đọc mới từ SQLite để tránh cache 2s gây stale combo models
+    return this.sqlite.getCombos();
   }
 
-  public createCombo(name: string, strategy: 'fallback' | 'round-robin' | 'smart-routing', models: string[]): ModelCombo {
-    const combo = this.sqlite.createCombo(name, strategy, models);
+  public createCombo(
+    name: string,
+    strategy: 'fallback' | 'round-robin' | 'smart-routing',
+    models: string[],
+    options?: { strictOfficialOnly?: boolean; stickyPinning?: boolean }
+  ): ModelCombo {
+    const combo = this.sqlite.createCombo(name, strategy, models, options);
     this.invalidateCache();
     this.save(this.load());
     return combo;
   }
 
-  public updateCombo(id: string, updates: { name?: string; strategy?: 'fallback' | 'round-robin' | 'smart-routing'; models?: string[] }): ModelCombo | null {
+  public updateCombo(
+    id: string,
+    updates: {
+      name?: string;
+      strategy?: 'fallback' | 'round-robin' | 'smart-routing';
+      models?: string[];
+      strictOfficialOnly?: boolean;
+      stickyPinning?: boolean;
+    }
+  ): ModelCombo | null {
     const res = this.sqlite.updateCombo(id, updates);
     this.invalidateCache();
     if (res) this.save(this.load());

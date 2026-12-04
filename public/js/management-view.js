@@ -5,6 +5,14 @@
 (function () {
   const AVAILABLE_MODELS = [
     {
+      group: '🛡 Google Official API Key (An Toàn Tuyệt Đối)',
+      models: [
+        { id: 'google_official::gemini-2.5-pro', label: 'google_official::gemini-2.5-pro (Gemini 2.5 Pro - Official API)' },
+        { id: 'google_official::gemini-2.5-flash', label: 'google_official::gemini-2.5-flash (Gemini 2.5 Flash - Official API)' },
+        { id: 'google_official::gemini-2.5-flash-lite', label: 'google_official::gemini-2.5-flash-lite (Gemini 2.5 Flash Lite - Official API)' }
+      ]
+    },
+    {
       group: 'Google Gemini & Argon (CloudCode)',
       models: [
         { id: 'gemini-4-neon-high', label: 'gemini-4-neon-high (Gemini 4 Neon High - Tư duy sâu)' },
@@ -20,20 +28,12 @@
       ]
     },
     {
-      group: 'Anthropic Claude',
+      group: 'Anthropic Claude (CloudCode)',
       models: [
         { id: 'claude-sonnet-5-5-high', label: 'claude-sonnet-5-5-high (Sonnet 5.5 High)' },
         { id: 'claude-3-7-sonnet', label: 'claude-3-7-sonnet (Claude 3.7 Pro)' },
         { id: 'claude-3-7-sonnet-thinking', label: 'claude-3-7-sonnet-thinking' },
         { id: 'claude-3-5-sonnet', label: 'claude-3-5-sonnet' }
-      ]
-    },
-    {
-      group: 'OpenAI & DeepSeek',
-      models: [
-        { id: 'gpt-4o', label: 'gpt-4o' },
-        { id: 'deepseek-r1', label: 'deepseek-r1 (Reasoning)' },
-        { id: 'deepseek-v3', label: 'deepseek-v3' }
       ]
     }
   ];
@@ -55,6 +55,28 @@
   /* ========================================================================
      MODEL COMBOS
      ======================================================================== */
+  function syncCombosToMitmSelect(combosList, preferredValue) {
+    const combosOptGroup = document.getElementById('mitm-model-combos-optgroup');
+    const modelSelect = document.getElementById('mitm-model-select');
+    if (!combosOptGroup) return;
+
+    const list = Array.isArray(combosList) ? combosList : [];
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+    const prevValue = preferredValue || (window.SG?.mitmInfo?.directLinkModel) || (modelSelect ? modelSelect.value : '');
+
+    if (list.length === 0) {
+      combosOptGroup.innerHTML = '<option disabled>Chưa có Model Combo nào</option>';
+    } else {
+      combosOptGroup.innerHTML = list
+        .map((c) => `<option value="combo:${esc(c.id)}">📦 Combo: ${esc(c.name)} (${esc(c.strategy)})</option>`)
+        .join('');
+    }
+
+    if (modelSelect && prevValue) {
+      modelSelect.value = prevValue;
+    }
+  }
+
   window.fetchCombos = async function () {
     try {
       // 1. Nạp danh sách model từ /api/models/available trước khi render
@@ -67,6 +89,7 @@
       if (window.SG) window.SG.cachedCombosList = combosList;
       window.SG_ALL_COMBOS = combosList;
       renderCombosDeck(combosList);
+      syncCombosToMitmSelect(combosList);
     } catch (_) { }
   };
 
@@ -77,20 +100,20 @@
       const data = await res.json();
       const extModels = data.external || [];
       
-      // Cập nhật vào mảng AVAILABLE_MODELS cho dropdown / picker
+      // Cập nhật vào mảng AVAILABLE_MODELS cho dropdown / picker (đưa Dịch Vụ AI Mở Rộng lên đầu)
       const extGroupIdx = AVAILABLE_MODELS.findIndex(g => g.group.includes('Dịch Vụ AI Mở Rộng') || g.group.includes('AI Mở Rộng'));
       if (extModels.length > 0) {
         const newGroup = {
-          group: '🌐 Dịch Vụ AI Mở Rộng & Dự Phòng',
+          group: '🌐 Dịch Vụ AI Mở Rộng & Dự Phòng (An Toàn)',
           models: extModels.map(m => ({
-            id: m.id,
-            label: `${m.id} (${m.providerName})`
+            id: m.qualifiedId || m.id,
+            label: `${m.rawModel || m.id} [${m.providerName}${m.isFree ? ' - Free' : ''}]`
           }))
         };
         if (extGroupIdx >= 0) {
           AVAILABLE_MODELS[extGroupIdx] = newGroup;
         } else {
-          AVAILABLE_MODELS.push(newGroup);
+          AVAILABLE_MODELS.unshift(newGroup);
         }
       } else if (extGroupIdx >= 0) {
         AVAILABLE_MODELS.splice(extGroupIdx, 1);
@@ -116,10 +139,12 @@
     rowEl.style.display = 'flex';
     container.innerHTML = extModels
       .map((m) => {
+        const val = m.qualifiedId || m.id;
+        const display = m.rawModel ? `${m.providerId}::${m.rawModel}` : val;
         return `
           <span class="model-toggle-chip" onclick="toggleModelChip(this)" title="${esc(m.providerName)}">
-            <span>${esc(m.id)}</span>
-            <input type="checkbox" value="${esc(m.id)}" class="combo-box" hidden />
+            <span>${esc(display)}</span>
+            <input type="checkbox" value="${esc(val)}" class="combo-box" hidden />
           </span>
         `;
       })
@@ -151,19 +176,33 @@
         const safeId = window.SG.encodeArg(c.id);
         const safeName = window.SG.encodeArg(c.name);
         const isSystemActive = Boolean(c.isActive);
+        const isStickyPinning = c.stickyPinning !== false;
         const activeModelName = c.activeModel || (c.models && c.models.length > 0 ? c.models[0] : null);
+        const diagMap = new Map((c.modelDiagnostics || []).map((d) => [d.model, d]));
 
         const modelsHtml = (c.models || [])
           .map((m) => {
             const isSelected = m === activeModelName;
             const safeM = window.SG.encodeArg(m);
             const mColor = getModelTagColor(m);
+            const diag = diagMap.get(m);
+            let routeBadge = '';
+            if (diag) {
+              if (diag.safeOfficial) {
+                routeBadge = `<span class="badge badge-success" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">🌐 ${esc(diag.providerId || 'Official')}</span>`;
+              } else if (diag.route === 'provider_disabled') {
+                routeBadge = `<span class="badge badge-danger" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">⚠ TẮT PROVIDER</span>`;
+              } else {
+                routeBadge = `<span class="badge badge-neutral" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">Google</span>`;
+              }
+            }
 
             return `
               <div class="combo-model-row ${isSelected ? 'active-model-row' : ''}" onclick="selectModelInCombo(decodeURIComponent('${safeId}'), decodeURIComponent('${safeM}'))" title="Bấm để chọn sử dụng model này">
-                <div class="combo-model-meta">
+                <div class="combo-model-meta" style="flex-wrap: wrap; gap: 5px;">
                   <span class="combo-radio-indicator ${isSelected ? 'checked' : ''}"></span>
                   <span class="combo-model-name" style="color: ${isSelected ? mColor : 'var(--text-primary)'}; font-weight: ${isSelected ? '700' : '500'};">${esc(m)}</span>
+                  ${routeBadge}
                   ${isSelected ? `<span class="badge badge-success" style="font-size: 0.65rem; padding: 2px 6px;">✓ ĐANG DÙNG</span>` : `<span class="combo-select-prompt">Bấm chọn</span>`}
                 </div>
                 <button class="model-chip-remove" onclick="event.stopPropagation(); removeModelFromCombo(decodeURIComponent('${safeId}'), decodeURIComponent('${safeM}'))" aria-label="Xóa ${esc(m)}" title="Xóa model khỏi combo">×</button>
@@ -179,13 +218,14 @@
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                   <strong style="font-size: 1rem; color: var(--text-primary);">${esc(c.name)}</strong>
                   ${isSystemActive ? `<span class="badge badge-success" style="font-weight: 700;">⚡ HỆ THỐNG ĐANG DÙNG</span>` : ''}
+                  ${isStickyPinning ? `<span class="badge badge-neutral" style="font-size: 0.68rem;" title="Ghim 1 model xuyên suốt phiên hội thoại/tool để giữ KV-Cache">📌 STICKY KV</span>` : ''}
                 </div>
                 <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 3px;">
                   Model đang chọn: <strong style="color: ${getModelTagColor(activeModelName)}; font-family: var(--font-mono);">${esc(activeModelName || 'Chưa chọn')}</strong>
                 </div>
               </div>
               <div style="display: flex; align-items: center; gap: 6px;">
-                <span class="badge ${c.strategy === 'smart-routing' ? 'badge-primary' : 'badge-neutral'}">${esc((c.strategy || 'fallback').toUpperCase())}</span>
+                <span class="badge ${c.strategy === 'smart-routing' ? 'badge-primary' : 'badge-neutral'}">${esc(c.strategy === 'smart-routing' ? 'THÔNG MINH' : c.strategy === 'round-robin' ? 'XOAY VÒNG' : 'DỰ PHÒNG')}</span>
                 <button class="btn btn-xs" onclick="openEditComboModal(decodeURIComponent('${safeId}'))">Sửa</button>
               </div>
             </div>
@@ -278,6 +318,8 @@
   window.applySmartPreset = function (presetKey) {
     const titleInput = document.getElementById('combo-title');
     const modeSelect = document.getElementById('combo-mode');
+    const strictEl = document.getElementById('combo-strict-official');
+    const stickyEl = document.getElementById('combo-sticky-pinning');
     const chips = document.querySelectorAll('.model-toggle-chip');
     chips.forEach((chip) => {
       const cb = chip.querySelector('.combo-box');
@@ -286,17 +328,32 @@
     });
 
     let targetModels = [];
-    if (presetKey === 'smart-pro') {
+    if (presetKey === 'safe-official') {
+      if (titleInput) titleInput.value = 'Safe Official Agent';
+      if (modeSelect) modeSelect.value = 'smart-routing';
+      if (strictEl) strictEl.checked = true;
+      if (stickyEl) stickyEl.checked = true;
+      const extBoxes = Array.from(document.querySelectorAll('#external-models-chips-container .combo-box')).map((el) => el.value);
+      targetModels = extBoxes.length > 0
+        ? extBoxes.slice(0, 6)
+        : ['google_official::gemini-2.5-pro', 'google_official::gemini-2.5-flash'];
+    } else if (presetKey === 'smart-pro') {
       if (titleInput) titleInput.value = 'Smart Coder';
       if (modeSelect) modeSelect.value = 'smart-routing';
+      if (strictEl) strictEl.checked = false;
+      if (stickyEl) stickyEl.checked = true;
       targetModels = ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-3-flash', 'claude-sonnet-5-5-high'];
     } else if (presetKey === 'fast-pro') {
       if (titleInput) titleInput.value = 'Pro Fast';
       if (modeSelect) modeSelect.value = 'fallback';
+      if (strictEl) strictEl.checked = false;
+      if (stickyEl) stickyEl.checked = true;
       targetModels = ['gemini-3-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
     } else if (presetKey === 'claude') {
       if (titleInput) titleInput.value = 'Claude Chain';
       if (modeSelect) modeSelect.value = 'smart-routing';
+      if (strictEl) strictEl.checked = false;
+      if (stickyEl) stickyEl.checked = true;
       targetModels = ['claude-sonnet-5-5-high', 'claude-3-7-sonnet', 'gemini-4-neon-high', 'gemini-4-carbon-high'];
     }
 
@@ -313,8 +370,11 @@
   window.submitCreateCombo = async function () {
     const nameEl = document.getElementById('combo-title');
     const modeEl = document.getElementById('combo-mode');
+    const stickyEl = document.getElementById('combo-sticky-pinning');
     const name = nameEl?.value.trim();
     const strategy = modeEl?.value || 'fallback';
+    const strictOfficialOnly = false;
+    const stickyPinning = stickyEl ? Boolean(stickyEl.checked) : true;
     const checked = Array.from(document.querySelectorAll('.combo-box:checked')).map((el) => el.value);
 
     if (!name || checked.length === 0) {
@@ -325,7 +385,7 @@
       const res = await fetch('/api/combos', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, strategy, models: checked })
+        body: JSON.stringify({ name, strategy, models: checked, strictOfficialOnly, stickyPinning })
       });
       if (res.ok) {
         window.SG.toast(`Đã lưu Model Combo [${name}]`);
@@ -425,11 +485,15 @@
 
     const nameEl = document.getElementById('edit-combo-name');
     const stratEl = document.getElementById('edit-combo-strategy');
+    const strictEl = document.getElementById('edit-combo-strict-official');
+    const stickyEl = document.getElementById('edit-combo-sticky-pinning');
     const pickerEl = document.getElementById('edit-combo-model-picker');
     const customRow = document.getElementById('edit-combo-custom-row');
 
     if (nameEl) nameEl.value = window.SG.currentEditingCombo.name;
     if (stratEl) stratEl.value = window.SG.currentEditingCombo.strategy || 'fallback';
+    if (strictEl) strictEl.checked = Boolean(window.SG.currentEditingCombo.strictOfficialOnly);
+    if (stickyEl) stickyEl.checked = window.SG.currentEditingCombo.stickyPinning !== false;
     if (pickerEl) {
       pickerEl.innerHTML = getModelPickerOptionsHtml('-- Chọn model để thêm --');
       pickerEl.value = '';
@@ -522,6 +586,9 @@
     if (!combo) return;
     const name = document.getElementById('edit-combo-name')?.value.trim();
     const strategy = document.getElementById('edit-combo-strategy')?.value || 'fallback';
+    const strictOfficialOnly = false;
+    const stickyEl = document.getElementById('edit-combo-sticky-pinning');
+    const stickyPinning = stickyEl ? Boolean(stickyEl.checked) : true;
     if (!name) return window.SG.toast('Tên Combo không được để trống', 'error');
     if (combo.models.length === 0) return window.SG.toast('Combo phải có ít nhất 1 model', 'error');
 
@@ -529,7 +596,7 @@
       const res = await fetch(`/api/combos/${encodeURIComponent(combo.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, strategy, models: combo.models })
+        body: JSON.stringify({ name, strategy, models: combo.models, strictOfficialOnly, stickyPinning })
       });
       if (res.ok) {
         window.SG.toast(`Đã lưu thay đổi cho Combo [${name}]`);
@@ -641,14 +708,33 @@
       const modelBadge = document.getElementById('mitm-active-model-badge');
       const modelSelect = document.getElementById('mitm-model-select');
       const btn = document.getElementById('btn-toggle-mitm');
+      const mitmBanner = document.querySelector('#pane-integration .mitm-banner');
+      const staleDetected = Boolean(info.staleRedirectDetected);
+
+      if (mitmBanner) {
+        mitmBanner.classList.remove('mitm-banner--native', 'mitm-banner--active', 'mitm-banner--stale');
+        if (info.running) {
+          mitmBanner.classList.add('mitm-banner--active');
+        } else if (staleDetected) {
+          mitmBanner.classList.add('mitm-banner--stale');
+        } else {
+          mitmBanner.classList.add('mitm-banner--native');
+        }
+      }
+
       if (badge && btn) {
         if (info.running) {
-          badge.textContent = 'ĐANG HOẠT ĐỘNG';
+          badge.textContent = 'ĐANG BẬT · SWITCH GOOGLE';
           badge.className = 'badge badge-success';
           btn.textContent = 'Dừng Direct Link';
           btn.className = 'btn btn-danger';
+        } else if (staleDetected) {
+          badge.textContent = 'TREO CẤU HÌNH · CẦN KHÔI PHỤC';
+          badge.className = 'badge badge-danger';
+          btn.textContent = 'Kích Hoạt Direct Link';
+          btn.className = 'btn btn-primary';
         } else {
-          badge.textContent = 'CHƯA BẬT';
+          badge.textContent = 'MẶC ĐỊNH · ANTIGRAVITY GỐC';
           badge.className = 'badge badge-neutral';
           btn.textContent = 'Kích Hoạt Direct Link';
           btn.className = 'btn btn-primary';
@@ -667,36 +753,87 @@
 
       // Cập nhật Model Badge
       if (modelBadge) {
-        const displayEff = info.effectiveModel || info.directLinkModel || 'Theo IDE';
-        modelBadge.textContent = `Đang chạy Model: ${displayEff}`;
-      }
-
-      // Đồng bộ danh sách Model Combos vào optgroup của mitm-model-select
-      const combosOptGroup = document.getElementById('mitm-model-combos-optgroup');
-      if (combosOptGroup && window.SG_ALL_COMBOS) {
-        const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
-        if (window.SG_ALL_COMBOS.length === 0) {
-          combosOptGroup.innerHTML = '<option disabled>Chưa có Model Combo nào</option>';
+        if (info.running) {
+          const displayEff = info.effectiveModel || info.directLinkModel || 'Theo IDE';
+          modelBadge.style.display = 'inline-block';
+          modelBadge.textContent = `Đang chạy Model: ${displayEff}`;
         } else {
-          combosOptGroup.innerHTML = window.SG_ALL_COMBOS
-            .map((c) => `<option value="combo:${esc(c.id)}">📦 Combo: ${esc(c.name)} (${esc(c.strategy)})</option>`)
-            .join('');
+          modelBadge.style.display = 'none';
         }
       }
+
+      // Đồng bộ danh sách Model Combos vào optgroup của mitm-model-select (tự nạp nếu chưa có để tránh race condition)
+      if (!Array.isArray(window.SG_ALL_COMBOS)) {
+        try {
+          const comboRes = await fetch('/api/combos');
+          if (comboRes.ok) {
+            const comboData = await comboRes.json();
+            window.SG_ALL_COMBOS = comboData.combos || [];
+            if (window.SG) window.SG.cachedCombosList = window.SG_ALL_COMBOS;
+          }
+        } catch (_) {}
+      }
+      syncCombosToMitmSelect(window.SG_ALL_COMBOS || [], info.directLinkModel);
 
       // Cập nhật giá trị đang chọn trong select
       if (modelSelect && info.directLinkModel) {
         modelSelect.value = info.directLinkModel;
       }
 
-      const mitmBanner = document.querySelector('#pane-integration .mitm-banner');
       if (mitmBanner) {
+        const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+
+        // Hộp cảnh báo trạng thái treo cấu hình (MAC-23)
+        let staleAlertEl = document.getElementById('mitm-stale-redirect-alert');
+        if (!staleAlertEl) {
+          staleAlertEl = document.createElement('div');
+          staleAlertEl.id = 'mitm-stale-redirect-alert';
+          staleAlertEl.className = 'mitm-stale-alert';
+          const commandsEl = mitmBanner.querySelector('.mitm-commands');
+          if (commandsEl) {
+            mitmBanner.insertBefore(staleAlertEl, commandsEl);
+          } else {
+            mitmBanner.appendChild(staleAlertEl);
+          }
+        }
+
+        if (staleDetected) {
+          const pills = [];
+          if (info.hostsRedirectActive) pills.push('/etc/hosts → 127.0.0.1');
+          if (info.antigravityInjected) pills.push('settings.json (CA / proxyStrictSSL)');
+          if (info.systemCertPemInjected) pills.push('/etc/ssl/cert.pem (Root CA)');
+          if (info.keychainInjected) pills.push('Keychain (gemini/antigravity)');
+
+          const pillsHtml = pills.map((p) => `<span class="mitm-stale-pill">${esc(p)}</span>`).join('');
+          const needsManualCmd = Boolean(info.hostsRedirectActive || info.systemCertPemInjected);
+
+          staleAlertEl.style.display = 'flex';
+          staleAlertEl.innerHTML = `
+            <div class="mitm-stale-alert-title">
+              <span>⚠️ Phát hiện cấu hình Direct Link còn sót khi Fast-Pipe đang TẮT</span>
+            </div>
+            <div class="mitm-stale-alert-desc">
+              Antigravity IDE có thể bị màn hình trắng hoặc không đăng nhập được vì lưu lượng đang trỏ về <code>127.0.0.1</code> trong khi Direct Link đã dừng. Bấm khôi phục để trả Antigravity IDE về nguyên bản Google 100%.
+            </div>
+            <div class="mitm-stale-pills">${pillsHtml}</div>
+            <div class="mitm-stale-actions">
+              <button class="btn btn-primary" onclick="restoreNativeAntigravity()">🧹 Khôi Phục Antigravity Về Mặc Định</button>
+              <button class="btn btn-sm" onclick="toggleMitmDirectLink()">⚡ Bật Lại Direct Link</button>
+              ${needsManualCmd ? '<button class="btn btn-sm btn-ghost" onclick="copyRestoreAntigravityCommand()">📋 Copy lệnh sudo khôi phục</button>' : ''}
+            </div>
+          `;
+        } else {
+          staleAlertEl.style.display = 'none';
+          staleAlertEl.innerHTML = '';
+        }
+
+        // Chỉ hiển thị cảnh báo lệch Root CA khi Direct Link đang BẬT (tránh làm nhiễu trạng thái Mặc Định)
         let certAlertEl = document.getElementById('mitm-cert-mismatch-alert');
-        if (info.certMismatch || info.certSynced === false) {
+        if (info.running && (info.certMismatch || info.certSynced === false)) {
           if (!certAlertEl) {
             certAlertEl = document.createElement('div');
             certAlertEl.id = 'mitm-cert-mismatch-alert';
-            certAlertEl.style.cssText = 'margin-top: 12px; padding: 12px 14px; border-radius: 8px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.45); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;';
+            certAlertEl.style.cssText = 'margin-top: 4px; padding: 12px 14px; border-radius: 8px; background: var(--status-err-soft); border: 1px solid var(--status-err-border); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;';
             const commandsEl = mitmBanner.querySelector('.mitm-commands');
             if (commandsEl) {
               mitmBanner.insertBefore(certAlertEl, commandsEl);
@@ -704,11 +841,10 @@
               mitmBanner.appendChild(certAlertEl);
             }
           }
-          const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
           certAlertEl.style.display = 'flex';
           certAlertEl.innerHTML = `
             <div style="flex: 1; min-width: 240px;">
-              <div style="font-weight: 700; color: #EF4444; font-size: 0.86rem;">⚠️ Cảnh báo: Chứng chỉ Root CA chưa đồng bộ với System Keychain</div>
+              <div style="font-weight: 700; color: var(--status-err); font-size: 0.86rem;">⚠️ Cảnh báo: Chứng chỉ Root CA chưa đồng bộ với System Keychain</div>
               <div style="font-size: 0.76rem; color: var(--text-secondary); margin-top: 3px;">
                 Antigravity IDE (Go crypto/x509) sẽ từ chối kết nối TLS nếu chứng chỉ Root CA trên đĩa (${esc((info.diskFingerprint || '').slice(0, 14))}...) khác với System Keychain (${esc((info.keychainFingerprint || 'Chưa có').slice(0, 14))}...).
               </div>
@@ -741,7 +877,13 @@
       });
       const data = await res.json();
       if (data.success) {
-        window.SG.toast(willEnable ? 'Đã kích hoạt Antigravity Direct Link' : 'Đã dừng Direct Link');
+        if (willEnable) {
+          window.SG.toast('Đã kích hoạt Antigravity Direct Link');
+        } else if (data.restore && data.restore.needsSudo) {
+          window.SG.toast('Đã dừng Direct Link. Cần chạy lệnh sudo để gỡ hoàn toàn /etc/hosts.', 'warning');
+        } else {
+          window.SG.toast('Đã dừng Direct Link và khôi phục Antigravity IDE về mặc định');
+        }
         await window.checkMitmStatus();
       } else {
         window.SG.toast(data.error || 'Không thể đổi trạng thái Direct Link', 'error');
@@ -749,6 +891,34 @@
     } catch (err) {
       window.SG.toast('Lỗi kết nối máy chủ: ' + (err.message || err), 'error');
     }
+  };
+
+  window.restoreNativeAntigravity = async function () {
+    window.SG.toast('Đang khôi phục Antigravity IDE về trạng thái nguyên bản...');
+    try {
+      const res = await fetch('/api/mitm/restore', { method: 'POST' });
+      const data = await res.json();
+      if (data.fullyRestored) {
+        window.SG.toast(data.message || 'Đã khôi phục Antigravity IDE về mặc định 100%!');
+      } else if (data.needsSudo && data.restoreCommand) {
+        window.SG.toast(data.message || 'Cần chạy lệnh sudo trong Terminal để hoàn tất khôi phục', 'warning');
+        window.SG.copyText(data.restoreCommand, 'Đã sao chép lệnh sudo khôi phục vào Clipboard');
+      } else {
+        window.SG.toast(data.message || data.error || 'Chưa thể khôi phục hoàn toàn', 'warning');
+      }
+      await window.checkMitmStatus();
+    } catch (err) {
+      window.SG.toast('Lỗi khi khôi phục Antigravity: ' + (err.message || err), 'error');
+    }
+  };
+
+  window.copyRestoreAntigravityCommand = function () {
+    const info = window.SG.mitmInfo || {};
+    const cmd =
+      info.restoreCommand ||
+      info.disableDnsCommand ||
+      "sudo sed -i '' '/# BEGIN SWITCH-GOOGLE MITM/,/# END SWITCH-GOOGLE MITM/d' /etc/hosts";
+    window.SG.copyText(cmd, 'Đã sao chép lệnh khôi phục Antigravity về mặc định');
   };
 
   window.changeMitmDirectLinkModel = async function (selectedModel) {
@@ -925,7 +1095,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.7';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.8';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;

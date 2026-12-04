@@ -294,4 +294,182 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       expect(winTrustCmd).toContain('certutil -user -addstore -f "ROOT"');
     });
   });
+
+  describe('MAC-20 -> MAC-23: Direct Link Strict Lifecycle Isolation & Hermetic Restore', () => {
+    it('MAC-20 & MAC-23: DnsManager.hasAnyRedirect phát hiện cả trường hợp sót 1 domain và DnsManager.disable gỡ sạch trên file hosts tạm', async () => {
+      const fs = await import('fs');
+      const os = await import('os');
+      const path = await import('path');
+      const { DnsManager } = await import('../src/mitm/dnsManager');
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-hosts-mac20-'));
+      try {
+        const tmpHosts = path.join(tmpDir, 'hosts');
+        // Chỉ còn sót 1 trong 2 domain -> isEnabled() = false nhưng hasAnyRedirect() = true
+        fs.writeFileSync(
+          tmpHosts,
+          '127.0.0.1 localhost\n# BEGIN SWITCH-GOOGLE MITM\n127.0.0.1 cloudcode-pa.googleapis.com\n# END SWITCH-GOOGLE MITM\n',
+          'utf8'
+        );
+
+        expect(DnsManager.isEnabled(tmpHosts)).toBe(false);
+        expect(DnsManager.hasAnyRedirect(tmpHosts)).toBe(true);
+
+        const disableRes = DnsManager.disable({ hostsFile: tmpHosts, platform: 'darwin' });
+        expect(disableRes.removed).toBe(true);
+        expect(disableRes.hadEntries).toBe(true);
+        expect(disableRes.needsSudo).toBe(false);
+        expect(DnsManager.hasAnyRedirect(tmpHosts)).toBe(false);
+        expect(fs.readFileSync(tmpHosts, 'utf8')).toContain('127.0.0.1 localhost');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('MAC-20 & MAC-21: setActiveProfile không tự ghi Keychain; export/restore Keychain dùng backup idempotent quyền 0o600 trên mock executor', async () => {
+      const fs = await import('fs');
+      const os = await import('os');
+      const path = await import('path');
+      const { ProfileManager } = await import('../src/profiles/manager');
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-keychain-mac21-'));
+      try {
+        const backupPath = path.join(tmpDir, 'antigravity-keychain-backup.json');
+        let storedKeychainValue: string | null = 'go-keyring-base64:ORIGINAL_USER_SESSION';
+        const mockExecutor = {
+          readDarwin: jest.fn(() => storedKeychainValue),
+          writeDarwin: jest.fn((val: string) => {
+            storedKeychainValue = val;
+          }),
+          deleteDarwin: jest.fn(() => {
+            storedKeychainValue = null;
+          }),
+          readWin32: jest.fn(() => storedKeychainValue),
+          writeWin32: jest.fn((val: string) => {
+            storedKeychainValue = val;
+          }),
+          deleteWin32: jest.fn(() => {
+            storedKeychainValue = null;
+          })
+        };
+
+        const profilesData: any = {
+          activeProfile: 'p1',
+          profiles: {
+            p1: {
+              name: 'p1',
+              email: 'user1@gmail.com',
+              type: 'oauth',
+              tokens: { access_token: 'tok-1', refresh_token: 'ref-1', expiry_date: Date.now() + 3600_000 },
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            },
+            p2: {
+              name: 'p2',
+              email: 'user2@gmail.com',
+              type: 'oauth',
+              tokens: { access_token: 'tok-2', refresh_token: 'ref-2', expiry_date: Date.now() + 3600_000 },
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            }
+          }
+        };
+        const fakeStorage: any = {
+          load: () => profilesData,
+          save: (d: any) => Object.assign(profilesData, d)
+        };
+        const pm = new ProfileManager(fakeStorage);
+
+        // MAC-21: setActiveProfile() tuyệt đối không gọi exportActiveSessionToAntigravityKeychain()
+        const exportSpy = jest.spyOn(pm, 'exportActiveSessionToAntigravityKeychain');
+        pm.setActiveProfile('p2');
+        expect(exportSpy).not.toHaveBeenCalled();
+        exportSpy.mockRestore();
+
+        // Export lần 1 (lưu backup bản gốc)
+        expect(pm.exportActiveSessionToAntigravityKeychain('darwin', { backupPath, executor: mockExecutor })).toBe(true);
+        expect(pm.isAntigravityKeychainInjected({ backupPath })).toBe(true);
+        expect(fs.statSync(backupPath).mode & 0o777).toBe(0o600);
+        expect(storedKeychainValue).not.toBe('go-keyring-base64:ORIGINAL_USER_SESSION');
+
+        // Đổi sang p1 và export lần 2 -> backup KHÔNG được bị ghi đè bởi token của p2
+        pm.setActiveProfile('p1');
+        expect(pm.exportActiveSessionToAntigravityKeychain('darwin', { backupPath, executor: mockExecutor })).toBe(true);
+        const backupJson = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+        expect(backupJson.rawValue).toBe('go-keyring-base64:ORIGINAL_USER_SESSION');
+
+        // Restore -> khôi phục nguyên bản ORIGINAL_USER_SESSION và xóa file backup
+        const restoreRes = pm.restoreAntigravityKeychain('darwin', { backupPath, executor: mockExecutor });
+        expect(restoreRes.restored).toBe(true);
+        expect(restoreRes.action).toBe('restored-original');
+        expect(storedKeychainValue).toBe('go-keyring-base64:ORIGINAL_USER_SESSION');
+        expect(fs.existsSync(backupPath)).toBe(false);
+        expect(pm.isAntigravityKeychainInjected({ backupPath })).toBe(false);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('MAC-22: MitmServer.start() không tiêm gì nếu bind port thất bại; MitmServer.stop() tự động gọi restoreNativeAntigravityState()', async () => {
+      const net = await import('net');
+      const { CertManager } = await import('../src/mitm/certManager');
+
+      const injectSpy = jest.spyOn(CertManager, 'injectAntigravityIdeSettings').mockReturnValue({ updated: true, settingsPath: null });
+      const pemSpy = jest.spyOn(CertManager, 'syncSystemSslCertPem').mockReturnValue(true);
+      const exportSpy = jest.spyOn(profileManager, 'exportActiveSessionToAntigravityKeychain').mockReturnValue(true);
+      const restoreKeychainSpy = jest
+        .spyOn(profileManager, 'restoreAntigravityKeychain')
+        .mockReturnValue({ restored: true, hadBackup: false, action: 'noop' });
+
+      // Chiếm trước một ephemeral port trên 127.0.0.1 để ép MitmServer.start() gặp EADDRINUSE thật
+      const blocker = net.createServer();
+      await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+      const occupiedPort = (blocker.address() as any).port;
+
+      try {
+        // Bind cổng đang bị chiếm -> KHÔNG được tiêm settings/cert.pem/Keychain
+        await expect(mitm.start(occupiedPort)).rejects.toThrow();
+        expect(injectSpy).not.toHaveBeenCalled();
+        expect(pemSpy).not.toHaveBeenCalled();
+        expect(exportSpy).not.toHaveBeenCalled();
+
+        // stop() phải tự động gọi restoreNativeAntigravityState()
+        const restoreSpy = jest.spyOn(mitm, 'restoreNativeAntigravityState').mockReturnValue({
+          dns: { removed: true, hadEntries: false, needsSudo: false, command: '' },
+          settings: { restored: true, restoredPaths: [], errors: [] },
+          systemCertPem: { removed: true, hadBlock: false, remainingCerts: 100, needsSudo: false, command: '' },
+          keychain: { restored: true, hadBackup: false, action: 'noop' },
+          needsSudo: false,
+          restoreCommand: '',
+          fullyRestored: true
+        });
+        await mitm.stop();
+        expect(restoreSpy).toHaveBeenCalledTimes(1);
+        restoreSpy.mockRestore();
+      } finally {
+        await new Promise<void>((resolve) => blocker.close(() => resolve()));
+        injectSpy.mockRestore();
+        pemSpy.mockRestore();
+        exportSpy.mockRestore();
+        restoreKeychainSpy.mockRestore();
+      }
+    });
+
+    it('MAC-23: Giao diện UI chứa đủ 3 trạng thái banner và nút khôi phục gọi POST /api/mitm/restore', async () => {
+      const fs = await import('fs');
+      const path = await import('path');
+      const html = fs.readFileSync(path.join(process.cwd(), 'public', 'index.html'), 'utf8');
+      const js = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'management-view.js'), 'utf8');
+      const css = fs.readFileSync(path.join(process.cwd(), 'public', 'css', 'components.css'), 'utf8');
+
+      expect(html).toContain('id="mitm-stale-redirect-alert"');
+      expect(html).toContain('MẶC ĐỊNH · ANTIGRAVITY GỐC');
+      expect(js).toContain('ĐANG BẬT · SWITCH GOOGLE');
+      expect(js).toContain('TREO CẤU HÌNH · CẦN KHÔI PHỤC');
+      expect(js).toContain("fetch('/api/mitm/restore'");
+      expect(js).toContain('restoreNativeAntigravity');
+      expect(css).toContain('.mitm-banner--stale');
+      expect(css).toContain('.mitm-stale-pill');
+    });
+  });
 });

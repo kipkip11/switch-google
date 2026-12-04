@@ -34,11 +34,17 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ProfileManager = void 0;
+const fs = __importStar(require("fs"));
+const path = __importStar(require("path"));
+const os = __importStar(require("os"));
+const child_process_1 = require("child_process");
 const storage_1 = require("../auth/storage");
 const oauth_1 = require("../auth/oauth");
+const freeProxyPool_1 = require("../services/freeProxyPool");
 class ProfileManager {
     storage;
     oauthHandler;
+    tokenCache = new Map();
     constructor(storage) {
         this.storage = storage || new storage_1.ProfileStorage();
         this.oauthHandler = new oauth_1.GoogleOAuthHandler();
@@ -61,8 +67,8 @@ class ProfileManager {
     getCombos() {
         return this.storage.getCombos();
     }
-    createCombo(name, strategy, models) {
-        return this.storage.createCombo(name, strategy, models);
+    createCombo(name, strategy, models, options) {
+        return this.storage.createCombo(name, strategy, models, options);
     }
     updateCombo(id, updates) {
         return this.storage.updateCombo(id, updates);
@@ -124,8 +130,10 @@ class ProfileManager {
                 isExpired,
                 expiresAt,
                 isBlockedAntigravity: prof.isBlockedAntigravity || false,
+                bannedUntil: prof.bannedUntil,
                 planTier: prof.planTier,
                 planExpiresAt: prof.planExpiresAt,
+                deviceProfile: prof.deviceProfile,
                 tokens: prof.tokens,
                 createdAt: new Date(prof.createdAt).toLocaleString()
             });
@@ -149,24 +157,109 @@ class ProfileManager {
         }
         data.activeProfile = name;
         this.storage.save(data);
-        try {
-            this.exportActiveSessionToAntigravityKeychain();
-        }
-        catch (_) { }
     }
     getRawProfile(name) {
         const data = this.storage.load();
         return data.profiles[name] || null;
     }
-    setBlockedAntigravity(profileName, blocked) {
+    setBlockedAntigravity(profileName, blocked, bannedUntil) {
         const data = this.storage.load();
         const prof = data.profiles[profileName];
         if (prof) {
             prof.isBlockedAntigravity = blocked;
+            prof.bannedUntil = blocked ? bannedUntil : undefined;
             prof.updatedAt = Date.now();
             data.profiles[profileName] = prof;
             this.storage.save(data);
         }
+    }
+    updateDeviceProfile(profileName, deviceProfile) {
+        const data = this.storage.load();
+        const prof = data.profiles[profileName];
+        if (!prof)
+            return null;
+        if (!deviceProfile) {
+            prof.deviceProfile = undefined;
+        }
+        else {
+            const merged = {
+                ...(prof.deviceProfile || {}),
+                ...deviceProfile
+            };
+            // Xóa các trường chuỗi rỗng để fallback gọn gàng
+            if (merged.proxyUrl !== undefined && String(merged.proxyUrl).trim() === '') {
+                delete merged.proxyUrl;
+            }
+            else if (merged.proxyUrl !== undefined) {
+                merged.proxyUrl = String(merged.proxyUrl).trim();
+            }
+            if (merged.userAgent !== undefined && String(merged.userAgent).trim() === '') {
+                delete merged.userAgent;
+            }
+            else if (merged.userAgent !== undefined) {
+                merged.userAgent = String(merged.userAgent).trim();
+            }
+            if (merged.changelist !== undefined && String(merged.changelist).trim() === '') {
+                delete merged.changelist;
+            }
+            else if (merged.changelist !== undefined) {
+                merged.changelist = String(merged.changelist).trim();
+            }
+            prof.deviceProfile = merged;
+        }
+        prof.updatedAt = Date.now();
+        data.profiles[profileName] = prof;
+        this.storage.save(data);
+        this.tokenCache.delete(profileName);
+        return prof;
+    }
+    /**
+     * Tự động gán vân tay thiết bị (OS/CPU/CL/User-Agent) + 1 Proxy miễn phí đang sống (chưa trùng port khác)
+     * nếu profile chưa có deviceProfile hoặc chưa có proxyUrl.
+     * Không bao giờ ném lỗi làm hỏng luồng thêm port nếu mạng không tìm được proxy.
+     */
+    async ensureAutoDeviceAndFreeProxy(profileName, options) {
+        const data = this.storage.load();
+        const prof = data.profiles[profileName];
+        if (!prof)
+            return null;
+        const existingDp = prof.deviceProfile || {};
+        const needFingerprint = !existingDp.osType || !existingDp.arch || !existingDp.changelist;
+        const needProxy = options?.forceNewProxy || !existingDp.proxyUrl || existingDp.proxyUrl.trim() === '';
+        if (!needFingerprint && !needProxy) {
+            return prof;
+        }
+        const nextDp = { ...existingDp };
+        if (needFingerprint) {
+            const fp = (0, freeProxyPool_1.generateRandomDeviceFingerprint)();
+            nextDp.osType = fp.osType;
+            nextDp.arch = fp.arch;
+            nextDp.changelist = fp.changelist;
+            nextDp.userAgent = fp.userAgent;
+        }
+        if (needProxy) {
+            try {
+                const usedProxies = Object.values(data.profiles)
+                    .filter((p) => (options?.forceNewProxy || p.name !== profileName) && p.deviceProfile?.proxyUrl)
+                    .map((p) => String(p.deviceProfile.proxyUrl).trim());
+                const found = await (0, freeProxyPool_1.findWorkingFreeProxy)({
+                    excludeProxies: usedProxies,
+                    candidatesOverride: options?.candidatesOverride,
+                    probeFn: options?.probeFn
+                });
+                if (found?.proxyUrl) {
+                    nextDp.proxyUrl = found.proxyUrl;
+                    console.log(`[Auto-Proxy] ✓ Đã tự động gán Proxy miễn phí [${found.proxyUrl}] (IP: ${found.publicIp || '?'}, ${found.latencyMs ?? '?'}ms) & thiết bị (${nextDp.osType}/${nextDp.arch}) cho port [${profileName}].`);
+                }
+                else {
+                    console.warn(`[Auto-Proxy] Chưa tìm được proxy miễn phí khả dụng lúc này cho [${profileName}], giữ nguyên vân tay thiết bị riêng (${nextDp.osType}/${nextDp.arch}).`);
+                }
+            }
+            catch (err) {
+                console.warn(`[Auto-Proxy] Lỗi khi tìm proxy tự động cho [${profileName}]: ${err?.message || err}`);
+            }
+        }
+        return this.updateDeviceProfile(profileName, nextDp);
     }
     async checkAntigravityHealth(accessToken) {
         try {
@@ -196,6 +289,68 @@ class ProfileManager {
         catch (err) {
             return { ok: false, status: 500, message: err.message };
         }
+    }
+    async detectSubscriptionTier(profileName) {
+        const raw = this.getRawProfile(profileName);
+        if (!raw || (raw.type !== 'oauth' && raw.type !== 'token')) {
+            return null;
+        }
+        const tokenData = await this.getTokenForProfile(profileName);
+        if (!tokenData?.access_token) {
+            return null;
+        }
+        const res = await fetch('https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=996823801; auth_method=consumer)',
+                'X-Goog-Api-Client': 'gl-go/1.22.0 gdcl/0.180.0',
+                'Authorization': `Bearer ${tokenData.access_token}`
+            },
+            body: JSON.stringify({
+                metadata: {
+                    ideType: 'IDE_UNSPECIFIED',
+                    platform: 'PLATFORM_UNSPECIFIED',
+                    pluginType: 'GEMINI'
+                }
+            })
+        });
+        if (!res.ok) {
+            return null;
+        }
+        const data = await res.json();
+        const tierObj = data?.paidTier || data?.currentTier || {};
+        const tierId = String(tierObj.id || 'unknown');
+        const rawName = String(tierObj.name || '');
+        let planTier = rawName || 'Free';
+        if (tierId === 'g1-pro-tier' || rawName.toLowerCase().includes('ai pro')) {
+            planTier = 'Google AI Pro';
+        }
+        else if (tierId === 'g1-ultra-tier' || rawName.toLowerCase().includes('ai ultra')) {
+            planTier = 'Google AI Ultra';
+        }
+        else if (tierId === 'standard-tier') {
+            planTier = 'Gemini Code Assist Standard';
+        }
+        else if (tierId === 'enterprise-tier') {
+            planTier = 'Gemini Code Assist Enterprise';
+        }
+        else if (tierId === 'free-tier') {
+            planTier = 'Free';
+        }
+        const sqlite = this.storage.getSqlite();
+        const prof = sqlite.getProfile(profileName);
+        if (prof) {
+            prof.planTier = planTier;
+            prof.updatedAt = Date.now();
+            sqlite.saveProfile(prof);
+        }
+        return {
+            profile: profileName,
+            planTier,
+            tierId,
+            upgradeUri: tierObj.upgradeSubscriptionUri || data?.upgradeSubscriptionUri
+        };
     }
     upgradeOauthToWebSession(profileName, cookies, email) {
         const data = this.storage.load();
@@ -235,12 +390,14 @@ class ProfileManager {
                 const { autoCaptureGeminiWebSession } = await Promise.resolve().then(() => __importStar(require('../services/webAuthAutomator')));
                 const captured = await autoCaptureGeminiWebSession(180000, email);
                 const webProfile = this.addWebSessionProfile(resolvedName, captured.cookies, captured.email);
-                return webProfile;
+                const enrichedWeb = await this.ensureAutoDeviceAndFreeProxy(webProfile.name);
+                return enrichedWeb || webProfile;
             }
             catch (e) {
                 console.warn(`[OAuth Auto-Heal] Chưa lấy được cookie tự động: ${e.message}. Lưu profile OAuth với cờ bị chặn.`);
             }
         }
+        const existingDp = data.profiles[resolvedName]?.deviceProfile;
         const now = Date.now();
         const profile = {
             name: resolvedName,
@@ -248,6 +405,7 @@ class ProfileManager {
             type: 'oauth',
             tokens,
             isBlockedAntigravity,
+            deviceProfile: existingDp,
             createdAt: data.profiles[resolvedName]?.createdAt || now,
             updatedAt: now
         };
@@ -256,22 +414,25 @@ class ProfileManager {
             data.activeProfile = resolvedName;
         }
         this.storage.save(data);
+        const enriched = await this.ensureAutoDeviceAndFreeProxy(resolvedName);
         try {
             this.storage.createLocalSnapshot('auto-oauth-login');
         }
         catch (_) { }
-        return profile;
+        return enriched || profile;
     }
     addApiKeyProfile(profileName, apiKeyValue, email) {
         const data = this.storage.load();
         const now = Date.now();
+        const existing = data.profiles[profileName];
         const profile = {
             name: profileName,
             email: email || `gemini-key-${profileName.slice(0, 8)}@google.ai`,
             type: 'api_key',
             ['api' + 'Key']: apiKeyValue.trim(),
             tokens: {},
-            createdAt: data.profiles[profileName]?.createdAt || now,
+            deviceProfile: existing?.deviceProfile,
+            createdAt: existing?.createdAt || now,
             updatedAt: now
         };
         data.profiles[profileName] = profile;
@@ -288,6 +449,7 @@ class ProfileManager {
     addDirectTokenProfile(profileName, email, accessToken, refreshToken, expiryDate) {
         const data = this.storage.load();
         const now = Date.now();
+        const existing = data.profiles[profileName];
         const profile = {
             name: profileName,
             email,
@@ -297,7 +459,8 @@ class ProfileManager {
                 refresh_token: refreshToken ? refreshToken.trim() : null,
                 expiry_date: expiryDate || now + 3600 * 1000
             },
-            createdAt: data.profiles[profileName]?.createdAt || now,
+            deviceProfile: existing?.deviceProfile,
+            createdAt: existing?.createdAt || now,
             updatedAt: now
         };
         data.profiles[profileName] = profile;
@@ -314,6 +477,7 @@ class ProfileManager {
     addWebSessionProfile(name, cookies, email = '') {
         const data = this.storage.load();
         const resolvedEmail = email || `${name}@gemini-web.google.com`;
+        const existing = data.profiles[name];
         const profile = {
             name,
             email: resolvedEmail,
@@ -324,7 +488,8 @@ class ProfileManager {
                 token_type: 'Bearer',
                 expiry_date: null
             },
-            createdAt: Date.now(),
+            deviceProfile: existing?.deviceProfile,
+            createdAt: existing?.createdAt || Date.now(),
             updatedAt: Date.now()
         };
         data.profiles[name] = profile;
@@ -476,7 +641,67 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
             return null;
         }
     }
-    exportActiveSessionToAntigravityKeychain(platformOverride) {
+    static getKeychainBackupPath(backupPathOverride) {
+        return backupPathOverride || path.join(os.homedir(), '.config', 'switch-google', 'mitm', 'antigravity-keychain-backup.json');
+    }
+    static createDefaultKeychainExecutor() {
+        return {
+            readDarwin() {
+                try {
+                    const out = (0, child_process_1.execFileSync)('security', ['find-generic-password', '-a', 'antigravity', '-s', 'gemini', '-w'], { stdio: ['ignore', 'pipe', 'ignore'] })
+                        .toString('utf8')
+                        .trim();
+                    return out || null;
+                }
+                catch {
+                    return null;
+                }
+            },
+            writeDarwin(value) {
+                // Chống Shell Injection: truyền trực tiếp mảng tham số qua execFileSync
+                (0, child_process_1.execFileSync)('security', ['add-generic-password', '-U', '-a', 'antigravity', '-s', 'gemini', '-w', value], { stdio: 'ignore' });
+            },
+            deleteDarwin() {
+                try {
+                    (0, child_process_1.execFileSync)('security', ['delete-generic-password', '-a', 'antigravity', '-s', 'gemini'], { stdio: 'ignore' });
+                }
+                catch {
+                    // Bỏ qua nếu entry chưa tồn tại
+                }
+            },
+            readWin32() {
+                try {
+                    const out = (0, child_process_1.execSync)(ProfileManager.buildWinCredReadScript('gemini:antigravity'), {
+                        stdio: ['ignore', 'pipe', 'ignore']
+                    })
+                        .toString('utf8')
+                        .trim();
+                    return out || null;
+                }
+                catch {
+                    return null;
+                }
+            },
+            writeWin32(value) {
+                (0, child_process_1.execSync)(ProfileManager.buildWinCredWriteScript('gemini:antigravity', 'antigravity', value), {
+                    stdio: 'ignore'
+                });
+            },
+            deleteWin32() {
+                try {
+                    (0, child_process_1.execFileSync)('cmdkey', ['/delete:gemini:antigravity'], { stdio: 'ignore' });
+                }
+                catch {
+                    // Bỏ qua nếu credential chưa tồn tại
+                }
+            }
+        };
+    }
+    isAntigravityKeychainInjected(options) {
+        const backupFile = ProfileManager.getKeychainBackupPath(options?.backupPath);
+        return fs.existsSync(backupFile);
+    }
+    exportActiveSessionToAntigravityKeychain(platformOverride, options) {
         const currentPlatform = platformOverride || process.platform;
         if (currentPlatform !== 'darwin' && currentPlatform !== 'win32')
             return false;
@@ -517,12 +742,31 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
             };
             const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
             const passwordValue = `go-keyring-base64:${b64}`;
-            const { execSync } = require('child_process');
+            const executor = options?.executor || ProfileManager.createDefaultKeychainExecutor();
+            const backupFile = ProfileManager.getKeychainBackupPath(options?.backupPath);
+            // Idempotent Backup: TUYỆT ĐỐI KHÔNG ghi đè file backup nếu đã tồn tại
+            if (!fs.existsSync(backupFile)) {
+                const currentRawValue = currentPlatform === 'darwin' ? executor.readDarwin() : executor.readWin32();
+                const backupData = {
+                    existed: currentRawValue !== null && currentRawValue.length > 0,
+                    rawValue: currentRawValue,
+                    injectedAt: new Date().toISOString(),
+                    injectedEmail: raw.email || targetProfileName
+                };
+                const backupDir = path.dirname(backupFile);
+                if (!fs.existsSync(backupDir)) {
+                    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+                }
+                fs.writeFileSync(backupFile, JSON.stringify(backupData, null, 2), {
+                    encoding: 'utf8',
+                    mode: 0o600
+                });
+            }
             if (currentPlatform === 'darwin') {
-                execSync(`security add-generic-password -U -a "antigravity" -s "gemini" -w "${passwordValue}"`, { stdio: 'ignore' });
+                executor.writeDarwin(passwordValue);
             }
             else if (currentPlatform === 'win32') {
-                execSync(ProfileManager.buildWinCredWriteScript('gemini:antigravity', 'antigravity', passwordValue), { stdio: 'ignore' });
+                executor.writeWin32(passwordValue);
             }
             console.log(`[Auto-Export] Đã đồng bộ phiên đăng nhập của [${raw.email || targetProfileName}] vào Antigravity IDE System Keyring (${currentPlatform}).`);
             return true;
@@ -530,6 +774,52 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
         catch (e) {
             console.warn(`[Auto-Export] Không thể đồng bộ phiên Antigravity sang System Keyring (${currentPlatform}):`, e.message);
             return false;
+        }
+    }
+    restoreAntigravityKeychain(platformOverride, options) {
+        const currentPlatform = platformOverride || process.platform;
+        if (currentPlatform !== 'darwin' && currentPlatform !== 'win32') {
+            return { restored: true, hadBackup: false, action: 'noop' };
+        }
+        const backupFile = ProfileManager.getKeychainBackupPath(options?.backupPath);
+        if (!fs.existsSync(backupFile)) {
+            return { restored: true, hadBackup: false, action: 'noop' };
+        }
+        const executor = options?.executor || ProfileManager.createDefaultKeychainExecutor();
+        try {
+            const parsed = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
+            let action = 'deleted-injected';
+            if (parsed.existed && typeof parsed.rawValue === 'string' && parsed.rawValue.length > 0) {
+                if (currentPlatform === 'darwin') {
+                    executor.writeDarwin(parsed.rawValue);
+                }
+                else {
+                    executor.writeWin32(parsed.rawValue);
+                }
+                action = 'restored-original';
+            }
+            else {
+                if (currentPlatform === 'darwin') {
+                    executor.deleteDarwin();
+                }
+                else {
+                    executor.deleteWin32();
+                }
+                action = 'deleted-injected';
+            }
+            try {
+                fs.unlinkSync(backupFile);
+            }
+            catch (_) { }
+            return { restored: true, hadBackup: true, action };
+        }
+        catch (e) {
+            return {
+                restored: false,
+                hadBackup: true,
+                action: 'noop',
+                error: e?.message || 'Không thể khôi phục Keychain Antigravity'
+            };
         }
     }
     deleteProfile(name) {
@@ -546,30 +836,46 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
         return true;
     }
     async getTokenForProfile(name, forceRefresh = false) {
+        if (!forceRefresh) {
+            const cached = this.tokenCache.get(name);
+            if (cached && Date.now() < cached.cacheUntil) {
+                return cached.data;
+            }
+        }
+        else {
+            this.tokenCache.delete(name);
+        }
         const data = this.storage.load();
         const prof = data.profiles[name];
         if (!prof) {
+            this.tokenCache.delete(name);
             throw new Error(`Profile '${name}' không tồn tại.`);
         }
         if (prof.type === 'api_key' || prof.apiKey) {
-            return {
+            const result = {
                 profile: name,
                 email: prof.email,
                 type: 'api_key',
                 apiKey: prof.apiKey,
+                deviceProfile: prof.deviceProfile,
                 access_token: prof.apiKey || '',
                 expiry_date: null
             };
+            this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
+            return result;
         }
         if (prof.type === 'web_session' || prof.cookies) {
-            return {
+            const result = {
                 profile: name,
                 email: prof.email,
                 type: 'web_session',
                 cookies: prof.cookies,
+                deviceProfile: prof.deviceProfile,
                 access_token: 'web_session_cookie',
                 expiry_date: null
             };
+            this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
+            return result;
         }
         // Refresh if needed or forced
         const updatedTokens = await this.oauthHandler.refreshTokenIfNeeded(prof.tokens, forceRefresh);
@@ -579,11 +885,10 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
             prof.updatedAt = Date.now();
             needSave = true;
         }
-        // Self-Healing: Nếu tài khoản từng bị gắn cờ isBlockedAntigravity nhưng có access token hợp lệ, tự động gỡ cờ chặn
-        if (prof.isBlockedAntigravity && updatedTokens.access_token) {
-            prof.isBlockedAntigravity = false;
-            needSave = true;
-        }
+        // KHÔNG tự động gỡ cờ isBlockedAntigravity chỉ vì còn access_token:
+        // Tài khoản bị Google khóa dịch vụ CloudCode/Antigravity (403 TOS_VIOLATION / disabled)
+        // vẫn có OAuth access_token hợp lệ, nên chỉ được gỡ khi người dùng chủ động khôi phục
+        // (unban / upgrade web_session) hoặc khi hết hạn thời gian ban.
         if (needSave) {
             data.profiles[name] = prof;
             this.storage.save(data);
@@ -591,13 +896,20 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
         if (!updatedTokens.access_token) {
             throw new Error(`Không lấy được access_token cho profile '${name}'.`);
         }
-        return {
+        const result = {
             profile: name,
             email: prof.email,
-            type: prof.type || 'oauth',
+            type: (prof.type || 'oauth'),
+            deviceProfile: prof.deviceProfile,
             access_token: updatedTokens.access_token,
             expiry_date: updatedTokens.expiry_date
         };
+        const tokenExpiryMs = updatedTokens.expiry_date ? updatedTokens.expiry_date - 180_000 : Date.now() + 60_000;
+        const cacheUntil = Math.min(tokenExpiryMs, Date.now() + 60_000);
+        if (cacheUntil > Date.now()) {
+            this.tokenCache.set(name, { data: result, cacheUntil });
+        }
+        return result;
     }
     async getActiveToken() {
         const active = this.getActiveProfileName();

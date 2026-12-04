@@ -5,24 +5,25 @@
 (function () {
   const STRATEGY_EXPLANATIONS = {
     'least-traffic':
-      'Least-Traffic: tự động chọn cổng có lượng token thấp nhất để san tải đồng đều và cách ly lỗi 429.',
+      'Cân Bằng Tải: tự động chọn cổng có lượng token thấp nhất để san tải đồng đều và cách ly lỗi 429.',
     'round-robin':
-      'Round-Robin: xoay vòng tuần tự qua các cổng đang sẵn sàng theo định mức req và token mỗi lượt.',
+      'Xoay Vòng: luân phiên tuần tự qua các cổng đang sẵn sàng theo định mức req và token mỗi lượt.',
     fallback:
-      'Fallback: dồn tải vào cổng ưu tiên số 1, chỉ chuyển mạch sang cổng dự phòng khi gặp 429/hết quota.',
+      'Dự Phòng: dồn tải vào cổng ưu tiên số 1, chỉ chuyển mạch sang cổng dự phòng khi gặp 429/hết quota.',
     fixed:
-      'Fixed: ghim toàn bộ lưu lượng vào duy nhất một cổng mặc định đang chọn.'
+      'Cố Định: ghim toàn bộ lưu lượng vào duy nhất một cổng mặc định đang chọn.'
   };
 
   let currentRackViewMode = localStorage.getItem('switch_ports_view_mode') || 'single';
   let lastPortsSignature = '';
   let lastTopoSignature = '';
+  let inspectorDirtyForProfile = null;
 
   const LCM_MODE_LABELS = {
-    'least-traffic': 'BALANCED',
-    'round-robin': 'ROUND-ROBIN',
-    fallback: 'FALLBACK',
-    fixed: 'FIXED'
+    'least-traffic': 'CÂN BẰNG TẢI',
+    'round-robin': 'XOAY VÒNG',
+    fallback: 'DỰ PHÒNG',
+    fixed: 'CỐ ĐỊNH'
   };
 
   /* --- Strategy & Rotation Controls --- */
@@ -54,15 +55,32 @@
       parseInt(document.getElementById('config-requests-per-turn')?.value, 10) || 1;
     const tokensPerTurn =
       parseInt(document.getElementById('config-tokens-per-turn')?.value, 10) || 50000;
+    const safeGuardEl = document.getElementById('config-safeguard-enabled');
+    const safeGuardEnabled = safeGuardEl ? Boolean(safeGuardEl.checked) : true;
+    const maxRpmPerAccount =
+      parseInt(document.getElementById('config-max-rpm')?.value, 10) || 12;
+    const minPacingSeconds =
+      Math.max(0, parseInt(document.getElementById('config-min-pacing')?.value, 10) || 0);
+    const maxConcurrentPerAccount =
+      parseInt(document.getElementById('config-max-concurrent')?.value, 10) || 1;
 
     try {
       const res = await fetch('/api/rotation/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategy, requestsPerTurn, tokensPerTurn })
+        body: JSON.stringify({
+          strategy,
+          requestsPerTurn,
+          tokensPerTurn,
+          safeGuardEnabled,
+          maxRpmPerAccount,
+          minPacingSeconds,
+          maxConcurrentPerAccount
+        })
       });
       if (res.ok) {
-        window.SG.toast(`Đã lưu chiến lược ${strategy.toUpperCase()}`);
+        const label = LCM_MODE_LABELS[strategy] || strategy.toUpperCase();
+        window.SG.toast(`Đã lưu chiến lược ${label} & Bảo vệ lưu lượng`);
         window.fetchSwitchStatus();
       } else {
         window.SG.toast('Không thể lưu cấu hình luân phiên', 'error');
@@ -85,8 +103,16 @@
       if (!window.SG.rotationConfigLoaded && data.rotationConfig) {
         const reqEl = document.getElementById('config-requests-per-turn');
         const tokEl = document.getElementById('config-tokens-per-turn');
+        const sgEl = document.getElementById('config-safeguard-enabled');
+        const rpmEl = document.getElementById('config-max-rpm');
+        const paceEl = document.getElementById('config-min-pacing');
+        const concEl = document.getElementById('config-max-concurrent');
         if (reqEl) reqEl.value = data.rotationConfig.requestsPerTurn;
         if (tokEl) tokEl.value = data.rotationConfig.tokensPerTurn;
+        if (sgEl && data.rotationConfig.safeGuardEnabled !== undefined) sgEl.checked = Boolean(data.rotationConfig.safeGuardEnabled);
+        if (rpmEl && data.rotationConfig.maxRpmPerAccount !== undefined) rpmEl.value = data.rotationConfig.maxRpmPerAccount;
+        if (paceEl && data.rotationConfig.minPacingSeconds !== undefined) paceEl.value = data.rotationConfig.minPacingSeconds;
+        if (concEl && data.rotationConfig.maxConcurrentPerAccount !== undefined) concEl.value = data.rotationConfig.maxConcurrentPerAccount;
         window.SG.rotationConfigLoaded = true;
       }
 
@@ -204,7 +230,10 @@
         p.isBlockedAntigravity,
         p.linkStatus,
         p.totalTokens,
-        p.totalRequests
+        p.totalRequests,
+        p.deviceProfile?.proxyUrl || '',
+        p.deviceProfile?.osType || '',
+        p.deviceProfile?.arch || ''
       ])
     });
     if (nextSig === lastPortsSignature) {
@@ -234,7 +263,8 @@
         const portCode = String(p.portNumber).padStart(2, '0');
         const shortName = esc((p.email || p.profile).split('@')[0]);
         const isExt = p.type === 'ext_provider' || p.profile.startsWith('ext:');
-        const portTypeLabel = isExt ? 'EXT' : (p.type === 'web_session' ? 'WEB' : p.type);
+        const hasDedicatedProxy = Boolean(p.deviceProfile && p.deviceProfile.proxyUrl && p.deviceProfile.proxyUrl.trim());
+        const portTypeLabel = isExt ? 'EXT' : (p.type === 'web_session' ? 'WEB' : (hasDedicatedProxy ? `${p.type}·IP` : p.type));
 
         let etherClass = isExt ? 'ether-ext' : 'ether-up';
         let leftLedClass = isExt ? 'led-blue' : 'led-up';
@@ -292,8 +322,15 @@
   }
 
   /* --- Slide-Out Port Inspector Drawer --- */
+  window.markInspectorDirty = function () {
+    if (window.SG && window.SG.inspectedProfile) {
+      inspectorDirtyForProfile = window.SG.inspectedProfile;
+    }
+  };
+
   window.openPortInspector = function (profile) {
     window.SG.inspectedProfile = profile;
+    inspectorDirtyForProfile = null;
     document.getElementById('inspector-backdrop')?.classList.add('open');
     const drawer = document.getElementById('port-inspector');
     if (drawer) {
@@ -301,11 +338,12 @@
       drawer.setAttribute('aria-hidden', 'false');
     }
     renderEtherlightingSwitch(window.SG.cachedPorts, null, document.getElementById('lcm-model-name')?.textContent);
-    renderPortInspector();
+    renderPortInspector(true);
   };
 
   window.closePortInspector = function () {
     window.SG.inspectedProfile = null;
+    inspectorDirtyForProfile = null;
     document.getElementById('inspector-backdrop')?.classList.remove('open');
     const drawer = document.getElementById('port-inspector');
     if (drawer) {
@@ -317,9 +355,29 @@
     }
   };
 
-  function renderPortInspector() {
+  function isInspectorInputFocused() {
+    const drawer = document.getElementById('port-inspector');
+    const active = document.activeElement;
+    return Boolean(
+      drawer &&
+        active &&
+        drawer.contains(active) &&
+        ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)
+    );
+  }
+
+  function isInspectorBusyOrDirty(profile) {
+    if (isInspectorInputFocused()) return true;
+    if (inspectorDirtyForProfile && inspectorDirtyForProfile === profile) return true;
+    const resultBox = document.getElementById('dp-proxy-test-result');
+    if (resultBox && resultBox.style.display && resultBox.style.display !== 'none') return true;
+    return false;
+  }
+
+  function renderPortInspector(forceRender = false) {
     const profile = window.SG.inspectedProfile;
     if (!profile) return;
+    if (!forceRender && isInspectorBusyOrDirty(profile)) return;
     const p = (window.SG.cachedPorts || []).find((item) => item.profile === profile);
     const titleEl = document.getElementById('inspector-port-title');
     const subEl = document.getElementById('inspector-port-sub');
@@ -409,6 +467,69 @@
         </button>
         ${!isExt ? `<button class="btn btn-danger" onclick="deleteAccount(decodeURIComponent('${safeProfile}'))">Xóa tài khoản khỏi Switch</button>` : ''}
       </div>
+
+      ${
+        !isExt
+          ? (() => {
+              const dp = p.deviceProfile || {};
+              const osVal = dp.osType || 'darwin';
+              const archVal = dp.arch || 'arm64';
+              const clVal = dp.changelist || '';
+              const uaVal = dp.userAgent || '';
+              const proxyVal = dp.proxyUrl || '';
+              const hasProxy = Boolean(proxyVal.trim());
+              return `
+      <div class="inspector-section-title" style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+        <span>🛡️ Vân tay Thiết bị &amp; Proxy IP Riêng</span>
+        <span class="badge ${hasProxy ? 'badge-success' : 'badge-neutral'}" style="font-size: 0.68rem;">${hasProxy ? 'PROXY ON' : 'IP MẶC ĐỊNH'}</span>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--surface-alt, rgba(15, 23, 42, 0.04)); border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+          <div>
+            <label class="field-label" for="dp-os-type" style="font-size: 0.72rem;">Hệ điều hành (OS)</label>
+            <select id="dp-os-type" class="input-control" style="font-size: 0.78rem; padding: 6px 8px;" onchange="markInspectorDirty()">
+              <option value="darwin" ${osVal === 'darwin' ? 'selected' : ''}>macOS (darwin)</option>
+              <option value="win32" ${osVal === 'win32' ? 'selected' : ''}>Windows (win32)</option>
+              <option value="linux" ${osVal === 'linux' ? 'selected' : ''}>Linux (linux)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="dp-arch" style="font-size: 0.72rem;">Kiến trúc CPU</label>
+            <select id="dp-arch" class="input-control" style="font-size: 0.78rem; padding: 6px 8px;" onchange="markInspectorDirty()">
+              <option value="arm64" ${archVal === 'arm64' ? 'selected' : ''}>ARM64 (Apple Silicon / ARM)</option>
+              <option value="x64" ${archVal === 'x64' ? 'selected' : ''}>x64 (Intel / AMD)</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label" for="dp-changelist" style="font-size: 0.72rem;">Build Changelist (CL)</label>
+          <input type="text" id="dp-changelist" class="input-control input-mono" style="font-size: 0.76rem; padding: 6px 8px;" placeholder="Ví dụ: 996823801 (để trống = tự động)" value="${esc(clVal)}" oninput="markInspectorDirty()" />
+        </div>
+
+        <div>
+          <label class="field-label" for="dp-user-agent" style="font-size: 0.72rem;">User-Agent tùy biến (tùy chọn)</label>
+          <input type="text" id="dp-user-agent" class="input-control input-mono" style="font-size: 0.74rem; padding: 6px 8px;" placeholder="Mặc định tự ghép từ OS / CPU / CL ở trên" value="${esc(uaVal)}" oninput="markInspectorDirty()" />
+        </div>
+
+        <div>
+          <label class="field-label" for="dp-proxy-url" style="font-size: 0.72rem;">Proxy IP Riêng (HTTP / HTTPS)</label>
+          <input type="text" id="dp-proxy-url" class="input-control input-mono" style="font-size: 0.76rem; padding: 6px 8px;" placeholder="http://user:pass@ip:port, ip:port hoặc ip:port:user:pass" value="${esc(proxyVal)}" oninput="markInspectorDirty()" />
+        </div>
+
+        <div id="dp-proxy-test-result" style="display: none; font-size: 0.74rem; padding: 6px 8px; border-radius: 6px;"></div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 2px;">
+          <button type="button" class="btn btn-sm" onclick="randomizeDeviceProfileFields()">🎲 Sinh Ngẫu Nhiên</button>
+          <button type="button" class="btn btn-sm" id="btn-auto-free-proxy" onclick="autoAssignFreeProxyForPort(decodeURIComponent('${safeProfile}'))">⚡ Tự Tìm Free Proxy</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="btn-test-port-proxy" style="width: 100%;" onclick="testPortDeviceProxy(decodeURIComponent('${safeProfile}'))">🌐 Test IP Proxy Hiện Tại</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-save-device-profile" style="width: 100%;" onclick="savePortDeviceProfile(decodeURIComponent('${safeProfile}'))">💾 Lưu Thiết Bị &amp; Proxy Cổng Này</button>
+      </div>
+              `;
+            })()
+          : ''
+      }
 
       <div class="inspector-section-title">Giao dịch gần đây của cổng</div>
       <div style="display: flex; flex-direction: column; gap: 6px;">
@@ -1000,9 +1121,20 @@
     if (progress) progress.style.display = 'none';
     const btn = document.getElementById('btn-start-auto-web');
     if (btn) btn.disabled = false;
+    const staleWarning = document.getElementById('web-capture-stale-warning');
+    if (staleWarning) staleWarning.style.display = 'none';
     const input = document.getElementById('manual-web-cookie');
     if (input) input.value = '';
     window.openModalById('modal-web-upgrade');
+    // Kiểm tra ngay xem có phiên Chrome nào đang mở sẵn không
+    fetch('/api/login/web/status')
+      .then((r) => r.json())
+      .then((st) => {
+        if (st && st.active && staleWarning) {
+          staleWarning.style.display = 'block';
+        }
+      })
+      .catch(() => {});
   };
 
   window.closeWebUpgradeModal = function () {
@@ -1010,22 +1142,27 @@
     window.SG.currentUpgradeProfile = null;
   };
 
-  window.startAutoWebCapture = async function () {
+  window.startAutoWebCapture = async function (forceRestart = false) {
     const profile = window.SG.currentUpgradeProfile;
     if (!profile) return;
     const btn = document.getElementById('btn-start-auto-web');
     const progress = document.getElementById('auto-web-progress');
     const statusText = document.getElementById('auto-web-status-text');
+    const staleWarning = document.getElementById('web-capture-stale-warning');
+    if (staleWarning) staleWarning.style.display = 'none';
     if (btn) btn.disabled = true;
     if (progress) progress.style.display = 'flex';
     if (statusText) {
-      statusText.textContent = 'Đang mở Chrome... Hãy đăng nhập và mở gemini.google.com trên cửa sổ vừa xuất hiện.';
+      statusText.textContent = forceRestart
+        ? 'Đang dọn dẹp tiến trình cũ và mở Chrome an toàn...'
+        : 'Đang mở Chrome... Hãy đăng nhập và mở gemini.google.com trên cửa sổ vừa xuất hiện.';
     }
 
     try {
       const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/upgrade-web`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceRestart })
       });
       const data = await res.json();
       if (res.ok) {
@@ -1034,6 +1171,9 @@
         window.fetchSwitchStatus();
         window.runPingSingle(profile);
       } else {
+        if (staleWarning && (res.status === 409 || (data.error && (data.error.includes('tiến trình') || data.error.includes('Hết thời gian') || data.error.includes('không an toàn'))))) {
+          staleWarning.style.display = 'block';
+        }
         if (statusText) statusText.textContent = `Lỗi: ${data.error || 'Không thể chuyển đổi'}`;
         if (btn) btn.disabled = false;
         window.SG.toast(data.error || 'Không thể chuyển đổi Web Mode', 'error');
@@ -1042,6 +1182,35 @@
       if (statusText) statusText.textContent = `Lỗi kết nối: ${err.message}`;
       if (btn) btn.disabled = false;
       window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  window.forceRestartAutoWebCapture = async function () {
+    return window.startAutoWebCapture(true);
+  };
+
+  window.focusManualWebCookie = function () {
+    const input = document.getElementById('manual-web-cookie');
+    if (input) {
+      input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      input.focus();
+    }
+  };
+
+  window.cancelActiveWebCapture = async function () {
+    try {
+      const res = await fetch('/api/login/web/cancel', { method: 'POST' });
+      const data = await res.json();
+      window.SG.toast(data.message || 'Đã hủy phiên đăng nhập.');
+      const btn = document.getElementById('btn-start-auto-web');
+      const progress = document.getElementById('auto-web-progress');
+      const staleWarning = document.getElementById('web-capture-stale-warning');
+      if (btn) btn.disabled = false;
+      if (progress) progress.style.display = 'none';
+      // BUG-02: Sau khi hủy thành công, ẩn cảnh báo treo tiến trình để UX đúng trạng thái sạch
+      if (staleWarning) staleWarning.style.display = 'none';
+    } catch (err) {
+      window.SG.toast(`Lỗi khi hủy phiên: ${err.message}`, 'error');
     }
   };
 
@@ -1071,6 +1240,165 @@
       }
     } catch (err) {
       window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  /* --- Per-Port Device Fingerprint & Dedicated Proxy IP --- */
+  window.randomizeDeviceProfileFields = function () {
+    const presets = [
+      { osType: 'darwin', arch: 'arm64' },
+      { osType: 'darwin', arch: 'x64' },
+      { osType: 'win32', arch: 'x64' },
+      { osType: 'linux', arch: 'x64' },
+      { osType: 'linux', arch: 'arm64' }
+    ];
+    const pick = presets[Math.floor(Math.random() * presets.length)];
+    const cl = String(996000000 + Math.floor(Math.random() * 2000000));
+    const versions = ['1.3.2', '1.3.3', '1.3.4', '1.3.5'];
+    const ver = versions[Math.floor(Math.random() * versions.length)];
+    const ua = `antigravity/cli/${ver} (aidev_client; os_type=${pick.osType}; arch=${pick.arch}; cl=${cl}; auth_method=consumer)`;
+
+    const osEl = document.getElementById('dp-os-type');
+    const archEl = document.getElementById('dp-arch');
+    const clEl = document.getElementById('dp-changelist');
+    const uaEl = document.getElementById('dp-user-agent');
+    if (osEl) osEl.value = pick.osType;
+    if (archEl) archEl.value = pick.arch;
+    if (clEl) clEl.value = cl;
+    if (uaEl) uaEl.value = ua;
+    window.markInspectorDirty();
+    window.SG.toast(`Đã sinh ngẫu nhiên thiết bị (${pick.osType}/${pick.arch} · CL ${cl}) — bấm Lưu để áp dụng`);
+  };
+
+  window.savePortDeviceProfile = async function (profile) {
+    const btn = document.getElementById('btn-save-device-profile');
+    const osType = document.getElementById('dp-os-type')?.value || 'darwin';
+    const arch = document.getElementById('dp-arch')?.value || 'arm64';
+    const changelist = document.getElementById('dp-changelist')?.value.trim() || '';
+    const userAgent = document.getElementById('dp-user-agent')?.value.trim() || '';
+    const proxyUrl = document.getElementById('dp-proxy-url')?.value.trim() || '';
+
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/device`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ osType, arch, changelist, userAgent, proxyUrl })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        inspectorDirtyForProfile = null;
+        window.SG.toast(
+          proxyUrl
+            ? `✓ Đã lưu thiết bị (${osType}/${arch}) & Proxy IP riêng cho [${profile}]`
+            : `✓ Đã lưu thiết bị (${osType}/${arch}) cho [${profile}]`
+        );
+        await window.fetchSwitchStatus();
+        renderPortInspector(true);
+      } else {
+        window.SG.toast(data.error || 'Không thể lưu cấu hình thiết bị', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  window.testPortDeviceProxy = async function (profile) {
+    const btn = document.getElementById('btn-test-port-proxy');
+    const box = document.getElementById('dp-proxy-test-result');
+    const proxyUrl = document.getElementById('dp-proxy-url')?.value.trim() || '';
+    window.markInspectorDirty();
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Đang kiểm tra...';
+    }
+    if (box) {
+      box.style.display = 'block';
+      box.style.background = 'rgba(59, 130, 246, 0.1)';
+      box.style.color = 'var(--text-secondary)';
+      box.textContent = proxyUrl ? 'Đang kiểm tra IP đầu ra qua Proxy...' : 'Đang kiểm tra IP công cộng mặc định...';
+    }
+
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/device/test-proxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proxyUrl })
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        if (box) {
+          box.style.background = 'rgba(16, 185, 129, 0.12)';
+          box.style.color = '#10b981';
+          box.textContent = `✓ Kết nối OK (${data.latencyMs}ms) · IP đầu ra: ${data.publicIp}${data.viaProxy ? ' (Qua Proxy riêng)' : ' (IP máy chủ)'}`;
+        }
+        window.SG.toast(`IP đầu ra: ${data.publicIp} (${data.latencyMs}ms)`);
+      } else {
+        if (box) {
+          box.style.background = 'rgba(239, 68, 68, 0.12)';
+          box.style.color = '#ef4444';
+          box.textContent = `✕ Lỗi Proxy: ${data.error || 'Không kết nối được'}`;
+        }
+        window.SG.toast(`Lỗi Proxy: ${data.error || 'Không kết nối được'}`, 'error');
+      }
+    } catch (err) {
+      if (box) {
+        box.style.background = 'rgba(239, 68, 68, 0.12)';
+        box.style.color = '#ef4444';
+        box.textContent = `✕ Lỗi kết nối: ${err.message}`;
+      }
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '🌐 Test IP Proxy Hiện Tại';
+      }
+    }
+  };
+
+  window.autoAssignFreeProxyForPort = async function (profile) {
+    const btn = document.getElementById('btn-auto-free-proxy');
+    const box = document.getElementById('dp-proxy-test-result');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Đang tìm Proxy...';
+    }
+    if (box) {
+      box.style.display = 'block';
+      box.style.background = 'rgba(59, 130, 246, 0.1)';
+      box.style.color = 'var(--text-secondary)';
+      box.textContent = 'Đang tự động quét & kiểm tra Free Proxy sống chưa trùng lặp...';
+    }
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/device/auto-proxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceNew: true })
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.deviceProfile?.proxyUrl) {
+        inspectorDirtyForProfile = null;
+        window.SG.toast(`✓ Đã tự gán Free Proxy: ${data.deviceProfile.proxyUrl}`);
+        await window.fetchSwitchStatus();
+        renderPortInspector(true);
+      } else {
+        if (box) {
+          box.style.background = 'rgba(239, 68, 68, 0.12)';
+          box.style.color = '#ef4444';
+          box.textContent = 'Chưa tìm được Free Proxy sống lúc này, vui lòng thử lại sau vài giây.';
+        }
+        window.SG.toast('Chưa tìm được Free Proxy sống lúc này', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '⚡ Tự Tìm Free Proxy';
+      }
     }
   };
 
