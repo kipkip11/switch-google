@@ -245,12 +245,14 @@ export class ProfileManager {
   }
 
   /**
-   * Tự động gán vân tay thiết bị (OS/CPU/CL/User-Agent) + 1 Proxy miễn phí đang sống (chưa trùng port khác)
-   * nếu profile chưa có deviceProfile hoặc chưa có proxyUrl.
-   * Không bao giờ ném lỗi làm hỏng luồng thêm port nếu mạng không tìm được proxy.
+   * Tự động gán vân tay thiết bị (OS/CPU/CL/User-Agent) riêng cho port nếu chưa có.
+   * BẢO MẬT CHỐNG BAN: Mặc định TẮT tự động tải/gán Proxy miễn phí công khai từ GitHub
+   * vì các proxy công khai dễ bị dính blacklist Google Anti-Abuse, gây lỗi lệch IP (Split-IP)
+   * và rủi ro rò rỉ token. Chỉ tìm proxy miễn phí khi có `allowFreeProxy: true` hoặc `candidatesOverride`.
    */
   public async ensureAutoDeviceAndFreeProxy(profileName: string, options?: {
     forceNewProxy?: boolean;
+    allowFreeProxy?: boolean;
     candidatesOverride?: string[];
     probeFn?: (proxyUrl: string, timeoutMs: number) => Promise<{ proxyUrl: string; publicIp?: string; latencyMs?: number } | null>;
   }): Promise<GoogleProfile | null> {
@@ -260,7 +262,8 @@ export class ProfileManager {
 
     const existingDp = prof.deviceProfile || {};
     const needFingerprint = !existingDp.osType || !existingDp.arch || !existingDp.changelist;
-    const needProxy = options?.forceNewProxy || !existingDp.proxyUrl || existingDp.proxyUrl.trim() === '';
+    const freeProxyAllowed = Boolean(options?.allowFreeProxy || options?.candidatesOverride);
+    const needProxy = freeProxyAllowed && (options?.forceNewProxy || !existingDp.proxyUrl || existingDp.proxyUrl.trim() === '');
 
     if (!needFingerprint && !needProxy) {
       return prof;

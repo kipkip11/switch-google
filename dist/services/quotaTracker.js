@@ -80,6 +80,18 @@ class QuotaTracker {
             return 0;
         return Math.round(q.remainingFraction * 100);
     }
+    /**
+     * Xóa trạng thái throttle/cooldown cho một tài khoản (khi unban, xóa tài khoản hoặc clear cooldown)
+     */
+    clearThrottled(profile) {
+        this.quotas.delete(profile);
+    }
+    /**
+     * Xóa toàn bộ snapshot quota (dùng khi reset / test isolation)
+     */
+    clearAll() {
+        this.quotas.clear();
+    }
 }
 exports.QuotaTracker = QuotaTracker;
 exports.quotaTracker = QuotaTracker.getInstance();

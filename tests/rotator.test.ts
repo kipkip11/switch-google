@@ -4,6 +4,7 @@ import os from 'os';
 import { ProfileStorage } from '../src/auth/storage';
 import { ProfileManager } from '../src/profiles/manager';
 import { AccountRotator } from '../src/profiles/rotator';
+import { quotaTracker } from '../src/services/quotaTracker';
 
 describe('AccountRotator', () => {
   let tempDir: string;
@@ -12,6 +13,7 @@ describe('AccountRotator', () => {
   let rotator: AccountRotator;
 
   beforeEach(() => {
+    quotaTracker.clearAll();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'switch-rotator-test-'));
     storage = new ProfileStorage(tempDir);
     manager = new ProfileManager(storage);
@@ -370,5 +372,61 @@ describe('AccountRotator', () => {
     expect(availAfterExpiry).toEqual(['acc1']);
     const nextAfterExpiry = await restartedRotator.getNextAccount();
     expect(nextAfterExpiry.profile).toBe('acc1');
+  });
+
+  test('should NEVER bypass active 429 cooldowns or hard RPM caps when all accounts are throttled', async () => {
+    rotator.setRotationConfig({
+      strategy: 'round-robin',
+      requestsPerTurn: 1,
+      safeGuardEnabled: true,
+      maxRpmPerAccount: 1,
+      minPacingSeconds: 0,
+      maxConcurrentPerAccount: 1
+    });
+
+    // Put all 3 accounts in active cooldown
+    rotator.markCooldown('acc1', 60);
+    rotator.markCooldown('acc2', 60);
+    rotator.markCooldown('acc3', 60);
+
+    expect(await rotator.getAvailableAccounts()).toEqual([]);
+    await expect(rotator.executeWithFailover(async () => 'should-not-run')).rejects.toMatchObject({
+      status: 429
+    });
+
+    // Clear cooldowns, then hit hard RPM cap on all 3 accounts
+    rotator.clearCooldowns();
+    rotator.recordRequestDispatch('acc1');
+    rotator.recordRequestDispatch('acc2');
+    rotator.recordRequestDispatch('acc3');
+
+    expect(await rotator.getAvailableAccounts()).toEqual([]);
+    await expect(rotator.executeWithFailover(async () => 'should-not-run')).rejects.toMatchObject({
+      status: 429
+    });
+  });
+
+  test('should lock account on "Verify your account" 403 and long-cooldown on insufficient scopes', async () => {
+    rotator.setStrategy('fallback');
+    const { accountUsed } = await rotator.executeWithFailover(async (creds) => {
+      if (creds.profile === 'acc1') {
+        const err: any = new Error('{"error":{"code":403,"message":"Verify your account to continue."}}');
+        err.status = 403;
+        throw err;
+      }
+      if (creds.profile === 'acc2') {
+        const err: any = new Error('{"error":{"code":403,"message":"Request had insufficient authentication scopes."}}');
+        err.status = 403;
+        throw err;
+      }
+      return 'ok';
+    });
+
+    expect(accountUsed).toBe('acc3');
+    const ports = rotator.getPortStatuses();
+    expect(ports.find((p) => p.profile === 'acc1')!.linkStatus).toBe('banned');
+    const acc2Port = ports.find((p) => p.profile === 'acc2')!;
+    expect(acc2Port.linkStatus).toBe('cooldown');
+    expect(acc2Port.cooldownRemainingSeconds).toBeGreaterThan(3000);
   });
 });

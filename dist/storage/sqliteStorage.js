@@ -267,7 +267,8 @@ class SqliteStorage {
     constructor(customBaseDir) {
         const isTest = Boolean(process.env.JEST_WORKER_ID !== undefined || process.env.NODE_ENV === 'test');
         if (!customBaseDir && isTest) {
-            this.baseDir = path_1.default.join(os_1.default.tmpdir(), 'switch-google-test-isolated');
+            const workerId = process.env.JEST_WORKER_ID || '0';
+            this.baseDir = path_1.default.join(os_1.default.tmpdir(), `switch-google-test-isolated-${workerId}`);
         }
         else {
             this.baseDir = customBaseDir || path_1.default.join(os_1.default.homedir(), '.switch-google');

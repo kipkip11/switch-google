@@ -21,6 +21,7 @@ import { ModelFallbackManager, DEFAULT_MODEL_FALLBACKS } from '../services/model
 import { ExternalProviderManager } from '../services/externalProviders';
 import { SmartRouter } from '../services/smartRouter';
 import { TunnelManager } from '../services/tunnelManager';
+import { checkAgyCliStatus } from '../services/agyCliProvider';
 import { Agent, setGlobalDispatcher } from 'undici';
 import dns from 'dns';
 
@@ -1090,20 +1091,19 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     }
   });
 
-  // Tự động tìm & gán Free Proxy sống cho một port (hoặc đổi sang Proxy mới nếu proxy hiện tại chết/trùng)
+  // Đã khóa chức năng tự động gán Free Proxy công khai vì gây ban tài khoản Google (blacklist IP + Split-IP)
   app.post('/api/profiles/:name/device/auto-proxy', async (req: Request, res: Response) => {
     try {
       const { name } = req.params;
-      const forceNewProxy = req.body?.forceNew !== false;
-      const updated = await manager.ensureAutoDeviceAndFreeProxy(name, { forceNewProxy });
-      if (!updated) {
+      const prof = manager.getRawProfile(name);
+      if (!prof) {
         res.status(404).json({ error: 'Tài khoản không tồn tại' });
         return;
       }
-      res.json({
-        success: Boolean(updated.deviceProfile?.proxyUrl),
-        profile: updated.name,
-        deviceProfile: updated.deviceProfile || {}
+      res.status(400).json({
+        success: false,
+        error:
+          'Tính năng tự động gán Proxy miễn phí công khai đã bị tắt để bảo vệ tài khoản Google khỏi lỗi 403/ban (IP công khai bị blacklist và gây lệch IP). Vui lòng để trống Proxy (dùng IP sạch trực tiếp) hoặc nhập Proxy dân cư riêng uy tín.'
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -1410,6 +1410,17 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   });
 
   // External Multi-Providers Endpoints (Dịch Vụ AI Mở Rộng)
+  // Trạng thái Antigravity CLI chính chủ (`agy`) theo kiến trúc Provider Harness giống T3 Code
+  app.get('/api/providers/agy/status', async (req: Request, res: Response) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const status = await checkAgyCliStatus({ forceRefresh });
+      res.json(status);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.get('/api/providers', (req: Request, res: Response) => {
     const sqlite = manager.getStorage().getSqlite();
     res.json({ providers: ExternalProviderManager.getMaskedProviders(sqlite) });
@@ -1630,7 +1641,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       name,
       strategy = 'fallback',
       models = [],
-      strictOfficialOnly = false,
+      strictOfficialOnly = true,
       stickyPinning = true
     } = req.body;
     if (!name || typeof name !== 'string') {

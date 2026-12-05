@@ -54,6 +54,7 @@ const modelFallback_1 = require("../services/modelFallback");
 const externalProviders_1 = require("../services/externalProviders");
 const smartRouter_1 = require("../services/smartRouter");
 const tunnelManager_1 = require("../services/tunnelManager");
+const agyCliProvider_1 = require("../services/agyCliProvider");
 const undici_1 = require("undici");
 const dns_1 = __importDefault(require("dns"));
 // Bỏ qua /etc/hosts cho các request nội bộ từ switch-google tới Google APIs để triệt tiêu loopback khi Direct Link kích hoạt
@@ -1084,20 +1085,18 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             res.status(500).json({ error: err.message });
         }
     });
-    // Tự động tìm & gán Free Proxy sống cho một port (hoặc đổi sang Proxy mới nếu proxy hiện tại chết/trùng)
+    // Đã khóa chức năng tự động gán Free Proxy công khai vì gây ban tài khoản Google (blacklist IP + Split-IP)
     app.post('/api/profiles/:name/device/auto-proxy', async (req, res) => {
         try {
             const { name } = req.params;
-            const forceNewProxy = req.body?.forceNew !== false;
-            const updated = await manager.ensureAutoDeviceAndFreeProxy(name, { forceNewProxy });
-            if (!updated) {
+            const prof = manager.getRawProfile(name);
+            if (!prof) {
                 res.status(404).json({ error: 'Tài khoản không tồn tại' });
                 return;
             }
-            res.json({
-                success: Boolean(updated.deviceProfile?.proxyUrl),
-                profile: updated.name,
-                deviceProfile: updated.deviceProfile || {}
+            res.status(400).json({
+                success: false,
+                error: 'Tính năng tự động gán Proxy miễn phí công khai đã bị tắt để bảo vệ tài khoản Google khỏi lỗi 403/ban (IP công khai bị blacklist và gây lệch IP). Vui lòng để trống Proxy (dùng IP sạch trực tiếp) hoặc nhập Proxy dân cư riêng uy tín.'
             });
         }
         catch (err) {
@@ -1383,6 +1382,17 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         }, 500);
     });
     // External Multi-Providers Endpoints (Dịch Vụ AI Mở Rộng)
+    // Trạng thái Antigravity CLI chính chủ (`agy`) theo kiến trúc Provider Harness giống T3 Code
+    app.get('/api/providers/agy/status', async (req, res) => {
+        try {
+            const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+            const status = await (0, agyCliProvider_1.checkAgyCliStatus)({ forceRefresh });
+            res.json(status);
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
     app.get('/api/providers', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
         res.json({ providers: externalProviders_1.ExternalProviderManager.getMaskedProviders(sqlite) });
@@ -1589,7 +1599,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         res.json({ success: true, providers: updated });
     });
     app.post('/api/combos', (req, res) => {
-        const { name, strategy = 'fallback', models = [], strictOfficialOnly = false, stickyPinning = true } = req.body;
+        const { name, strategy = 'fallback', models = [], strictOfficialOnly = true, stickyPinning = true } = req.body;
         if (!name || typeof name !== 'string') {
             res.status(400).json({ error: 'Missing or invalid "name" for Model Combo' });
             return;

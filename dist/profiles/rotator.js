@@ -69,6 +69,10 @@ class AccountRotator {
                 const profiles = this.manager.listProfiles();
                 const now = Date.now();
                 for (const p of profiles) {
+                    // Bỏ qua tài khoản đã bị tắt hoặc bị ban/chặn để không gửi refresh token đồng loạt lên Google
+                    if (this.disabledProfiles.has(p.name) || p.isBlockedAntigravity || this.isAccountBanned(p, now)) {
+                        continue;
+                    }
                     if (p.type === 'oauth' || p.type === 'token') {
                         const exp = p.tokens?.expiry_date;
                         // Nếu sắp hết hạn trong vòng 5 phút tới và có refresh_token
@@ -153,6 +157,7 @@ class AccountRotator {
         this.inFlightCounts.delete(profileName);
         this.recentRequestTimestamps.delete(profileName);
         this.consecutive429s.delete(profileName);
+        quotaTracker_1.quotaTracker.clearThrottled(profileName);
         if (this.currentlyServingAccount === profileName) {
             this.currentlyServingAccount = null;
         }
@@ -322,11 +327,12 @@ class AccountRotator {
         }
     }
     clearCooldowns() {
-        for (const [, s] of this.stats) {
+        for (const [name, s] of this.stats) {
             // Tuyệt đối không xóa cooldown của các tài khoản đang bị ban
             if (s.isBanned)
                 continue;
             s.cooldownUntil = undefined;
+            quotaTracker_1.quotaTracker.clearThrottled(name);
         }
     }
     markBanned(profileName, durationMs = 86400 * 1000) {
@@ -351,6 +357,7 @@ class AccountRotator {
             s.isBanned = false;
             s.cooldownUntil = 0;
         }
+        quotaTracker_1.quotaTracker.clearThrottled(profileName);
         this.manager.setBlockedAntigravity(profileName, false);
     }
     /**
@@ -392,6 +399,7 @@ class AccountRotator {
                 s.failedRequests = 0;
             }
             this.manager.setBlockedAntigravity(p.name, false);
+            quotaTracker_1.quotaTracker.clearThrottled(p.name);
             unbanned.push(p.name);
         }
         console.log(`[Rotator] ✓ Đã khôi phục toàn bộ cổng (${unbanned.length} tài khoản). Tất cả tài khoản đã sẵn sàng.`);
@@ -455,15 +463,23 @@ class AccountRotator {
         })
             .map((p) => p.name);
         const applySafeGuardOrder = (names) => {
-            if (config.safeGuardEnabled === false || config.strategy === 'fixed' || names.length <= 1) {
+            if (config.safeGuardEnabled === false || config.strategy === 'fixed' || names.length === 0) {
                 return names;
             }
-            const unguarded = names.filter((n) => !this.getAccountGuardStatus(n, config).guarded);
+            // Hard Guard: TUYỆT ĐỐI không đẩy request vào tài khoản đã chạm trần Concurrency hoặc RPM
+            const withinHardCaps = names.filter((n) => {
+                const st = this.getAccountGuardStatus(n, config);
+                return st.reason !== 'concurrency' && st.reason !== 'rpm';
+            });
+            if (withinHardCaps.length === 0) {
+                return [];
+            }
+            const unguarded = withinHardCaps.filter((n) => !this.getAccountGuardStatus(n, config).guarded);
             if (unguarded.length > 0) {
                 return unguarded;
             }
-            // Nếu tất cả đang trong ngưỡng mềm, ưu tiên tài khoản ít luồng song song nhất và nghỉ lâu nhất
-            return [...names].sort((a, b) => {
+            // Nếu chỉ vướng pacing (chưa chạm trần concurrency/RPM), ưu tiên tài khoản ít luồng song song nhất và nghỉ lâu nhất
+            return [...withinHardCaps].sort((a, b) => {
                 const infA = this.inFlightCounts.get(a) || 0;
                 const infB = this.inFlightCounts.get(b) || 0;
                 if (infA !== infB)
@@ -477,27 +493,18 @@ class AccountRotator {
         const directProfiles = profiles.filter((p) => p.type === 'oauth' || p.type === 'token' || p.type === 'api_key');
         const availableDirect = filterValid(directProfiles);
         if (availableDirect.length > 0) {
-            return applySafeGuardOrder(availableDirect);
+            const guardedDirect = applySafeGuardOrder(availableDirect);
+            if (guardedDirect.length > 0) {
+                return guardedDirect;
+            }
         }
         // Dự phòng số 2: Chỉ khi không còn tài khoản Direct API nào khả dụng mới dùng tới Web Session
         const availableAll = filterValid(profiles);
         if (availableAll.length > 0) {
             return applySafeGuardOrder(availableAll);
         }
-        // Nếu tất cả đang cooldown tạm thời, chỉ mở lại các tài khoản Direct API KHÔNG bị ban & KHÔNG bị tắt
-        const nonBannedDirect = directProfiles
-            .filter((p) => !this.disabledProfiles.has(p.name) && !this.isAccountBanned(p, now))
-            .map((p) => p.name);
-        if (nonBannedDirect.length > 0) {
-            return applySafeGuardOrder(nonBannedDirect);
-        }
-        // Dự phòng cuối cùng: chỉ trả về các tài khoản còn lại KHÔNG bị ban, KHÔNG bị tắt và chưa hết hạn.
-        // TUYỆT ĐỐI KHÔNG gọi lại tài khoản đang bị ban cho đến khi hết hạn ban hoặc được khôi phục!
-        return profiles
-            .filter((p) => !this.disabledProfiles.has(p.name) &&
-            !(p.type === 'web_session' && p.isExpired) &&
-            !this.isAccountBanned(p, now))
-            .map((p) => p.name);
+        // TUYỆT ĐỐI KHÔNG bỏ qua cooldown 429 hay gọi lại tài khoản đang bị ban/chạm trần RPM!
+        return [];
     }
     async getNextAccount(excludedAccounts = [], options) {
         const allowedTypes = options?.allowedTypes;
@@ -513,20 +520,40 @@ class AccountRotator {
         const now = Date.now();
         const availableNames = (await this.getAvailableAccounts(options)).filter((name) => !excludedAccounts.includes(name));
         if (availableNames.length === 0) {
-            const fallbackRemaining = allProfiles
-                .filter((p) => !(p.type === 'web_session' && p.isExpired) &&
-                !this.disabledProfiles.has(p.name) &&
-                !this.isAccountBanned(p, now))
-                .map((p) => p.name)
-                .filter((name) => !excludedAccounts.includes(name));
-            if (fallbackRemaining.length === 0) {
-                const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p, now)).length;
-                if (bannedCount > 0) {
-                    throw new Error(`Tất cả tài khoản hợp lệ đã hết hoặc đang bị tạm khóa/ban (${bannedCount}/${allProfiles.length} tài khoản đang bị ban — hệ thống sẽ không gọi lại cho đến khi hết hạn ban hoặc được khôi phục).`);
-                }
-                throw new Error('Tất cả tài khoản hợp lệ trong pool đều đã được thử và gặp lỗi.');
+            const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p, now)).length;
+            const coolingDown = allProfiles.filter((p) => {
+                if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now))
+                    return false;
+                const s = this.stats.get(p.name);
+                return Boolean((s?.cooldownUntil && s.cooldownUntil > now) || quotaTracker_1.quotaTracker.getHealthScore(p.name) <= 0);
+            });
+            if (coolingDown.length > 0) {
+                const remainCandidates = coolingDown.map((p) => {
+                    const sUntil = this.stats.get(p.name)?.cooldownUntil || 0;
+                    const qUntil = quotaTracker_1.quotaTracker.getQuota(p.name)?.resetTimeMs || 0;
+                    return Math.max(sUntil, qUntil) - now;
+                });
+                const minRemainSec = Math.max(1, Math.ceil(Math.min(...remainCandidates) / 1000));
+                const err = new Error(`Tất cả tài khoản hợp lệ đang trong thời gian nghỉ Cooldown chống 429/ban (thử lại sau ~${minRemainSec}s).`);
+                err.status = 429;
+                throw err;
             }
-            availableNames.push(...fallbackRemaining);
+            const configCheck = this.getRotationConfig();
+            const hardGuarded = allProfiles.filter((p) => {
+                if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now))
+                    return false;
+                const st = this.getAccountGuardStatus(p.name, configCheck);
+                return st.reason === 'concurrency' || st.reason === 'rpm';
+            });
+            if (hardGuarded.length > 0) {
+                const err = new Error('Rate-Limit Guard đang bảo vệ tài khoản: tất cả tài khoản đều đã chạm giới hạn RPM hoặc luồng song song (Concurrency).');
+                err.status = 429;
+                throw err;
+            }
+            if (bannedCount > 0) {
+                throw new Error(`Tất cả tài khoản hợp lệ đã hết hoặc đang bị tạm khóa/ban (${bannedCount}/${allProfiles.length} tài khoản đang bị ban — hệ thống sẽ không gọi lại cho đến khi hết hạn ban hoặc được khôi phục).`);
+            }
+            throw new Error('Tất cả tài khoản hợp lệ trong pool đều đã được thử và gặp lỗi.');
         }
         const config = this.getRotationConfig();
         let targetName;
@@ -607,8 +634,40 @@ class AccountRotator {
             if (options?.allowedTypes && options.allowedTypes.length > 0) {
                 throw new Error('Strict Safe Mode đang bật: Không có tài khoản loại hợp lệ (api_key) nào khả dụng. Đã chặn tuyệt đối rò rỉ sang Google CloudCode OAuth/Token.');
             }
-            const allProfiles = this.manager.listProfiles();
-            const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p)).length;
+            const allProfiles = this.manager
+                .listProfiles()
+                .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+            const now = Date.now();
+            const coolingDown = allProfiles.filter((p) => {
+                if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now))
+                    return false;
+                const s = this.stats.get(p.name);
+                return Boolean((s?.cooldownUntil && s.cooldownUntil > now) || quotaTracker_1.quotaTracker.getHealthScore(p.name) <= 0);
+            });
+            if (coolingDown.length > 0) {
+                const remainCandidates = coolingDown.map((p) => {
+                    const sUntil = this.stats.get(p.name)?.cooldownUntil || 0;
+                    const qUntil = quotaTracker_1.quotaTracker.getQuota(p.name)?.resetTimeMs || 0;
+                    return Math.max(sUntil, qUntil) - now;
+                });
+                const minRemainSec = Math.max(1, Math.ceil(Math.min(...remainCandidates) / 1000));
+                const err = new Error(`Tất cả tài khoản khả dụng đang trong Cooldown chống 429/ban (thử lại sau ~${minRemainSec}s).`);
+                err.status = 429;
+                throw err;
+            }
+            const configCheck = this.getRotationConfig();
+            const hardGuarded = allProfiles.filter((p) => {
+                if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now))
+                    return false;
+                const st = this.getAccountGuardStatus(p.name, configCheck);
+                return st.reason === 'concurrency' || st.reason === 'rpm';
+            });
+            if (hardGuarded.length > 0) {
+                const err = new Error('Rate-Limit Guard đang bảo vệ tài khoản: tất cả tài khoản đều đã chạm giới hạn RPM hoặc luồng song song (Concurrency).');
+                err.status = 429;
+                throw err;
+            }
+            const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p, now)).length;
             if (bannedCount > 0) {
                 throw new Error(`Tất cả tài khoản Google khả dụng đều đang bị khóa/ban hoặc tắt (${bannedCount}/${allProfiles.length} tài khoản đang bị ban — hệ thống sẽ không gọi lại cho đến khi hết hạn ban hoặc được khôi phục).`);
             }
@@ -679,19 +738,26 @@ class AccountRotator {
                     continue;
                 }
                 const errMsgLower = errMsg.toLowerCase();
+                const isInsufficientScope = errMsgLower.includes('insufficient authentication scopes');
                 const isBannedIssue = errMsg.includes('TOS_VIOLATION') ||
                     errMsg.includes('VALIDATION_REQUIRED') ||
                     errMsg.includes('Terms of Service') ||
                     errMsg.includes('ACCOUNT_SUSPENDED') ||
                     errMsgLower.includes('this service has been disabled in this account') ||
                     errMsgLower.includes('service has been disabled') ||
+                    errMsgLower.includes('account has been disabled') ||
+                    errMsgLower.includes('verify your account') ||
                     errMsgLower.includes('violation of terms of service');
                 if (isBannedIssue) {
                     this.markBanned(creds.profile);
                     // KHÔNG tự động bật cửa sổ Chrome chạy ngầm khi request gặp 403 TOS_VIOLATION:
                     // Việc auto-spawn Chrome bất ngờ dễ gây kẹt phiên "Đang có tiến trình đăng nhập Web Mode khác đang mở"
                     // khi người dùng chủ động bấm "Chuyển Sang Gemini Web Mode (1-Click)" trên Dashboard.
-                    console.warn(`[Rotator] ⛔ Tài khoản [${creds.profile}] bị Google khóa/ban dịch vụ CloudCode/Antigravity. Đã khóa 24h (lưu SQLite) và sẽ không gọi lại cho đến khi hết hạn.`);
+                    console.warn(`[Rotator] ⛔ Tài khoản [${creds.profile}] bị Google khóa/ban hoặc yêu cầu xác minh danh tính. Đã khóa 24h (lưu SQLite) và sẽ không gọi lại cho đến khi hết hạn.`);
+                }
+                else if (isInsufficientScope) {
+                    this.markCooldown(creds.profile, 3600);
+                    console.warn(`[Rotator] ⚠️ Tài khoản [${creds.profile}] thiếu quyền OAuth Scope (403 insufficient authentication scopes). Tạm nghỉ 60 phút — cần đăng nhập lại với đủ scope hoặc chuyển sang API Key.`);
                 }
                 else if (err.status === 401 || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('ACCESS_TOKEN_EXPIRED')) {
                     console.warn(`[Failover] Tài khoản [${creds.profile}] gặp lỗi 401/Expired. Kích hoạt làm mới token...`);

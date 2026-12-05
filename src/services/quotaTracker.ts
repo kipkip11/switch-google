@@ -94,6 +94,20 @@ export class QuotaTracker {
     if (q.isThrottled && Date.now() < q.resetTimeMs) return 0;
     return Math.round(q.remainingFraction * 100);
   }
+
+  /**
+   * Xóa trạng thái throttle/cooldown cho một tài khoản (khi unban, xóa tài khoản hoặc clear cooldown)
+   */
+  public clearThrottled(profile: string): void {
+    this.quotas.delete(profile);
+  }
+
+  /**
+   * Xóa toàn bộ snapshot quota (dùng khi reset / test isolation)
+   */
+  public clearAll(): void {
+    this.quotas.clear();
+  }
 }
 
 export const quotaTracker = QuotaTracker.getInstance();

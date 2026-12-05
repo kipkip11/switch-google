@@ -150,10 +150,10 @@ describe('Model Combo Safe Routing (Strict Official Mode, Sticky Pinning, Provid
       ]
     });
 
-    // Sau khi gỡ tính năng chặn Strict Official Only, hệ thống vẫn ưu tiên External Provider trước và cho phép failover sang Google CloudCode
+    // Strict Safe Mode (strictOfficialOnly: true) phải chặn 100% rò rỉ sang Google CloudCode OAuth
     expect(resp.status).toBeGreaterThanOrEqual(400);
     expect(calledUrls.some((u) => u.includes('openrouter.ai'))).toBe(true);
-    expect(calledUrls.some((u) => u.includes('daily-cloudcode-pa.googleapis.com'))).toBe(true);
+    expect(calledUrls.some((u) => u.includes('daily-cloudcode-pa.googleapis.com'))).toBe(false);
   });
 
   test('3. Khử trùng lặp không xóa nhầm nhiều External Providers (deepseek-v3 vs deepseek-r1 vs gpt-4o) & tôn trọng cooldown 429', async () => {

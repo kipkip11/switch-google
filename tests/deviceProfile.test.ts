@@ -141,12 +141,30 @@ describe('Per-Port Device Fingerprint & Dedicated Proxy Routing', () => {
       }
     });
 
-    // Phải bỏ qua proxy trùng của acc-win và gán proxy sống tiếp theo
+    // Phải bỏ qua proxy trùng của acc-win và gán proxy sống tiếp theo khi truyền candidatesOverride
     expect(probed).not.toContain('http://10.0.0.1:8080');
     expect(enriched?.deviceProfile?.proxyUrl).toBe('http://10.0.0.2:3128');
     expect(['darwin', 'linux', 'win32']).toContain(enriched?.deviceProfile?.osType);
     expect(['arm64', 'x64']).toContain(enriched?.deviceProfile?.arch);
     expect(enriched?.deviceProfile?.userAgent).toContain('antigravity/cli/');
+  });
+
+  it('does NOT auto-assign free public proxies by default to protect Google accounts from bans', async () => {
+    const data = storage.load();
+    data.profiles['acc-safe'] = {
+      name: 'acc-safe',
+      email: 'safe@example.com',
+      type: 'oauth',
+      tokens: { access_token: 'tok-safe', expiry_date: Date.now() + 3600_000 },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    storage.save(data);
+
+    const enriched = await manager.ensureAutoDeviceAndFreeProxy('acc-safe');
+    expect(enriched?.deviceProfile?.proxyUrl).toBeUndefined();
+    expect(['darwin', 'linux', 'win32']).toContain(enriched?.deviceProfile?.osType);
+    expect(['arm64', 'x64']).toContain(enriched?.deviceProfile?.arch);
   });
 
   it('normalizes proxy candidate lines and picks lowest-latency working proxy', async () => {

@@ -9,6 +9,13 @@ import { usageTracker } from '../usage/tracker';
 import { ModelFallbackManager } from '../services/modelFallback';
 import { ExternalProviderManager } from '../services/externalProviders';
 import { SmartRouter } from '../services/smartRouter';
+import {
+  parseAgyModelSpec,
+  runAgyCliCompletion,
+  formatMessagesForAgyPrompt,
+  DEFAULT_AGY_MODELS,
+  resolveAgyBinaryPath
+} from '../services/agyCliProvider';
 
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map<string, ProxyAgent>();
@@ -886,8 +893,14 @@ function logUpstreamStructure(
   );
 }
 
-export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRotator, port = 1909): Router {
+export function createOpenAiRouter(
+  manager: ProfileManager,
+  rotator: AccountRotator,
+  port = 1909,
+  routerOptions?: { agyRunner?: typeof runAgyCliCompletion }
+): Router {
   const router = Router();
+  const agyRunner = routerOptions?.agyRunner || runAgyCliCompletion;
 
   // Health check endpoint for 3rd-party integration verification
   router.get('/health', (req: Request, res: Response) => {
@@ -948,6 +961,23 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
         owned_by: 'combo'
       } as any);
     }
+
+    // Nạp các model Antigravity CLI chính chủ (agy::*) nếu máy có cài đặt `agy`
+    try {
+      if (resolveAgyBinaryPath()) {
+        for (const am of DEFAULT_AGY_MODELS) {
+          const qualifiedId = `agy::${am}`;
+          if (!modelList.some((m) => m.id === qualifiedId)) {
+            modelList.push({
+              id: qualifiedId,
+              object: 'model',
+              created: 1700000000,
+              owned_by: 'antigravity-cli (official)'
+            } as any);
+          }
+        }
+      }
+    } catch (_) {}
 
     // Nạp toàn bộ models từ các External Provider đang hoạt động
     try {
@@ -1028,9 +1058,13 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
       console.log(`[Request] model=${model}, stream=${stream}, msgs=${messages.length}, tools=${tools?.length || 0}`);
 
       // Check if requested model is a Model Combo or System Active Combo Override
+      // Lưu ý: nếu client chỉ định đích danh `agy::<model>`, giữ nguyên để chạy thẳng qua Antigravity CLI chính chủ
+      const isDirectAgyRequest = parseAgyModelSpec(model).isAgy;
       const combos = manager.getCombos();
-      let combo = combos.find((c) => c.name.toLowerCase() === model.toLowerCase());
-      if (!combo) {
+      let combo = isDirectAgyRequest
+        ? undefined
+        : combos.find((c) => c.name.toLowerCase() === model.toLowerCase());
+      if (!combo && !isDirectAgyRequest) {
         // Nếu người dùng đã bật "Kích Hoạt Hệ Thống" cho một Combo, tự động điều phối qua Combo đó
         combo = manager.getActiveSystemCombo() || undefined;
       }
@@ -1054,7 +1088,12 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
 
       const sqlite = manager.getStorage().getSqlite();
       const activeProfileName = manager.getActiveProfileName();
-      const strictOfficialOnly = false;
+      // Strict Official Safe Mode (mặc định BẬT để chống 100% rò rỉ sang Google CloudCode OAuth gây ban tài khoản):
+      // - Khi có Combo: tôn trọng cờ `combo.strictOfficialOnly` (mặc định true nếu chưa thiết lập).
+      // - Khi gọi trực tiếp không qua Combo: chặn CloudCode OAuth trừ khi chủ động bật SG_ALLOW_UNSAFE_CLOUDCODE=1.
+      const strictOfficialOnly = combo
+        ? combo.strictOfficialOnly !== false
+        : process.env.SG_ALLOW_UNSAFE_CLOUDCODE !== '1';
       const stickyPinningEnabled = combo ? combo.stickyPinning !== false : false;
       const stickySessionKey = combo && stickyPinningEnabled ? computeStickySessionKey(combo.id, messages) : null;
       const nowTs = Date.now();
@@ -1092,6 +1131,8 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
             console.log(`[StickyPinning] 📌 Giữ nguyên model [${pinned}] cho chuỗi hội thoại/tool của Combo "${combo.name}" (bảo toàn KV-Cache)`);
           }
         }
+      } else if (isDirectAgyRequest) {
+        modelCandidates = [model];
       } else {
         const fallbackMgr = new ModelFallbackManager(manager);
         modelCandidates = fallbackMgr.getFallbackChain(model);
@@ -1119,10 +1160,13 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
       const seenKeys = new Set<string>();
       const dedupedCandidates: string[] = [];
       for (const candidate of modelCandidates) {
-        const extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, candidate);
-        const dedupKey = extResolved
-          ? `ext:${extResolved.provider.id}:${extResolved.modelName.toLowerCase()}`
-          : `google:${resolveUpstreamModel(candidate).toLowerCase()}`;
+        const agySpec = parseAgyModelSpec(candidate);
+        const extResolved = !agySpec.isAgy ? ExternalProviderManager.resolveProviderForModel(sqlite, candidate) : null;
+        const dedupKey = agySpec.isAgy
+          ? `agy:${agySpec.model.toLowerCase()}:${agySpec.effort || ''}`
+          : extResolved
+            ? `ext:${extResolved.provider.id}:${extResolved.modelName.toLowerCase()}`
+            : `google:${resolveUpstreamModel(candidate).toLowerCase()}`;
         if (!seenKeys.has(dedupKey)) {
           seenKeys.add(dedupKey);
           dedupedCandidates.push(candidate);
@@ -1187,6 +1231,219 @@ export function createOpenAiRouter(manager: ProfileManager, rotator: AccountRota
       const triedExternalProviderModels = new Set<string>();
 
       for (const targetModel of modelCandidates) {
+        // 0. Kiến trúc Hybrid kiểu T3 Code: Định tuyến qua Antigravity CLI chính chủ (`agy::*`)
+        //    - An toàn 100% (dùng binary & phiên đăng nhập chính chủ của Google, không giả mạo OAuth/CloudCode).
+        //    - Khi request truyền OpenAI `tools`: tự bỏ qua `agy::*` để chuyển sang Official API Key / External Provider
+        //      nhằm bảo toàn chuẩn function calling `tool_calls` 100%.
+        const agySpec = parseAgyModelSpec(targetModel);
+        if (agySpec.isAgy) {
+          const hasExternalTools = Array.isArray(tools) && tools.length > 0;
+          if (hasExternalTools) {
+            if (modelCandidates.length > 1) {
+              const skipMsg = `[Hybrid Routing] Bỏ qua [${targetModel}] vì request có ${tools.length} OpenAI tools — chuyển sang Official API Key / External Provider để bảo toàn tool_calls.`;
+              console.log(skipMsg);
+              lastError = Object.assign(new Error(skipMsg), { status: 503 });
+              continue;
+            }
+            const err: any = new Error(
+              `Model [${targetModel}] chạy qua Antigravity CLI (agy) không hỗ trợ OpenAI external tools (${tools.length} tools). Hãy dùng Combo kết hợp Google Official API Key hoặc External Provider cho tác vụ Agent gọi tool.`
+            );
+            err.status = 400;
+            throw err;
+          }
+
+          console.log(`[AgyCLI Routing] Chuyển tiếp [${targetModel}] -> agy CLI chính chủ (model=${agySpec.model}${agySpec.effort ? `, effort=${agySpec.effort}` : ''})`);
+          rotator.setCurrentlyServing('agy:cli');
+
+          const abortController = new AbortController();
+          const onClientClose = () => {
+            if (!res.writableEnded) {
+              abortController.abort();
+            }
+          };
+          req.on('close', onClientClose);
+
+          try {
+            const agyPrompt = formatMessagesForAgyPrompt(messages);
+            const completionId = `chatcmpl-${Date.now()}`;
+
+            if (stream) {
+              let headersInitialized = false;
+              let firstChunkSent = false;
+
+              const ensureStreamStarted = () => {
+                if (!headersInitialized) {
+                  headersInitialized = true;
+                  res.setHeader('Content-Type', 'text/event-stream');
+                  res.setHeader('Cache-Control', 'no-cache, no-transform');
+                  res.setHeader('Connection', 'keep-alive');
+                  res.setHeader('X-Accel-Buffering', 'no');
+                  res.setHeader('X-Account-Used', 'agy-cli-official');
+                  res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
+                  res.setHeader('X-Route-Mode', 'agy-cli');
+                  if (typeof (res as any).flushHeaders === 'function') {
+                    (res as any).flushHeaders();
+                  }
+                }
+                if (!firstChunkSent) {
+                  firstChunkSent = true;
+                  res.write(`data: ${JSON.stringify({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created: Math.floor(Date.now() / 1000),
+                    model: targetModel,
+                    choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]
+                  })}\n\n`);
+                }
+              };
+
+              const agyRes = await agyRunner({
+                prompt: agyPrompt,
+                model: agySpec.model,
+                effort: agySpec.effort,
+                signal: abortController.signal,
+                onReasoningDelta: (delta) => {
+                  if (!delta || res.writableEnded) return;
+                  ensureStreamStarted();
+                  res.write(`data: ${JSON.stringify({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created: Math.floor(Date.now() / 1000),
+                    model: targetModel,
+                    choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }]
+                  })}\n\n`);
+                },
+                onTextDelta: (delta) => {
+                  if (!delta || res.writableEnded) return;
+                  ensureStreamStarted();
+                  res.write(`data: ${JSON.stringify({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created: Math.floor(Date.now() / 1000),
+                    model: targetModel,
+                    choices: [{ index: 0, delta: { content: delta }, finish_reason: null }]
+                  })}\n\n`);
+                }
+              });
+
+              if (!res.writableEnded) {
+                ensureStreamStarted();
+                res.write(`data: ${JSON.stringify({
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  created: Math.floor(Date.now() / 1000),
+                  model: targetModel,
+                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+                })}\n\n`);
+                res.write('data: [DONE]\n\n');
+                res.end();
+              }
+
+              usageTracker.record({
+                profile: 'agy:cli',
+                email: 'Antigravity CLI (Official)',
+                model: targetModel,
+                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                promptTokens: agyRes.usage.promptTokens,
+                completionTokens: agyRes.usage.completionTokens,
+                totalTokens: agyRes.usage.totalTokens,
+                latencyMs: Date.now() - requestStartTime,
+                statusCode: 200,
+                stream: true
+              });
+              rotator.recordSuccess('agy:cli', agyRes.usage.totalTokens);
+              setStickyPinnedModel(stickySessionKey, targetModel);
+              SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
+              if (routingTraceId) {
+                SmartRouter.updateTrace(routingTraceId, {
+                  chosenModel: targetModel,
+                  latencyMs: Date.now() - requestStartTime,
+                  status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                });
+              }
+              return;
+            }
+
+            const agyRes = await agyRunner({
+              prompt: agyPrompt,
+              model: agySpec.model,
+              effort: agySpec.effort,
+              signal: abortController.signal
+            });
+
+            res.setHeader('X-Account-Used', 'agy-cli-official');
+            res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
+            res.setHeader('X-Route-Mode', 'agy-cli');
+
+            const choiceMessage: any = {
+              role: 'assistant',
+              content: agyRes.text || ''
+            };
+            if (agyRes.reasoning) {
+              choiceMessage.reasoning_content = agyRes.reasoning;
+            }
+
+            res.json({
+              id: completionId,
+              object: 'chat.completion',
+              created: Math.floor(Date.now() / 1000),
+              model: targetModel,
+              choices: [
+                {
+                  index: 0,
+                  message: choiceMessage,
+                  finish_reason: 'stop'
+                }
+              ],
+              usage: {
+                prompt_tokens: agyRes.usage.promptTokens,
+                completion_tokens: agyRes.usage.completionTokens,
+                total_tokens: agyRes.usage.totalTokens
+              }
+            });
+
+            usageTracker.record({
+              profile: 'agy:cli',
+              email: 'Antigravity CLI (Official)',
+              model: targetModel,
+              virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+              promptTokens: agyRes.usage.promptTokens,
+              completionTokens: agyRes.usage.completionTokens,
+              totalTokens: agyRes.usage.totalTokens,
+              latencyMs: Date.now() - requestStartTime,
+              statusCode: 200,
+              stream: false
+            });
+            rotator.recordSuccess('agy:cli', agyRes.usage.totalTokens);
+            setStickyPinnedModel(stickySessionKey, targetModel);
+            SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
+            if (routingTraceId) {
+              SmartRouter.updateTrace(routingTraceId, {
+                chosenModel: targetModel,
+                latencyMs: Date.now() - requestStartTime,
+                status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+              });
+            }
+            return;
+          } catch (agyErr: any) {
+            lastError = agyErr;
+            SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
+            if (res.headersSent) {
+              if (!res.writableEnded) {
+                try {
+                  res.write('data: [DONE]\n\n');
+                  res.end();
+                } catch (_) {}
+              }
+              return;
+            }
+            console.warn(`[Failover] Antigravity CLI [${targetModel}] thất bại: ${agyErr.message}. Thử model kế tiếp...`);
+            continue;
+          } finally {
+            req.off('close', onClientClose);
+          }
+        }
+
         // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)
         let extResolved = ExternalProviderManager.resolveProviderForModel(sqlite, targetModel);
         if (!extResolved && !strictOfficialOnly && activeProfileName && activeProfileName.startsWith('ext:')) {
