@@ -12,7 +12,7 @@ export interface TokenData {
   expiry_date?: number | null;
 }
 
-export type ProfileType = 'oauth' | 'api_key' | 'token' | 'web_session';
+export type ProfileType = 'oauth' | 'api_key' | 'token' | 'web_session' | 'agy_acp';
 
 export interface GoogleProfile {
   name: string;
@@ -26,7 +26,7 @@ export interface GoogleProfile {
   bannedUntil?: number;
   planTier?: string;
   planExpiresAt?: string;
-  /** Cấu hình thông số thiết bị phần cứng & proxy riêng cho profile (Anti-Detect Fingerprint & Dedicated Proxy IP) */
+  /** Cấu hình thông số thiết bị phần cứng, proxy riêng hoặc thư mục cô lập Antigravity ACP */
   deviceProfile?: {
     userAgent?: string;
     osType?: 'darwin' | 'linux' | 'win32';
@@ -34,6 +34,10 @@ export interface GoogleProfile {
     changelist?: string;
     screenResolution?: string;
     proxyUrl?: string; // Định dạng: http://user:pass@ip:port hoặc socks5://...
+    agyRootDir?: string;
+    agyAppDataDir?: string;
+    agyGeminiDir?: string;
+    agyUseDefaultSystem?: boolean;
   };
   createdAt: number;
   updatedAt: number;
@@ -85,6 +89,10 @@ export class ProfileStorage {
     this.keyFile = path.join(this.baseDir, 'master.key');
     this.encryptionKey = this.getOrCreateKey();
     this.sqlite = SqliteStorage.getInstance(this.baseDir);
+  }
+
+  public getBaseDir(): string {
+    return this.baseDir;
   }
 
   private getOrCreateKey(): Buffer {

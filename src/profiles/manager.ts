@@ -5,6 +5,11 @@ import { execFileSync, execSync } from 'child_process';
 import { ProfileStorage, GoogleProfile, ProfileType, TokenData, VirtualApiKey, ModelCombo } from '../auth/storage';
 import { GoogleOAuthHandler } from '../auth/oauth';
 import { findWorkingFreeProxy, generateRandomDeviceFingerprint } from '../services/freeProxyPool';
+import {
+  agyAcpPool,
+  AgyPoolAccountDescriptor,
+  resolveIsolatedAgyProfileDirs
+} from '../services/agyAcpPool';
 
 export interface KeychainBackupData {
   existed: boolean;
@@ -564,6 +569,104 @@ export class ProfileManager {
     return profile;
   }
 
+  /**
+   * Thêm hoặc cập nhật tài khoản Antigravity ACP chính chủ (kiểu T3 Code).
+   * - Mặc định tạo thư mục dữ liệu cô lập tại `<baseDir>/agy-profiles/<slug>/` để đăng nhập nhiều tài khoản Google độc lập.
+   * - Nếu `isDefaultSystem = true`, gắn trực tiếp với phiên `agy` mặc định đã đăng nhập sẵn trên máy.
+   */
+  public addAgyAcpProfile(
+    name: string,
+    email = '',
+    options?: { isDefaultSystem?: boolean; planTier?: string }
+  ): GoogleProfile {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      throw new Error('Tên tài khoản Antigravity ACP không được để trống.');
+    }
+
+    const data = this.storage.load();
+    const existing = data.profiles[cleanName];
+    const now = Date.now();
+    const isDefaultSystem = Boolean(options?.isDefaultSystem);
+
+    let agyRootDir: string | undefined;
+    let agyGeminiDir: string | undefined;
+    let agyAppDataDir: string | undefined;
+
+    if (!isDefaultSystem) {
+      const dirs = resolveIsolatedAgyProfileDirs(this.storage.getBaseDir(), cleanName);
+      agyRootDir = dirs.rootDir;
+      agyGeminiDir = dirs.geminiDir;
+      agyAppDataDir = dirs.appDataDir;
+      fs.mkdirSync(dirs.appDataDir, { recursive: true, mode: 0o700 });
+    }
+
+    const resolvedEmail =
+      String(email || '').trim() ||
+      existing?.email ||
+      (isDefaultSystem ? 'Antigravity ACP (System Default)' : `${cleanName}@antigravity.acp`);
+
+    const profile: GoogleProfile = {
+      name: cleanName,
+      email: resolvedEmail,
+      type: 'agy_acp',
+      planTier: options?.planTier || existing?.planTier || 'Antigravity ACP',
+      tokens: {
+        access_token: 'agy_acp_managed',
+        token_type: 'ACP',
+        expiry_date: null
+      },
+      deviceProfile: {
+        ...(existing?.deviceProfile || {}),
+        agyUseDefaultSystem: isDefaultSystem,
+        agyRootDir,
+        agyGeminiDir,
+        agyAppDataDir
+      },
+      createdAt: existing?.createdAt || now,
+      updatedAt: now
+    };
+
+    data.profiles[cleanName] = profile;
+    if (!data.activeProfile) {
+      data.activeProfile = cleanName;
+    }
+
+    this.storage.save(data);
+    try { this.storage.createLocalSnapshot('auto-add-agy-acp'); } catch (_) {}
+    return profile;
+  }
+
+  /**
+   * Trả về descriptor đầy đủ cho các tài khoản loại `agy_acp` (phục vụ AgyAcpPool).
+   */
+  public listAgyAcpDescriptors(): AgyPoolAccountDescriptor[] {
+    const data = this.storage.load();
+    const result: AgyPoolAccountDescriptor[] = [];
+    for (const [name, prof] of Object.entries(data.profiles)) {
+      if (prof.type !== 'agy_acp') continue;
+      const isDefaultSystem = Boolean(prof.deviceProfile?.agyUseDefaultSystem);
+      if (isDefaultSystem) {
+        result.push({
+          key: name,
+          email: prof.email,
+          isDefaultSystem: true
+        });
+      } else {
+        const dirs = resolveIsolatedAgyProfileDirs(this.storage.getBaseDir(), name);
+        result.push({
+          key: name,
+          email: prof.email,
+          rootDir: prof.deviceProfile?.agyRootDir || dirs.rootDir,
+          geminiDir: prof.deviceProfile?.agyGeminiDir || dirs.geminiDir,
+          appDataDir: prof.deviceProfile?.agyAppDataDir || dirs.appDataDir,
+          isDefaultSystem: false
+        });
+      }
+    }
+    return result;
+  }
+
   private static buildWinCredWriteScript(targetName: string, userName: string, secretValue: string): string {
     const safeTarget = targetName.replace(/'/g, "''");
     const safeUser = userName.replace(/'/g, "''");
@@ -921,10 +1024,42 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
     }
   }
 
+  public updatePlanInfo(profileName: string, planTier?: string, planExpiresAt?: string): GoogleProfile | null {
+    const data = this.storage.load();
+    const prof = data.profiles[profileName];
+    if (!prof) return null;
+    if (planTier !== undefined) {
+      prof.planTier = planTier;
+    }
+    if (planExpiresAt !== undefined) {
+      prof.planExpiresAt = planExpiresAt;
+    }
+    prof.updatedAt = Date.now();
+    this.storage.save(data);
+    return prof;
+  }
+
   public deleteProfile(name: string): boolean {
     const data = this.storage.load();
-    if (!data.profiles[name]) {
+    const target = data.profiles[name];
+    if (!target) {
       return false;
+    }
+    if (target.type === 'agy_acp') {
+      try {
+        agyAcpPool.shutdownAccount(name);
+        agyAcpPool.clearCooldown(name);
+      } catch (_) {}
+      const agyRoot = target.deviceProfile?.agyRootDir;
+      const expectedParent = path.resolve(this.storage.getBaseDir(), 'agy-profiles');
+      if (agyRoot && !target.deviceProfile?.agyUseDefaultSystem) {
+        const resolvedRoot = path.resolve(agyRoot);
+        if (resolvedRoot.startsWith(expectedParent + path.sep) && fs.existsSync(resolvedRoot)) {
+          try {
+            fs.rmSync(resolvedRoot, { recursive: true, force: true });
+          } catch (_) {}
+        }
+      }
     }
     delete data.profiles[name];
     if (data.activeProfile === name) {
@@ -985,6 +1120,19 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
         access_token: 'web_session_cookie',
         expiry_date: null
       } as any;
+      this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
+      return result;
+    }
+
+    if (prof.type === 'agy_acp') {
+      const result = {
+        profile: name,
+        email: prof.email,
+        type: 'agy_acp' as ProfileType,
+        deviceProfile: prof.deviceProfile,
+        access_token: 'agy_acp_managed',
+        expiry_date: null
+      };
       this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
       return result;
     }

@@ -24,6 +24,8 @@ const modelFallback_1 = require("../services/modelFallback");
 const externalProviders_1 = require("../services/externalProviders");
 const smartRouter_1 = require("../services/smartRouter");
 const agyCliProvider_1 = require("../services/agyCliProvider");
+const agyAcpClient_1 = require("../services/agyAcpClient");
+const agyAcpPool_1 = require("../services/agyAcpPool");
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map();
 /**
@@ -833,7 +835,9 @@ function logUpstreamStructure(branch, targetModel, actualModel, generationConfig
 }
 function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
     const router = (0, express_1.Router)();
-    const agyRunner = routerOptions?.agyRunner || agyCliProvider_1.runAgyCliCompletion;
+    const customAgyRunner = routerOptions?.agyRunner;
+    const agyRunner = customAgyRunner || agyCliProvider_1.runAgyCliCompletion;
+    const activeAgyPool = routerOptions?.agyPool || agyAcpPool_1.agyAcpPool;
     // Health check endpoint for 3rd-party integration verification
     router.get('/health', (req, res) => {
         const profiles = manager.listProfiles();
@@ -1128,11 +1132,19 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             let lastError = null;
             const triedExternalProviderModels = new Set();
             for (const targetModel of modelCandidates) {
-                // 0. Kiến trúc Hybrid kiểu T3 Code: Định tuyến qua Antigravity CLI chính chủ (`agy::*`)
-                //    - An toàn 100% (dùng binary & phiên đăng nhập chính chủ của Google, không giả mạo OAuth/CloudCode).
-                //    - Khi request truyền OpenAI `tools`: tự bỏ qua `agy::*` để chuyển sang Official API Key / External Provider
+                // 0. Kiến trúc Hybrid kiểu T3 Code: Định tuyến qua Antigravity ACP persistent pool (`agy acp --stdio`)
+                //    - Kích hoạt khi model có tiền tố `agy::*` (hoặc `agy_acp::*`), HOẶC khi profile active là loại `agy_acp`
+                //      và model không thuộc External Provider / Google Official API Key.
+                //    - An toàn 100% (dùng binary chính chủ + cô lập thư mục đa tài khoản, không giả mạo OAuth/CloudCode).
+                //    - Khi request truyền OpenAI `tools`: tự bỏ qua ACP để chuyển sang Official API Key / External Provider
                 //      nhằm bảo toàn chuẩn function calling `tool_calls` 100%.
-                const agySpec = (0, agyCliProvider_1.parseAgyModelSpec)(targetModel);
+                let agySpec = (0, agyCliProvider_1.parseAgyModelSpec)(targetModel);
+                if (!agySpec.isAgy && !targetModel.includes('::')) {
+                    const activeRaw = activeProfileName ? manager.getRawProfile(activeProfileName) : null;
+                    if (activeRaw && activeRaw.type === 'agy_acp') {
+                        agySpec = (0, agyCliProvider_1.parseAgyModelSpec)(`agy::${targetModel}`);
+                    }
+                }
                 if (agySpec.isAgy) {
                     const hasExternalTools = Array.isArray(tools) && tools.length > 0;
                     if (hasExternalTools) {
@@ -1142,25 +1154,120 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             lastError = Object.assign(new Error(skipMsg), { status: 503 });
                             continue;
                         }
-                        const err = new Error(`Model [${targetModel}] chạy qua Antigravity CLI (agy) không hỗ trợ OpenAI external tools (${tools.length} tools). Hãy dùng Combo kết hợp Google Official API Key hoặc External Provider cho tác vụ Agent gọi tool.`);
+                        const err = new Error(`Model [${targetModel}] chạy qua Antigravity ACP/CLI (agy) không hỗ trợ OpenAI external tools (${tools.length} tools). Hãy dùng Combo kết hợp Google Official API Key hoặc External Provider cho tác vụ Agent gọi tool.`);
                         err.status = 400;
                         throw err;
                     }
-                    console.log(`[AgyCLI Routing] Chuyển tiếp [${targetModel}] -> agy CLI chính chủ (model=${agySpec.model}${agySpec.effort ? `, effort=${agySpec.effort}` : ''})`);
-                    rotator.setCurrentlyServing('agy:cli');
+                    const acpAccounts = rotator.getAvailableAgyAcpAccounts();
+                    const poolAccounts = acpAccounts.length > 0
+                        ? acpAccounts
+                        : [
+                            {
+                                key: 'agy:cli',
+                                email: 'Antigravity ACP (System Default)',
+                                isDefaultSystem: true
+                            }
+                        ];
+                    const usePersistentAcp = !customAgyRunner || Boolean(routerOptions?.agyPool);
+                    const agyAcpModelId = (0, agyCliProvider_1.toAcpModelId)(agySpec);
+                    console.log(`[${usePersistentAcp ? 'AgyACP Pool' : 'AgyCLI Routing'}] Chuyển tiếp [${targetModel}] -> model=${agyAcpModelId} (${poolAccounts.length} tài khoản ACP)`);
+                    rotator.setCurrentlyServing(poolAccounts[0].key);
                     const abortController = new AbortController();
                     const onClientClose = () => {
                         if (!res.writableEnded) {
                             abortController.abort();
                         }
                     };
-                    req.on('close', onClientClose);
-                    try {
+                    res.on('close', onClientClose);
+                    const executeAgyUnified = async (callbacks) => {
+                        if (usePersistentAcp) {
+                            let streamedAny = false;
+                            const promptBlocks = (0, agyAcpClient_1.buildAcpPromptBlocksFromOpenAIMessages)(messages);
+                            try {
+                                const acpRes = await activeAgyPool.executeCompletionWithFailover({
+                                    accounts: poolAccounts,
+                                    promptBlocks,
+                                    modelId: agyAcpModelId,
+                                    effort: agySpec.effort,
+                                    signal: abortController.signal,
+                                    onTextDelta: (delta) => {
+                                        streamedAny = true;
+                                        callbacks?.onTextDelta?.(delta);
+                                    },
+                                    onReasoningDelta: (delta) => {
+                                        streamedAny = true;
+                                        callbacks?.onReasoningDelta?.(delta);
+                                    },
+                                    onAccountFailover: (acc, err) => {
+                                        console.warn(`[AgyACP Failover] Tài khoản [${acc.key}] thất bại (${err.status || ''} ${err.message.slice(0, 120)}). Chuyển sang tài khoản ACP tiếp theo...`);
+                                    }
+                                });
+                                // Tự động đồng bộ tên gói cước (Google AI Pro / Ultra) nếu ACP trả về
+                                if (acpRes.tier?.name && acpRes.accountKey !== 'agy:cli') {
+                                    try {
+                                        const prof = manager.getRawProfile(acpRes.accountKey);
+                                        if (prof && prof.planTier !== acpRes.tier.name) {
+                                            manager.updatePlanInfo(acpRes.accountKey, acpRes.tier.name);
+                                        }
+                                    }
+                                    catch (_) { }
+                                }
+                                return {
+                                    text: acpRes.text,
+                                    reasoning: acpRes.reasoning,
+                                    usage: {
+                                        promptTokens: acpRes.usage.inputTokens,
+                                        completionTokens: acpRes.usage.outputTokens,
+                                        totalTokens: acpRes.usage.totalTokens
+                                    },
+                                    model: acpRes.modelId,
+                                    accountKey: acpRes.accountKey,
+                                    accountEmail: acpRes.accountEmail,
+                                    routeMode: 'agy-acp'
+                                };
+                            }
+                            catch (acpErr) {
+                                // Nếu client hủy (499), chưa đăng nhập (401), bị hạn mức (429), đã truyền stream hoặc test inject pool riêng -> không fallback `--print`
+                                if (acpErr?.status === 499 ||
+                                    acpErr?.status === 401 ||
+                                    acpErr?.status === 429 ||
+                                    streamedAny ||
+                                    Boolean(routerOptions?.agyPool)) {
+                                    throw acpErr;
+                                }
+                                console.warn(`[AgyACP Fallback] Kết nối persistent ACP gặp sự cố (${acpErr?.message || acpErr}). Thử fallback sang agy --print...`);
+                            }
+                        }
                         const agyPrompt = (0, agyCliProvider_1.formatMessagesForAgyPrompt)(messages);
+                        const fallbackAcc = poolAccounts[0];
+                        const cliRes = await agyRunner({
+                            prompt: agyPrompt,
+                            model: agySpec.model,
+                            effort: agySpec.effort,
+                            rootDir: fallbackAcc?.isDefaultSystem ? undefined : fallbackAcc?.rootDir,
+                            signal: abortController.signal,
+                            onTextDelta: callbacks?.onTextDelta,
+                            onReasoningDelta: callbacks?.onReasoningDelta
+                        });
+                        return {
+                            text: cliRes.text,
+                            reasoning: cliRes.reasoning,
+                            usage: cliRes.usage,
+                            model: cliRes.model,
+                            accountKey: fallbackAcc?.key || 'agy:cli',
+                            accountEmail: fallbackAcc?.email || 'Antigravity CLI (Official)',
+                            routeMode: 'agy-cli'
+                        };
+                    };
+                    try {
                         const completionId = `chatcmpl-${Date.now()}`;
                         if (stream) {
                             let headersInitialized = false;
                             let firstChunkSent = false;
+                            const initialAccountHeader = !usePersistentAcp && poolAccounts[0]?.key === 'agy:cli'
+                                ? 'agy-cli-official'
+                                : (poolAccounts[0]?.key || 'agy-acp-official');
+                            const initialRouteMode = usePersistentAcp ? 'agy-acp' : 'agy-cli';
                             const ensureStreamStarted = () => {
                                 if (!headersInitialized) {
                                     headersInitialized = true;
@@ -1168,9 +1275,9 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                     res.setHeader('Cache-Control', 'no-cache, no-transform');
                                     res.setHeader('Connection', 'keep-alive');
                                     res.setHeader('X-Accel-Buffering', 'no');
-                                    res.setHeader('X-Account-Used', 'agy-cli-official');
+                                    res.setHeader('X-Account-Used', sanitizeHeaderValue(initialAccountHeader));
                                     res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
-                                    res.setHeader('X-Route-Mode', 'agy-cli');
+                                    res.setHeader('X-Route-Mode', initialRouteMode);
                                     if (typeof res.flushHeaders === 'function') {
                                         res.flushHeaders();
                                     }
@@ -1186,11 +1293,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                     })}\n\n`);
                                 }
                             };
-                            const agyRes = await agyRunner({
-                                prompt: agyPrompt,
-                                model: agySpec.model,
-                                effort: agySpec.effort,
-                                signal: abortController.signal,
+                            const agyRes = await executeAgyUnified({
                                 onReasoningDelta: (delta) => {
                                     if (!delta || res.writableEnded)
                                         return;
@@ -1228,9 +1331,10 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                 res.write('data: [DONE]\n\n');
                                 res.end();
                             }
+                            rotator.setCurrentlyServing(agyRes.accountKey);
                             tracker_1.usageTracker.record({
-                                profile: 'agy:cli',
-                                email: 'Antigravity CLI (Official)',
+                                profile: agyRes.accountKey,
+                                email: agyRes.accountEmail,
                                 model: targetModel,
                                 virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
                                 promptTokens: agyRes.usage.promptTokens,
@@ -1240,7 +1344,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                 statusCode: 200,
                                 stream: true
                             });
-                            rotator.recordSuccess('agy:cli', agyRes.usage.totalTokens);
+                            rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
                             setStickyPinnedModel(stickySessionKey, targetModel);
                             smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                             if (routingTraceId) {
@@ -1252,15 +1356,13 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             }
                             return;
                         }
-                        const agyRes = await agyRunner({
-                            prompt: agyPrompt,
-                            model: agySpec.model,
-                            effort: agySpec.effort,
-                            signal: abortController.signal
-                        });
-                        res.setHeader('X-Account-Used', 'agy-cli-official');
+                        const agyRes = await executeAgyUnified();
+                        const accountHeaderVal = agyRes.routeMode === 'agy-cli' && agyRes.accountKey === 'agy:cli'
+                            ? 'agy-cli-official'
+                            : agyRes.accountKey;
+                        res.setHeader('X-Account-Used', sanitizeHeaderValue(accountHeaderVal));
                         res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
-                        res.setHeader('X-Route-Mode', 'agy-cli');
+                        res.setHeader('X-Route-Mode', agyRes.routeMode);
                         const choiceMessage = {
                             role: 'assistant',
                             content: agyRes.text || ''
@@ -1286,9 +1388,10 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                 total_tokens: agyRes.usage.totalTokens
                             }
                         });
+                        rotator.setCurrentlyServing(agyRes.accountKey);
                         tracker_1.usageTracker.record({
-                            profile: 'agy:cli',
-                            email: 'Antigravity CLI (Official)',
+                            profile: agyRes.accountKey,
+                            email: agyRes.accountEmail,
                             model: targetModel,
                             virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
                             promptTokens: agyRes.usage.promptTokens,
@@ -1298,7 +1401,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             statusCode: 200,
                             stream: false
                         });
-                        rotator.recordSuccess('agy:cli', agyRes.usage.totalTokens);
+                        rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
                         setStickyPinnedModel(stickySessionKey, targetModel);
                         smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                         if (routingTraceId) {
@@ -1323,11 +1426,11 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             }
                             return;
                         }
-                        console.warn(`[Failover] Antigravity CLI [${targetModel}] thất bại: ${agyErr.message}. Thử model kế tiếp...`);
+                        console.warn(`[Failover] Antigravity ACP/CLI [${targetModel}] thất bại: ${agyErr.message}. Thử model kế tiếp...`);
                         continue;
                     }
                     finally {
-                        req.off('close', onClientClose);
+                        res.off('close', onClientClose);
                     }
                 }
                 // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)

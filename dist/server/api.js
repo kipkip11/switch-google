@@ -55,6 +55,7 @@ const externalProviders_1 = require("../services/externalProviders");
 const smartRouter_1 = require("../services/smartRouter");
 const tunnelManager_1 = require("../services/tunnelManager");
 const agyCliProvider_1 = require("../services/agyCliProvider");
+const agyAcpPool_1 = require("../services/agyAcpPool");
 const undici_1 = require("undici");
 const dns_1 = __importDefault(require("dns"));
 // Bỏ qua /etc/hosts cho các request nội bộ từ switch-google tới Google APIs để triệt tiêu loopback khi Direct Link kích hoạt
@@ -1378,16 +1379,156 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     app.post('/api/system/reload', (req, res) => {
         res.json({ success: true, message: 'Daemon is restarting...' });
         setTimeout(() => {
+            try {
+                agyAcpPool_1.agyAcpPool.shutdownAll();
+            }
+            catch (_) { }
             process.exit(0);
         }, 500);
     });
     // External Multi-Providers Endpoints (Dịch Vụ AI Mở Rộng)
-    // Trạng thái Antigravity CLI chính chủ (`agy`) theo kiến trúc Provider Harness giống T3 Code
+    // Trạng thái Antigravity ACP/CLI chính chủ (`agy acp --stdio`) theo kiến trúc Provider Harness giống T3 Code
     app.get('/api/providers/agy/status', async (req, res) => {
         try {
             const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
             const status = await (0, agyCliProvider_1.checkAgyCliStatus)({ forceRefresh });
-            res.json(status);
+            const descriptors = manager.listAgyAcpDescriptors();
+            const runtimeMap = new Map(agyAcpPool_1.agyAcpPool.getRuntimeSummary().map((r) => [r.accountKey, r]));
+            let defaultUsage = null;
+            if (status.installed && status.authenticated) {
+                defaultUsage = await agyAcpPool_1.agyAcpPool.fetchAccountUsage({ key: 'agy:default', email: 'Antigravity ACP (System Default)', isDefaultSystem: true }, { forceRefresh });
+            }
+            const accounts = await Promise.all(descriptors.map(async (desc) => {
+                const prof = manager.getRawProfile(desc.key);
+                const rt = runtimeMap.get(desc.key);
+                const usage = status.installed
+                    ? await agyAcpPool_1.agyAcpPool.fetchAccountUsage(desc, { forceRefresh })
+                    : null;
+                return {
+                    name: desc.key,
+                    email: desc.email,
+                    isDefaultSystem: Boolean(desc.isDefaultSystem),
+                    planTier: prof?.planTier || rt?.tier?.name || 'Antigravity ACP',
+                    running: rt?.running || false,
+                    busy: rt?.busy || false,
+                    cooldownRemainingSeconds: rt?.cooldownRemainingSeconds || agyAcpPool_1.agyAcpPool.getCooldownRemainingSeconds(desc.key),
+                    loginStatus: agyAcpPool_1.agyAcpPool.getLoginSessionStatus(desc.key),
+                    usage
+                };
+            }));
+            res.json({
+                ...status,
+                transport: 'acp',
+                defaultUsage,
+                accounts
+            });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Tạo tài khoản Antigravity ACP mới (cô lập thư mục riêng theo kiểu T3 Code hoặc gắn bản mặc định trên máy)
+    app.post('/api/providers/agy/accounts', async (req, res) => {
+        try {
+            const name = String(req.body?.name || '').trim();
+            const email = String(req.body?.email || '').trim();
+            const isDefaultSystem = Boolean(req.body?.isDefaultSystem);
+            const startLogin = req.body?.startLogin !== false;
+            if (!name) {
+                res.status(400).json({ error: 'Vui lòng nhập tên gợi nhớ cho tài khoản Antigravity ACP.' });
+                return;
+            }
+            const profile = manager.addAgyAcpProfile(name, email, { isDefaultSystem });
+            const descriptor = manager.listAgyAcpDescriptors().find((d) => d.key === profile.name);
+            let loginSession = null;
+            let probe = null;
+            if (descriptor) {
+                if (isDefaultSystem) {
+                    probe = await agyAcpPool_1.agyAcpPool.probeAccount(descriptor);
+                    if (probe.tier?.name) {
+                        manager.updatePlanInfo(profile.name, probe.tier.name);
+                    }
+                }
+                else if (startLogin) {
+                    loginSession = agyAcpPool_1.agyAcpPool.startInteractiveLogin(descriptor);
+                }
+            }
+            res.json({
+                success: true,
+                profile,
+                loginSession,
+                probe
+            });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Kích hoạt đăng nhập lại qua `agy acp --login` cho một tài khoản ACP
+    app.post('/api/providers/agy/accounts/:name/login', (req, res) => {
+        try {
+            const { name } = req.params;
+            const descriptor = manager.listAgyAcpDescriptors().find((d) => d.key === name);
+            if (!descriptor) {
+                res.status(404).json({ error: `Tài khoản ACP '${name}' không tồn tại.` });
+                return;
+            }
+            const loginSession = agyAcpPool_1.agyAcpPool.startInteractiveLogin(descriptor);
+            res.json({ success: true, loginSession });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Kiểm tra trạng thái phiên đăng nhập tương tác `agy acp --login`
+    app.get('/api/providers/agy/accounts/:name/login-status', (req, res) => {
+        try {
+            const { name } = req.params;
+            const loginSession = agyAcpPool_1.agyAcpPool.getLoginSessionStatus(name);
+            res.json({ success: true, loginSession });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Lấy hạn mức thực tế (`agy usage --json`) và thăm dò ACP cho 1 tài khoản cụ thể
+    app.get('/api/providers/agy/accounts/:name/usage', async (req, res) => {
+        try {
+            const { name } = req.params;
+            const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+            const doProbe = req.query.probe === '1' || req.query.probe === 'true';
+            const descriptor = name === 'default' || name === 'agy:default'
+                ? { key: 'agy:default', email: 'Antigravity ACP (System Default)', isDefaultSystem: true }
+                : manager.listAgyAcpDescriptors().find((d) => d.key === name);
+            if (!descriptor) {
+                res.status(404).json({ error: `Tài khoản ACP '${name}' không tồn tại.` });
+                return;
+            }
+            const usage = await agyAcpPool_1.agyAcpPool.fetchAccountUsage(descriptor, { forceRefresh });
+            let probe = null;
+            if (doProbe) {
+                probe = await agyAcpPool_1.agyAcpPool.probeAccount(descriptor);
+                if (probe.tier?.name && !descriptor.isDefaultSystem) {
+                    manager.updatePlanInfo(descriptor.key, probe.tier.name);
+                }
+            }
+            res.json({ success: true, usage, probe });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Xóa tài khoản Antigravity ACP và đóng tiến trình con sạch sẽ
+    app.delete('/api/providers/agy/accounts/:name', (req, res) => {
+        try {
+            const { name } = req.params;
+            rotator.removeAccount(name);
+            const deleted = manager.deleteProfile(name);
+            if (!deleted) {
+                res.status(404).json({ error: `Tài khoản ACP '${name}' không tồn tại.` });
+                return;
+            }
+            res.json({ success: true, message: `Đã đóng tiến trình và xóa tài khoản ACP '${name}'.` });
         }
         catch (err) {
             res.status(500).json({ error: err.message });
@@ -1397,13 +1538,19 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         const sqlite = manager.getStorage().getSqlite();
         res.json({ providers: externalProviders_1.ExternalProviderManager.getMaskedProviders(sqlite) });
     });
-    // Dynamic Available Models (Google Official API Key + External Providers + Google CloudCode Legacy)
+    // Dynamic Available Models (Antigravity ACP + Google Official API Key + External Providers + Google CloudCode Legacy)
     app.get('/api/models/available', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
         const externalModels = externalProviders_1.ExternalProviderManager.getAllExternalModels(sqlite);
-        const hasOfficialApiKey = manager.listProfiles().some((p) => p.type === 'api_key');
+        const profiles = manager.listProfiles();
+        const hasOfficialApiKey = profiles.some((p) => p.type === 'api_key');
+        const hasAgyCli = Boolean((0, agyCliProvider_1.resolveAgyBinaryPath)());
+        const hasAgyAcpAccounts = profiles.some((p) => p.type === 'agy_acp');
         res.json({
             hasOfficialApiKey,
+            hasAgyCli,
+            hasAgyAcpAccounts,
+            agy: hasAgyCli ? agyCliProvider_1.DEFAULT_AGY_MODELS.map((m) => `agy::${m}`) : [],
             officialGoogle: [
                 'google_official::gemini-2.5-pro',
                 'google_official::gemini-2.5-flash',
@@ -2359,9 +2506,20 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         console.log(`- Tự động cập nhật ngầm qua CI/CD: Đang hoạt động`);
         console.log(`======================================================\n`);
     });
+    // Dọn sạch toàn bộ tiến trình con `agy acp --stdio` khi thoát server
+    const cleanupAcpOnExit = () => {
+        try {
+            agyAcpPool_1.agyAcpPool.shutdownAll();
+        }
+        catch (_) { }
+    };
+    process.once('SIGINT', cleanupAcpOnExit);
+    process.once('SIGTERM', cleanupAcpOnExit);
+    process.once('exit', cleanupAcpOnExit);
     // Khởi động tiến trình tự động kiểm tra và nâng cấp ngầm thông qua bộ lọc CI/CD
     daemon.startAutoUpdateWorker(port, () => {
         console.log('[AutoUpdate] Đang bàn giao cổng mạng và khởi động lại Web Server...');
+        cleanupAcpOnExit();
         if (serverInstance) {
             serverInstance.close(() => {
                 daemon.performSelfRestart(port);

@@ -1,0 +1,547 @@
+"use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.agyAcpPool = exports.AgyAcpPool = void 0;
+exports.sanitizeAgyProfileSlug = sanitizeAgyProfileSlug;
+exports.resolveIsolatedAgyProfileDirs = resolveIsolatedAgyProfileDirs;
+exports.parseAgyUsageJson = parseAgyUsageJson;
+const fs_1 = __importDefault(require("fs"));
+const path_1 = __importDefault(require("path"));
+const child_process_1 = require("child_process");
+const agyAcpClient_1 = require("./agyAcpClient");
+const agyCliProvider_1 = require("./agyCliProvider");
+const quotaTracker_1 = require("./quotaTracker");
+const USAGE_CACHE_TTL_MS = 60_000;
+function sanitizeAgyProfileSlug(name) {
+    const cleaned = String(name || 'default')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    return cleaned || 'agy-profile';
+}
+/**
+ * Tạo đường dẫn cô lập hoàn toàn cho 1 tài khoản `agy_acp` (theo kiểu T3 Code):
+ * - rootDir:    ~/.switch-google/agy-profiles/<slug>
+ * - geminiDir:  <rootDir>/.gemini
+ * - appDataDir: <rootDir>/.gemini/antigravity-cli
+ * Việc đặt appDataDir trùng vị trí mặc định dưới `HOME=<rootDir>` giúp cả `agy acp`, `agy acp --login`,
+ * `agy models` và `agy usage --json` cùng dùng chung đúng 1 bộ thông tin đăng nhập cô lập.
+ */
+function resolveIsolatedAgyProfileDirs(baseDir, profileName) {
+    const slug = sanitizeAgyProfileSlug(profileName);
+    const rootDir = path_1.default.join(baseDir, 'agy-profiles', slug);
+    const geminiDir = path_1.default.join(rootDir, '.gemini');
+    const appDataDir = path_1.default.join(geminiDir, 'antigravity-cli');
+    return { slug, rootDir, geminiDir, appDataDir };
+}
+/**
+ * Parse đầu ra JSON của lệnh `agy usage --json`.
+ */
+function parseAgyUsageJson(accountKey, rawStdout) {
+    const checkedAt = Date.now();
+    const base = {
+        accountKey,
+        available: false,
+        checkedAt,
+        groups: [],
+        gemini5hPercent: null,
+        geminiWeeklyPercent: null,
+        claude5hPercent: null,
+        claudeWeeklyPercent: null
+    };
+    try {
+        const jsonStart = rawStdout.indexOf('{');
+        const jsonText = jsonStart >= 0 ? rawStdout.slice(jsonStart) : rawStdout;
+        const parsed = JSON.parse(jsonText);
+        const rawGroups = parsed?.command?.data?.groups;
+        if (!Array.isArray(rawGroups)) {
+            return { ...base, error: 'Đầu ra agy usage không chứa dữ liệu quota groups.' };
+        }
+        const groups = [];
+        let gemini5h = null;
+        let geminiWeekly = null;
+        let claude5h = null;
+        let claudeWeekly = null;
+        for (const g of rawGroups) {
+            if (!g || typeof g !== 'object')
+                continue;
+            const gName = String(g.name || '');
+            const buckets = [];
+            for (const b of Array.isArray(g.buckets) ? g.buckets : []) {
+                if (!b || typeof b !== 'object')
+                    continue;
+                const frac = Math.max(0, Math.min(1, Number(b.remaining_fraction ?? 0)));
+                const pct = Math.round(frac * 100);
+                const bucket = {
+                    id: String(b.id || ''),
+                    name: String(b.name || ''),
+                    window: String(b.window || ''),
+                    remainingFraction: frac,
+                    remainingPercent: pct,
+                    resetTime: String(b.reset_time || ''),
+                    description: b.description ? String(b.description) : undefined
+                };
+                buckets.push(bucket);
+                const idLower = bucket.id.toLowerCase();
+                const winLower = bucket.window.toLowerCase();
+                const groupLower = gName.toLowerCase();
+                if (idLower.includes('gemini') || groupLower.includes('gemini')) {
+                    if (winLower === '5h' || idLower.includes('5h'))
+                        gemini5h = pct;
+                    if (winLower === 'weekly' || idLower.includes('weekly'))
+                        geminiWeekly = pct;
+                }
+                else if (idLower.includes('3p') || groupLower.includes('claude') || groupLower.includes('gpt')) {
+                    if (winLower === '5h' || idLower.includes('5h'))
+                        claude5h = pct;
+                    if (winLower === 'weekly' || idLower.includes('weekly'))
+                        claudeWeekly = pct;
+                }
+            }
+            groups.push({
+                name: gName,
+                description: g.description ? String(g.description) : undefined,
+                buckets
+            });
+        }
+        return {
+            accountKey,
+            available: true,
+            checkedAt,
+            groups,
+            gemini5hPercent: gemini5h,
+            geminiWeeklyPercent: geminiWeekly,
+            claude5hPercent: claude5h,
+            claudeWeeklyPercent: claudeWeekly
+        };
+    }
+    catch (err) {
+        return {
+            ...base,
+            error: `Không thể đọc JSON từ agy usage: ${err?.message || err}`
+        };
+    }
+}
+/**
+ * Pool quản lý nhiều kết nối `agy acp --stdio` cô lập theo từng tài khoản:
+ * - Xoay vòng đa tài khoản dựa trên hạn mức thực (`agy usage --json`) và trạng thái cooldown
+ * - Giữ tiến trình ACP ấm cho mỗi tài khoản, tự phục hồi khi crash, tự dọn khi idle hoặc tắt server
+ * - Hỗ trợ đăng nhập tương tác chính chủ `agy acp --login` cho từng thư mục tài khoản cô lập
+ */
+class AgyAcpPool {
+    static instance;
+    clients = new Map();
+    cooldownUntil = new Map();
+    usageCache = new Map();
+    loginSessions = new Map();
+    rrCursor = 0;
+    clientFactory;
+    execFileFn;
+    spawnFn;
+    binaryPathOverride;
+    constructor(deps) {
+        this.clientFactory = deps?.clientFactory || ((opts) => new agyAcpClient_1.AgyAcpClient(opts));
+        this.execFileFn = deps?.execFileFn || child_process_1.execFile;
+        this.spawnFn = deps?.spawnFn || child_process_1.spawn;
+        this.binaryPathOverride = deps?.binaryPath;
+    }
+    static getInstance() {
+        if (!AgyAcpPool.instance) {
+            AgyAcpPool.instance = new AgyAcpPool();
+        }
+        return AgyAcpPool.instance;
+    }
+    getOrCreateClient(account) {
+        const existing = this.clients.get(account.key);
+        if (existing) {
+            return existing;
+        }
+        const env = { ...process.env };
+        if (account.rootDir && !account.isDefaultSystem) {
+            env.HOME = account.rootDir;
+            if (process.platform === 'win32') {
+                env.USERPROFILE = account.rootDir;
+            }
+        }
+        const client = this.clientFactory({
+            profileKey: account.key,
+            binaryPath: this.binaryPathOverride,
+            appDataDir: account.appDataDir,
+            geminiDir: account.geminiDir,
+            cwd: account.rootDir ? path_1.default.join(account.rootDir, 'workspace') : undefined,
+            env
+        });
+        this.clients.set(account.key, client);
+        return client;
+    }
+    markCooldown(accountKey, durationSeconds) {
+        const until = Date.now() + Math.max(15, durationSeconds) * 1000;
+        this.cooldownUntil.set(accountKey, until);
+        quotaTracker_1.quotaTracker.markThrottled(accountKey, Math.max(15, durationSeconds));
+    }
+    clearCooldown(accountKey) {
+        this.cooldownUntil.delete(accountKey);
+        quotaTracker_1.quotaTracker.clearThrottled(accountKey);
+    }
+    getCooldownRemainingSeconds(accountKey) {
+        const until = this.cooldownUntil.get(accountKey);
+        if (!until)
+            return 0;
+        const rem = Math.ceil((until - Date.now()) / 1000);
+        if (rem <= 0) {
+            this.cooldownUntil.delete(accountKey);
+            return 0;
+        }
+        return rem;
+    }
+    /**
+     * Lấy hạn mức quota thực tế từ `agy usage --json` cho một tài khoản (hệ thống mặc định hoặc cô lập).
+     */
+    async fetchAccountUsage(account, options) {
+        const cached = this.usageCache.get(account.key);
+        if (!options?.forceRefresh && cached && Date.now() < cached.expiresAt) {
+            return cached.value;
+        }
+        const bin = this.binaryPathOverride || (0, agyCliProvider_1.resolveAgyBinaryPath)();
+        if (!bin) {
+            return {
+                accountKey: account.key,
+                available: false,
+                checkedAt: Date.now(),
+                groups: [],
+                gemini5hPercent: null,
+                geminiWeeklyPercent: null,
+                claude5hPercent: null,
+                claudeWeeklyPercent: null,
+                error: 'Chưa tìm thấy binary agy.'
+            };
+        }
+        const env = { ...process.env };
+        if (account.rootDir && !account.isDefaultSystem) {
+            fs_1.default.mkdirSync(account.rootDir, { recursive: true, mode: 0o700 });
+            env.HOME = account.rootDir;
+            if (process.platform === 'win32') {
+                env.USERPROFILE = account.rootDir;
+            }
+        }
+        const snapshot = await new Promise((resolve) => {
+            this.execFileFn(bin, ['usage', '--json'], { timeout: 12_000, env }, (err, stdout, stderr) => {
+                if (err && !stdout) {
+                    resolve({
+                        accountKey: account.key,
+                        available: false,
+                        checkedAt: Date.now(),
+                        groups: [],
+                        gemini5hPercent: null,
+                        geminiWeeklyPercent: null,
+                        claude5hPercent: null,
+                        claudeWeeklyPercent: null,
+                        error: (stderr || err?.message || 'Lỗi chạy agy usage').trim().slice(0, 240)
+                    });
+                    return;
+                }
+                resolve(parseAgyUsageJson(account.key, String(stdout || '')));
+            });
+        });
+        if (snapshot.available) {
+            // Đồng bộ mức quota thấp nhất vào QuotaTracker để UI & Rotator cùng nắm bắt
+            const fractions = [
+                snapshot.gemini5hPercent,
+                snapshot.geminiWeeklyPercent,
+                snapshot.claude5hPercent,
+                snapshot.claudeWeeklyPercent
+            ].filter((v) => typeof v === 'number');
+            if (fractions.length > 0) {
+                const minFrac = Math.min(...fractions) / 100;
+                quotaTracker_1.quotaTracker.updateQuota(account.key, account.email, minFrac);
+            }
+        }
+        this.usageCache.set(account.key, {
+            value: snapshot,
+            expiresAt: Date.now() + USAGE_CACHE_TTL_MS
+        });
+        return snapshot;
+    }
+    /**
+     * Kiểm tra năng lực thực tế của một tài khoản ACP (authenticated, models, tier).
+     */
+    async probeAccount(account) {
+        const client = this.getOrCreateClient(account);
+        const probe = await client.probeCapabilities();
+        return {
+            accountKey: account.key,
+            authenticated: probe.authenticated,
+            availableModels: probe.availableModels,
+            tier: probe.tier,
+            agentVersion: probe.agentVersion,
+            running: client.isRunning(),
+            cooldownRemainingSeconds: this.getCooldownRemainingSeconds(account.key),
+            error: probe.error
+        };
+    }
+    /**
+     * Chọn thứ tự ứng viên tối ưu:
+     * 1. Loại bỏ tài khoản đang cooldown (nếu tất cả đều cooldown, vẫn thử tài khoản sắp hết hạn nhất).
+     * 2. Ưu tiên tài khoản rảnh (không bận inFlight) và có % quota 5h/weekly còn cao cho đúng dòng model (Claude vs Gemini).
+     * 3. Xoay vòng round-robin giữa các tài khoản ngang điểm để phân tải đều.
+     */
+    orderCandidateAccounts(accounts, modelId) {
+        if (accounts.length <= 1)
+            return [...accounts];
+        const isClaude = String(modelId || '').toLowerCase().includes('claude');
+        const available = [];
+        const cooling = [];
+        for (const acc of accounts) {
+            if (this.getCooldownRemainingSeconds(acc.key) > 0) {
+                cooling.push(acc);
+            }
+            else {
+                available.push(acc);
+            }
+        }
+        const scoreAccount = (acc) => {
+            let score = 100;
+            const client = this.clients.get(acc.key);
+            if (client?.isBusy())
+                score -= 25;
+            if (client?.isRunning())
+                score += 5;
+            const cachedUsage = this.usageCache.get(acc.key)?.value;
+            if (cachedUsage?.available) {
+                const fiveH = isClaude ? cachedUsage.claude5hPercent : cachedUsage.gemini5hPercent;
+                const weekly = isClaude ? cachedUsage.claudeWeeklyPercent : cachedUsage.geminiWeeklyPercent;
+                if (typeof fiveH === 'number')
+                    score += fiveH * 0.6;
+                if (typeof weekly === 'number')
+                    score += weekly * 0.4;
+                if (fiveH === 0 || weekly === 0)
+                    score -= 120;
+            }
+            return score;
+        };
+        // Xoay vòng mảng gốc trước khi sort ổn định để tài khoản ngang điểm được luân phiên đều
+        const offset = this.rrCursor % Math.max(1, available.length);
+        this.rrCursor = (this.rrCursor + 1) % 100000;
+        const rotated = available.length > 0
+            ? [...available.slice(offset), ...available.slice(0, offset)]
+            : [];
+        rotated.sort((a, b) => scoreAccount(b) - scoreAccount(a));
+        cooling.sort((a, b) => this.getCooldownRemainingSeconds(a.key) - this.getCooldownRemainingSeconds(b.key));
+        return rotated.length > 0 ? rotated : cooling;
+    }
+    /**
+     * Thực thi completion qua ACP Pool với tự động xoay vòng & failover đa tài khoản.
+     */
+    async executeCompletionWithFailover(options) {
+        if (!options.accounts || options.accounts.length === 0) {
+            const err = new Error('Không có tài khoản Antigravity ACP nào khả dụng.');
+            err.status = 503;
+            throw err;
+        }
+        const ordered = this.orderCandidateAccounts(options.accounts, options.modelId);
+        let lastError = null;
+        for (const acc of ordered) {
+            let hasStreamed = false;
+            const client = this.getOrCreateClient(acc);
+            try {
+                const result = await client.runPrompt({
+                    promptBlocks: options.promptBlocks,
+                    modelId: options.modelId,
+                    effort: options.effort,
+                    timeoutMs: options.timeoutMs,
+                    signal: options.signal,
+                    onTextDelta: (delta) => {
+                        hasStreamed = true;
+                        options.onTextDelta?.(delta);
+                    },
+                    onReasoningDelta: (delta) => {
+                        hasStreamed = true;
+                        options.onReasoningDelta?.(delta);
+                    }
+                });
+                this.clearCooldown(acc.key);
+                return {
+                    ...result,
+                    accountKey: acc.key,
+                    accountEmail: acc.email,
+                    transport: 'acp'
+                };
+            }
+            catch (err) {
+                lastError = err;
+                // Nếu client đã ngắt kết nối (499) hoặc đã gửi dữ liệu stream về client -> không failover nữa
+                if (err?.status === 499 || options.signal?.aborted || hasStreamed) {
+                    throw err;
+                }
+                if (err?.status === 429) {
+                    this.markCooldown(acc.key, 300);
+                }
+                else if (err?.status === 401 || err?.status === 403) {
+                    this.markCooldown(acc.key, 1800);
+                }
+                else {
+                    // Lỗi tạm thời/crash -> đóng client để lần sau respawn sạch
+                    client.shutdown();
+                    this.clients.delete(acc.key);
+                    this.markCooldown(acc.key, 30);
+                }
+                options.onAccountFailover?.(acc, err);
+            }
+        }
+        throw lastError || Object.assign(new Error('Tất cả tài khoản Antigravity ACP đều thất bại.'), { status: 503 });
+    }
+    /**
+     * Kích hoạt phiên đăng nhập chính chủ `agy acp --login` cho 1 thư mục tài khoản cô lập.
+     */
+    startInteractiveLogin(account) {
+        const bin = this.binaryPathOverride || (0, agyCliProvider_1.resolveAgyBinaryPath)();
+        if (!bin) {
+            return {
+                accountKey: account.key,
+                status: 'error',
+                message: 'Chưa cài đặt binary `agy` CLI trên máy.',
+                startedAt: Date.now(),
+                finishedAt: Date.now()
+            };
+        }
+        // Dừng phiên login cũ nếu đang chạy trùng accountKey
+        const prev = this.loginSessions.get(account.key);
+        if (prev?.child && !prev.child.killed) {
+            try {
+                prev.child.kill('SIGTERM');
+            }
+            catch (_) { }
+        }
+        // Đảm bảo tắt ACP client cũ nếu tồn tại để phiên login ghi thông tin xác thực sạch
+        this.shutdownAccount(account.key);
+        if (account.rootDir)
+            fs_1.default.mkdirSync(account.rootDir, { recursive: true, mode: 0o700 });
+        if (account.geminiDir)
+            fs_1.default.mkdirSync(account.geminiDir, { recursive: true, mode: 0o700 });
+        if (account.appDataDir)
+            fs_1.default.mkdirSync(account.appDataDir, { recursive: true, mode: 0o700 });
+        const args = ['acp', '--login'];
+        if (account.appDataDir)
+            args.push('--app-data-dir', account.appDataDir);
+        if (account.geminiDir)
+            args.push('--gemini-dir', account.geminiDir);
+        const env = { ...process.env };
+        if (account.rootDir && !account.isDefaultSystem) {
+            env.HOME = account.rootDir;
+            if (process.platform === 'win32') {
+                env.USERPROFILE = account.rootDir;
+            }
+        }
+        const sessionState = {
+            accountKey: account.key,
+            status: 'running',
+            message: 'Đang mở luồng đăng nhập Google chính chủ qua `agy acp --login`... Hãy hoàn tất xác thực trên trình duyệt.',
+            startedAt: Date.now()
+        };
+        const child = this.spawnFn(bin, args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            shell: false,
+            env
+        });
+        const inspectChunk = (chunk) => {
+            const text = chunk.toString();
+            const urlMatch = text.match(/https:\/\/[^\s"'<>]+/i);
+            if (urlMatch && !sessionState.authUrl) {
+                sessionState.authUrl = urlMatch[0];
+            }
+        };
+        let errBuf = '';
+        child.stdout?.on('data', inspectChunk);
+        child.stderr?.on('data', (chunk) => {
+            inspectChunk(chunk);
+            errBuf = (errBuf + chunk.toString()).slice(-1000);
+        });
+        const timeout = setTimeout(() => {
+            if (sessionState.status === 'running') {
+                sessionState.status = 'error';
+                sessionState.finishedAt = Date.now();
+                sessionState.message = 'Hết thời gian chờ đăng nhập (5 phút). Vui lòng thử lại.';
+                try {
+                    if (!child.killed)
+                        child.kill('SIGTERM');
+                }
+                catch (_) { }
+            }
+        }, 5 * 60 * 1000);
+        if (typeof timeout.unref === 'function')
+            timeout.unref();
+        child.on('error', (err) => {
+            clearTimeout(timeout);
+            sessionState.status = 'error';
+            sessionState.finishedAt = Date.now();
+            sessionState.message = `Không thể chạy agy acp --login: ${err?.message || err}`;
+        });
+        child.on('close', (code) => {
+            clearTimeout(timeout);
+            if (sessionState.status !== 'running')
+                return;
+            sessionState.finishedAt = Date.now();
+            if (code === 0) {
+                sessionState.status = 'success';
+                sessionState.message = 'Đăng nhập tài khoản Google Antigravity ACP thành công!';
+                this.usageCache.delete(account.key);
+                this.clearCooldown(account.key);
+            }
+            else {
+                sessionState.status = 'error';
+                sessionState.message = `Đăng nhập thất bại (code=${code}): ${errBuf.trim().slice(0, 200) || 'Người dùng hủy hoặc lỗi kết nối'}`;
+            }
+        });
+        this.loginSessions.set(account.key, { status: sessionState, child });
+        return { ...sessionState };
+    }
+    getLoginSessionStatus(accountKey) {
+        const entry = this.loginSessions.get(accountKey);
+        return entry ? { ...entry.status } : null;
+    }
+    getRuntimeSummary() {
+        const keys = new Set([...this.clients.keys(), ...this.cooldownUntil.keys()]);
+        const list = [];
+        for (const key of keys) {
+            const client = this.clients.get(key);
+            list.push({
+                accountKey: key,
+                running: client?.isRunning() || false,
+                busy: client?.isBusy() || false,
+                lastActivityAt: client?.getLastActivityAt() || 0,
+                cooldownRemainingSeconds: this.getCooldownRemainingSeconds(key),
+                tier: client?.getCachedTier(),
+                modelCount: client?.getCachedModels().length || 0
+            });
+        }
+        return list;
+    }
+    shutdownAccount(accountKey) {
+        const client = this.clients.get(accountKey);
+        if (client) {
+            client.shutdown();
+            this.clients.delete(accountKey);
+        }
+        this.usageCache.delete(accountKey);
+    }
+    shutdownAll() {
+        for (const client of this.clients.values()) {
+            client.shutdown();
+        }
+        this.clients.clear();
+        for (const entry of this.loginSessions.values()) {
+            if (entry.child && !entry.child.killed) {
+                try {
+                    entry.child.kill('SIGTERM');
+                }
+                catch (_) { }
+            }
+        }
+        this.loginSessions.clear();
+    }
+}
+exports.AgyAcpPool = AgyAcpPool;
+exports.agyAcpPool = AgyAcpPool.getInstance();

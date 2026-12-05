@@ -264,7 +264,15 @@
         const shortName = esc((p.email || p.profile).split('@')[0]);
         const isExt = p.type === 'ext_provider' || p.profile.startsWith('ext:');
         const hasDedicatedProxy = Boolean(p.deviceProfile && p.deviceProfile.proxyUrl && p.deviceProfile.proxyUrl.trim());
-        const portTypeLabel = isExt ? 'EXT' : (p.type === 'web_session' ? 'WEB' : (hasDedicatedProxy ? `${p.type}·IP` : p.type));
+        const portTypeLabel = isExt
+          ? 'EXT'
+          : p.type === 'agy_acp'
+            ? 'ACP'
+            : p.type === 'web_session'
+              ? 'WEB'
+              : hasDedicatedProxy
+                ? `${p.type}·IP`
+                : p.type;
 
         let etherClass = isExt ? 'ether-ext' : 'ether-up';
         let leftLedClass = isExt ? 'led-blue' : 'led-up';
@@ -296,7 +304,7 @@
           >
             <div class="ether-port-top">
               <span>P${portCode}</span>
-              <span class="ether-proto" style="${isExt ? 'background: #0284c7; color: #fff; padding: 1px 4px; border-radius: 4px; font-weight: 700;' : ''}">${esc(portTypeLabel)}</span>
+              <span class="ether-proto" style="${isExt ? 'background: #0284c7; color: #fff; padding: 1px 4px; border-radius: 4px; font-weight: 700;' : (p.type === 'agy_acp' ? 'background: #059669; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 700;' : '')}">${esc(portTypeLabel)}</span>
             </div>
 
             <div class="ether-jack" aria-hidden="true">
@@ -528,6 +536,29 @@
       </div>
               `;
             })()
+          : ''
+      }
+
+      ${
+        p.type === 'agy_acp'
+          ? `
+      <div class="inspector-section-title" style="display:flex; justify-content:space-between; align-items:center;">
+        <span>Antigravity ACP Chính Chủ (T3 Code)</span>
+        <span class="badge badge-success" style="font-size:0.65rem;">Persistent ACP</span>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-surface); margin-bottom: 10px;">
+        <div style="font-size: 0.75rem; color: var(--text-secondary);">
+          ${p.deviceProfile && p.deviceProfile.agyUseDefaultSystem ? 'Đang dùng phiên <code>agy</code> mặc định trên máy.' : 'Thư mục cô lập riêng (<code>--app-data-dir</code>), an toàn đa tài khoản.'}
+        </div>
+        <div id="acp-inspector-usage-box" style="font-size: 0.75rem; color: var(--text-secondary);">
+          Bấm <strong>Kiểm Tra Hạn Mức Thực</strong> để đọc quota 5h &amp; Tuần trực tiếp từ <code>agy usage --json</code>.
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+          <button type="button" class="btn btn-sm" onclick="inspectAgyAcpUsage(decodeURIComponent('${safeProfile}'))">📊 Kiểm Tra Hạn Mức Thực</button>
+          <button type="button" class="btn btn-sm" onclick="loginAgyAcpAccount(decodeURIComponent('${safeProfile}'))">🔑 Đăng Nhập Lại ACP</button>
+        </div>
+      </div>
+          `
           : ''
       }
 
@@ -938,6 +969,7 @@
   /* --- Modal: Add Port --- */
   window.openAddModal = function () {
     window.openModalById('modal-add-port');
+    window.switchModalTab('acp');
   };
 
   window.closeAddModal = function () {
@@ -945,12 +977,174 @@
   };
 
   window.switchModalTab = function (tabId) {
-    ['oauth', 'web', 'key', 'cookie', 'token'].forEach((t) => {
+    ['acp', 'oauth', 'web', 'key', 'cookie', 'token'].forEach((t) => {
       const pane = document.getElementById(`m-pane-${t}`);
       const btn = document.getElementById(`tab-modal-${t}`);
       if (pane) pane.style.display = t === tabId ? 'flex' : 'none';
       if (btn) btn.classList.toggle('active', t === tabId);
     });
+    if (tabId === 'acp') {
+      window.refreshAgyAcpModalStatus();
+    }
+  };
+
+  window.refreshAgyAcpModalStatus = async function () {
+    const box = document.getElementById('acp-cli-status-box');
+    if (!box) return;
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+    try {
+      const res = await fetch('/api/providers/agy/status');
+      const data = await res.json();
+      if (!data.installed) {
+        box.innerHTML = `<span style="color: var(--status-err); font-weight: 600;">Chưa tìm thấy binary <code>agy</code>.</span> Vui lòng cài đặt Antigravity CLI rồi mở lại hộp thoại này.`;
+        return;
+      }
+      const u = data.defaultUsage;
+      const quotaLine =
+        u && u.available
+          ? ` • Gemini: <strong>${u.gemini5hPercent ?? '?'}%</strong> (5h) / <strong>${u.geminiWeeklyPercent ?? '?'}%</strong> (Tuần) • Claude: <strong>${u.claude5hPercent ?? '?'}%</strong> (5h) / <strong>${u.claudeWeeklyPercent ?? '?'}%</strong> (Tuần)`
+          : '';
+      box.innerHTML = `<span style="color: var(--status-up); font-weight: 600;">✓ Đã sẵn sàng</span> (<code>${esc(data.binaryPath)}</code>)${quotaLine}`;
+    } catch (_) {
+      box.textContent = 'Không thể kiểm tra trạng thái Antigravity CLI.';
+    }
+  };
+
+  window.executeAddAgyAcp = async function () {
+    const nameInput = document.getElementById('m-acp-name');
+    const emailInput = document.getElementById('m-acp-email');
+    const defCheckbox = document.getElementById('m-acp-default-sys');
+    const btn = document.getElementById('btn-add-acp');
+    const statusBox = document.getElementById('acp-login-status');
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+
+    const name = (nameInput?.value || '').trim();
+    const email = (emailInput?.value || '').trim();
+    const isDefaultSystem = Boolean(defCheckbox?.checked);
+
+    if (!name) {
+      window.SG.toast('Vui lòng nhập tên cổng Antigravity ACP (vd: acp-pro-1).', 'error');
+      return;
+    }
+
+    if (btn) btn.disabled = true;
+    if (statusBox) {
+      statusBox.style.display = 'block';
+      statusBox.textContent = isDefaultSystem
+        ? 'Đang kết nối và kiểm tra phiên agy mặc định trên máy...'
+        : 'Đang tạo thư mục cô lập và khởi chạy `agy acp --login`...';
+    }
+
+    try {
+      const res = await fetch('/api/providers/agy/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, isDefaultSystem, startLogin: !isDefaultSystem })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        window.SG.toast(data.error || 'Không thể tạo cổng Antigravity ACP', 'error');
+        if (statusBox) statusBox.textContent = data.error || 'Lỗi tạo cổng ACP.';
+        return;
+      }
+
+      if (isDefaultSystem) {
+        const tierLabel = data.probe?.tier?.name ? ` (${data.probe.tier.name})` : '';
+        window.SG.toast(`Đã thêm cổng Antigravity ACP [${name}]${tierLabel}!`);
+        if (nameInput) nameInput.value = '';
+        if (emailInput) emailInput.value = '';
+        window.closeAddModal();
+        window.fetchSwitchStatus();
+        return;
+      }
+
+      window.SG.toast(`Đã tạo cổng ACP [${name}]. Hãy hoàn tất đăng nhập Google trên trình duyệt...`, 'info', 6000);
+      if (statusBox) {
+        const authLink = data.loginSession?.authUrl
+          ? ` <a href="${esc(data.loginSession.authUrl)}" target="_blank" rel="noopener" style="text-decoration: underline;">Mở liên kết đăng nhập</a>`
+          : '';
+        statusBox.innerHTML = `${esc(data.loginSession?.message || 'Đang chờ đăng nhập Google...')}${authLink}`;
+      }
+
+      // Poll trạng thái đăng nhập mỗi 2s tối đa 2 phút
+      let attempts = 0;
+      const pollTimer = setInterval(async () => {
+        attempts += 1;
+        try {
+          const stRes = await fetch(`/api/providers/agy/accounts/${encodeURIComponent(name)}/login-status`);
+          const stData = await stRes.json();
+          const ls = stData.loginSession;
+          if (!ls || ls.status !== 'running' || attempts >= 60) {
+            clearInterval(pollTimer);
+            if (ls?.status === 'success') {
+              window.SG.toast(`Đăng nhập Antigravity ACP [${name}] thành công!`);
+              if (nameInput) nameInput.value = '';
+              if (emailInput) emailInput.value = '';
+              window.closeAddModal();
+              window.fetchSwitchStatus();
+            } else if (ls?.status === 'error') {
+              window.SG.toast(ls.message || 'Đăng nhập ACP thất bại', 'error');
+              if (statusBox) statusBox.textContent = ls.message || 'Đăng nhập thất bại.';
+            }
+          } else if (ls.authUrl && statusBox) {
+            statusBox.innerHTML = `Đang chờ xác thực Google... <a href="${esc(ls.authUrl)}" target="_blank" rel="noopener" style="text-decoration: underline;">Mở liên kết đăng nhập</a>`;
+          }
+        } catch (_) {
+          clearInterval(pollTimer);
+        }
+      }, 2000);
+      window.fetchSwitchStatus();
+    } catch (_) {
+      window.SG.toast('Lỗi kết nối máy chủ khi tạo cổng Antigravity ACP', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  window.loginAgyAcpAccount = async function (profileName) {
+    try {
+      const res = await fetch(`/api/providers/agy/accounts/${encodeURIComponent(profileName)}/login`, {
+        method: 'POST'
+      });
+      const data = await res.json();
+      if (res.ok) {
+        window.SG.toast(data.loginSession?.message || `Đã mở luồng đăng nhập ACP cho [${profileName}]`, 'info', 6000);
+      } else {
+        window.SG.toast(data.error || 'Không thể mở luồng đăng nhập ACP', 'error');
+      }
+    } catch (_) {
+      window.SG.toast('Lỗi kết nối máy chủ khi đăng nhập ACP', 'error');
+    }
+  };
+
+  window.inspectAgyAcpUsage = async function (profileName) {
+    const box = document.getElementById('acp-inspector-usage-box');
+    if (box) box.textContent = 'Đang đọc quota thực từ agy usage --json & thăm dò ACP...';
+    const esc = window.SG?.escapeHtml || ((s) => String(s || ''));
+    try {
+      const res = await fetch(`/api/providers/agy/accounts/${encodeURIComponent(profileName)}/usage?refresh=1&probe=1`);
+      const data = await res.json();
+      if (!res.ok) {
+        if (box) box.textContent = data.error || 'Không đọc được hạn mức ACP.';
+        return;
+      }
+      const u = data.usage;
+      const tier = data.probe?.tier?.name || '';
+      if (u && u.available) {
+        if (box) {
+          box.innerHTML = `
+            <div><strong>Gói:</strong> ${esc(tier || 'Antigravity ACP')} ${data.probe?.authenticated ? '• <span style="color:var(--status-up);">Đã xác thực</span>' : ''}</div>
+            <div><strong>Gemini:</strong> 5h còn <strong>${u.gemini5hPercent ?? '?'}%</strong> • Tuần còn <strong>${u.geminiWeeklyPercent ?? '?'}%</strong></div>
+            <div><strong>Claude/GPT:</strong> 5h còn <strong>${u.claude5hPercent ?? '?'}%</strong> • Tuần còn <strong>${u.claudeWeeklyPercent ?? '?'}%</strong></div>
+          `;
+        }
+        window.fetchSwitchStatus();
+      } else if (box) {
+        box.textContent = u?.error || data.probe?.error || 'Tài khoản chưa đăng nhập hoặc không lấy được quota.';
+      }
+    } catch (_) {
+      if (box) box.textContent = 'Lỗi kết nối khi kiểm tra hạn mức ACP.';
+    }
   };
 
   window.executeAddOAuth = async function () {

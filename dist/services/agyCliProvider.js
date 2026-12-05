@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_AGY_MODELS = void 0;
+exports.toAcpModelId = toAcpModelId;
 exports.parseAgyModelSpec = parseAgyModelSpec;
 exports.resolveAgyBinaryPath = resolveAgyBinaryPath;
 exports.formatMessagesForAgyPrompt = formatMessagesForAgyPrompt;
@@ -15,12 +16,22 @@ const fs_1 = __importDefault(require("fs"));
 const os_1 = __importDefault(require("os"));
 const path_1 = __importDefault(require("path"));
 const child_process_1 = require("child_process");
+/**
+ * Ghép lại modelId chuẩn ACP (vd: gemini-4-neon + high -> gemini-4-neon-high) mà không thay đổi cấu trúc AgyModelSpec cũ.
+ */
+function toAcpModelId(spec) {
+    if (!spec.effort)
+        return spec.model;
+    const suffix = `-${spec.effort}`;
+    return spec.model.toLowerCase().endsWith(suffix) ? spec.model : `${spec.model}${suffix}`;
+}
 exports.DEFAULT_AGY_MODELS = [
-    'gemini-4-neon',
-    'gemini-4-carbon',
-    'gemini-4-hydrogen',
-    'claude-sonnet-5-5',
-    'claude-opus-5-5'
+    'gemini-4-neon-high',
+    'gemini-4-neon-medium',
+    'gemini-4-carbon-high',
+    'gemini-4-hydrogen-high',
+    'claude-sonnet-5-5-high',
+    'claude-opus-5-5-high'
 ];
 const EFFORT_SUFFIXES = ['xhigh', 'high', 'medium', 'low', 'max'];
 let cachedStatus = null;
@@ -31,7 +42,7 @@ const STATUS_CACHE_TTL_MS = 30_000;
  */
 function parseAgyModelSpec(spec) {
     const raw = String(spec || '').trim();
-    const match = raw.match(/^(?:agy|agy_cli|antigravity_cli)::(.+)$/i);
+    const match = raw.match(/^(?:agy|agy_cli|antigravity_cli|agy_acp)::(.+)$/i);
     if (!match) {
         return { isAgy: false, model: raw, rawSpec: raw };
     }
@@ -377,11 +388,18 @@ async function runAgyCliCompletion(options) {
     const timeoutMs = options.timeoutMs ?? 180_000;
     return new Promise((resolve, reject) => {
         let child;
+        const childEnv = { ...process.env };
+        if (options.rootDir) {
+            childEnv.HOME = options.rootDir;
+            if (process.platform === 'win32') {
+                childEnv.USERPROFILE = options.rootDir;
+            }
+        }
         try {
             child = spawner(bin, args, {
                 stdio: ['pipe', 'pipe', 'pipe'],
                 shell: false,
-                env: process.env
+                env: childEnv
             });
         }
         catch (spawnErr) {

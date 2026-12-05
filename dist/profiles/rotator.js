@@ -37,6 +37,7 @@ exports.AccountRotator = void 0;
 const tracker_1 = require("../usage/tracker");
 const quotaTracker_1 = require("../services/quotaTracker");
 const externalProviders_1 = require("../services/externalProviders");
+const agyAcpPool_1 = require("../services/agyAcpPool");
 class AccountRotator {
     manager;
     sqlite;
@@ -158,6 +159,11 @@ class AccountRotator {
         this.recentRequestTimestamps.delete(profileName);
         this.consecutive429s.delete(profileName);
         quotaTracker_1.quotaTracker.clearThrottled(profileName);
+        try {
+            agyAcpPool_1.agyAcpPool.shutdownAccount(profileName);
+            agyAcpPool_1.agyAcpPool.clearCooldown(profileName);
+        }
+        catch (_) { }
         if (this.currentlyServingAccount === profileName) {
             this.currentlyServingAccount = null;
         }
@@ -177,11 +183,12 @@ class AccountRotator {
             const isBanned = this.isAccountBanned(p, now);
             const isDisabled = this.disabledProfiles.has(p.name);
             const effectiveBanUntil = Math.max(s?.cooldownUntil || 0, p.bannedUntil || 0);
-            const isCooldown = (!isBanned && s?.cooldownUntil && s.cooldownUntil > now) || false;
+            const acpCooldownSec = p.type === 'agy_acp' ? agyAcpPool_1.agyAcpPool.getCooldownRemainingSeconds(p.name) : 0;
+            const isCooldown = (!isBanned && ((s?.cooldownUntil && s.cooldownUntil > now) || acpCooldownSec > 0)) || false;
             const cooldownRemainingSeconds = isBanned && effectiveBanUntil > now
                 ? Math.ceil((effectiveBanUntil - now) / 1000)
-                : isCooldown && s?.cooldownUntil
-                    ? Math.ceil((s.cooldownUntil - now) / 1000)
+                : isCooldown
+                    ? Math.max(s?.cooldownUntil ? Math.ceil((s.cooldownUntil - now) / 1000) : 0, acpCooldownSec)
                     : 0;
             let linkStatus = 'up';
             if (isDisabled)
@@ -437,6 +444,22 @@ class AccountRotator {
         const list = (this.recentRequestTimestamps.get(profileName) || []).filter((t) => now - t < 60_000);
         list.push(now);
         this.recentRequestTimestamps.set(profileName, list);
+    }
+    /**
+     * Trả về danh sách tài khoản Antigravity ACP (`agy_acp`) đang bật và không bị khóa để AgyAcpPool xoay vòng.
+     */
+    getAvailableAgyAcpAccounts() {
+        const descriptors = this.manager.listAgyAcpDescriptors();
+        const summaries = new Map(this.manager.listProfiles().map((p) => [p.name, p]));
+        const now = Date.now();
+        return descriptors.filter((desc) => {
+            if (this.disabledProfiles.has(desc.key))
+                return false;
+            const summary = summaries.get(desc.key);
+            if (summary && this.isAccountBanned(summary, now))
+                return false;
+            return true;
+        });
     }
     async getAvailableAccounts(options) {
         const allowedTypes = options?.allowedTypes;

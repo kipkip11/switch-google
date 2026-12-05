@@ -203,7 +203,7 @@
             </svg>
           </button>
 
-          <span class="version-chip" id="app-version-badge">v1.3.9</span>
+          <span class="version-chip" id="app-version-badge">v1.4.0</span>
           <span class="ci-chip" id="app-cicd-badge">CI OK</span>
 
           <button class="btn btn-sm" onclick="downloadBackup()" title="Sao lưu nhanh danh sách tài khoản ra file JSON">
@@ -1380,7 +1380,7 @@ coding-agent --model gemini-3-flash</pre>
                   <p class="card-desc">Quản lý tiến trình chạy ngầm, cập nhật CI/CD và phục hồi cổng tự động.</p>
                 </div>
                 <div style="display: flex; align-items: center; gap: 6px;">
-                  <span class="badge badge-neutral" id="sys-current-version">v1.3.9</span>
+                  <span class="badge badge-neutral" id="sys-current-version">v1.4.0</span>
                   <span class="badge badge-neutral" id="sys-ci-status">Local Build</span>
                 </div>
               </div>
@@ -1541,14 +1541,40 @@ coding-agent --model gemini-3-flash</pre>
       </div>
 
       <div class="modal-tabs" role="tablist">
-        <button class="modal-tab-btn active" id="tab-modal-oauth" onclick="switchModalTab('oauth')">Google OAuth</button>
+        <button class="modal-tab-btn active" id="tab-modal-acp" onclick="switchModalTab('acp')">Antigravity ACP</button>
+        <button class="modal-tab-btn" id="tab-modal-oauth" onclick="switchModalTab('oauth')">Google OAuth</button>
         <button class="modal-tab-btn" id="tab-modal-web" onclick="switchModalTab('web')">Web Tự Động</button>
         <button class="modal-tab-btn" id="tab-modal-key" onclick="switchModalTab('key')">API Key</button>
         <button class="modal-tab-btn" id="tab-modal-cookie" onclick="switchModalTab('cookie')">Cookie</button>
         <button class="modal-tab-btn" id="tab-modal-token" onclick="switchModalTab('token')">Token</button>
       </div>
 
-      <div id="m-pane-oauth" style="display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 12px 0; text-align: center;">
+      <form id="m-pane-acp" style="display: flex; flex-direction: column; gap: 12px;" onsubmit="event.preventDefault(); executeAddAgyAcp();">
+        <div class="info-callout">
+          <strong>Kết nối chính chủ kiểu T3 Code (<code>agy acp --stdio</code>):</strong> Chạy trực tiếp binary Antigravity CLI chính chủ với thư mục dữ liệu cô lập cho từng tài khoản Google — <strong>không giả mạo OAuth/CloudCode</strong>, giữ kết nối ấm, hỗ trợ xoay vòng đa tài khoản theo hạn mức 5h/Tuần thực tế.
+        </div>
+        <div id="acp-cli-status-box" style="font-size: 0.78rem; padding: 8px 10px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-secondary);">
+          Đang kiểm tra trạng thái Antigravity CLI (<code>agy</code>)...
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="m-acp-name">Tên cổng ACP</label>
+          <input type="text" id="m-acp-name" class="input-control" placeholder="vd: acp-pro-1" autocomplete="off" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="m-acp-email">Email gợi nhớ (tùy chọn)</label>
+          <input type="text" id="m-acp-email" class="input-control" placeholder="user@gmail.com" autocomplete="email" />
+        </div>
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
+          <input type="checkbox" id="m-acp-default-sys" />
+          <span>Dùng phiên <code>agy</code> mặc định đã đăng nhập sẵn trên máy (không cần đăng nhập lại)</span>
+        </label>
+        <div id="acp-login-status" style="display: none; font-size: 0.8rem; padding: 8px 10px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--brand-text);"></div>
+        <div class="modal-footer" style="padding-top: 8px; border-top: none;">
+          <button type="submit" class="btn btn-primary" id="btn-add-acp">Tạo &amp; Đăng Nhập Antigravity ACP</button>
+        </div>
+      </form>
+
+      <div id="m-pane-oauth" style="display: none; flex-direction: column; align-items: center; gap: 14px; padding: 12px 0; text-align: center;">
         <p style="font-size: 0.84rem; color: var(--text-secondary);">
           Đăng nhập 1-click bằng tài khoản Google CloudCode / Antigravity thông qua trình duyệt hệ thống.
         </p>

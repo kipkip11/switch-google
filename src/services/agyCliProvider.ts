@@ -12,6 +12,15 @@ export interface AgyModelSpec {
   rawSpec: string;
 }
 
+/**
+ * Ghép lại modelId chuẩn ACP (vd: gemini-4-neon + high -> gemini-4-neon-high) mà không thay đổi cấu trúc AgyModelSpec cũ.
+ */
+export function toAcpModelId(spec: AgyModelSpec): string {
+  if (!spec.effort) return spec.model;
+  const suffix = `-${spec.effort}`;
+  return spec.model.toLowerCase().endsWith(suffix) ? spec.model : `${spec.model}${suffix}`;
+}
+
 export interface AgyCliStatus {
   installed: boolean;
   binaryPath: string | null;
@@ -42,17 +51,19 @@ export interface AgyCompletionOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   binaryPath?: string;
+  rootDir?: string;
   spawnFn?: typeof spawn;
   onTextDelta?: (delta: string) => void;
   onReasoningDelta?: (delta: string) => void;
 }
 
 export const DEFAULT_AGY_MODELS: string[] = [
-  'gemini-4-neon',
-  'gemini-4-carbon',
-  'gemini-4-hydrogen',
-  'claude-sonnet-5-5',
-  'claude-opus-5-5'
+  'gemini-4-neon-high',
+  'gemini-4-neon-medium',
+  'gemini-4-carbon-high',
+  'gemini-4-hydrogen-high',
+  'claude-sonnet-5-5-high',
+  'claude-opus-5-5-high'
 ];
 
 const EFFORT_SUFFIXES: AgyEffortLevel[] = ['xhigh', 'high', 'medium', 'low', 'max'];
@@ -66,7 +77,7 @@ const STATUS_CACHE_TTL_MS = 30_000;
  */
 export function parseAgyModelSpec(spec: string): AgyModelSpec {
   const raw = String(spec || '').trim();
-  const match = raw.match(/^(?:agy|agy_cli|antigravity_cli)::(.+)$/i);
+  const match = raw.match(/^(?:agy|agy_cli|antigravity_cli|agy_acp)::(.+)$/i);
   if (!match) {
     return { isAgy: false, model: raw, rawSpec: raw };
   }
@@ -452,11 +463,18 @@ export async function runAgyCliCompletion(options: AgyCompletionOptions): Promis
 
   return new Promise<AgyCompletionResult>((resolve, reject) => {
     let child: ChildProcess;
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (options.rootDir) {
+      childEnv.HOME = options.rootDir;
+      if (process.platform === 'win32') {
+        childEnv.USERPROFILE = options.rootDir;
+      }
+    }
     try {
       child = spawner(bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
-        env: process.env
+        env: childEnv
       });
     } catch (spawnErr: any) {
       const err: any = new Error(`Không thể khởi chạy agy CLI: ${spawnErr?.message || spawnErr}`);

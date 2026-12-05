@@ -99,7 +99,27 @@
       if (!res.ok) return;
       const data = await res.json();
       const extModels = data.external || [];
-      
+      const agyModels = data.agy || [];
+
+      // Cập nhật nhóm Antigravity ACP Chính Chủ (Kiểu T3 Code) vào dropdown / picker
+      const agyGroupIdx = AVAILABLE_MODELS.findIndex((g) => g.group.includes('Antigravity ACP'));
+      if (agyModels.length > 0) {
+        const agyGroup = {
+          group: '⚡ Antigravity ACP Chính Chủ (Kiểu T3 Code - Ổn Định)',
+          models: agyModels.map((id) => ({
+            id,
+            label: `${id.replace(/^agy::/i, '')} [Antigravity ACP]`
+          }))
+        };
+        if (agyGroupIdx >= 0) {
+          AVAILABLE_MODELS[agyGroupIdx] = agyGroup;
+        } else {
+          AVAILABLE_MODELS.unshift(agyGroup);
+        }
+      } else if (agyGroupIdx >= 0) {
+        AVAILABLE_MODELS.splice(agyGroupIdx, 1);
+      }
+
       // Cập nhật vào mảng AVAILABLE_MODELS cho dropdown / picker (đưa Dịch Vụ AI Mở Rộng lên đầu)
       const extGroupIdx = AVAILABLE_MODELS.findIndex(g => g.group.includes('Dịch Vụ AI Mở Rộng') || g.group.includes('AI Mở Rộng'));
       if (extModels.length > 0) {
@@ -119,8 +139,14 @@
         AVAILABLE_MODELS.splice(extGroupIdx, 1);
       }
 
-      // Render danh sách chip cho khối tạo Combo nhanh phía trên
-      renderExternalModelChips(extModels);
+      // Render danh sách chip cho khối tạo Combo nhanh phía trên (gộp cả ACP + External)
+      const agyChipItems = agyModels.map((id) => ({
+        qualifiedId: id,
+        rawModel: id.replace(/^agy::/i, ''),
+        providerId: 'agy',
+        providerName: 'Antigravity ACP (T3 Code)'
+      }));
+      renderExternalModelChips([...agyChipItems, ...extModels]);
     } catch (_) {}
   }
 
@@ -1095,7 +1121,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.3.9';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.4.0';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;

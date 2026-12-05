@@ -26,6 +26,9 @@ class ProfileStorage {
         this.encryptionKey = this.getOrCreateKey();
         this.sqlite = sqliteStorage_1.SqliteStorage.getInstance(this.baseDir);
     }
+    getBaseDir() {
+        return this.baseDir;
+    }
     getOrCreateKey() {
         if (fs_1.default.existsSync(this.keyFile)) {
             return fs_1.default.readFileSync(this.keyFile);

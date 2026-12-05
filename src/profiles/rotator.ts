@@ -1,9 +1,10 @@
 import { ProfileManager } from './manager';
-import { GoogleProfile } from '../auth/storage';
+import { GoogleProfile, ProfileType } from '../auth/storage';
 import { SqliteStorage, RotationConfig } from '../storage/sqliteStorage';
 import { usageTracker } from '../usage/tracker';
 import { quotaTracker } from '../services/quotaTracker';
 import { ExternalProviderManager } from '../services/externalProviders';
+import { agyAcpPool, AgyPoolAccountDescriptor } from '../services/agyAcpPool';
 
 export type RotationStrategy = 'round-robin' | 'least-traffic' | 'fallback' | 'fixed';
 
@@ -185,6 +186,10 @@ export class AccountRotator {
     this.recentRequestTimestamps.delete(profileName);
     this.consecutive429s.delete(profileName);
     quotaTracker.clearThrottled(profileName);
+    try {
+      agyAcpPool.shutdownAccount(profileName);
+      agyAcpPool.clearCooldown(profileName);
+    } catch (_) {}
     if (this.currentlyServingAccount === profileName) {
       this.currentlyServingAccount = null;
     }
@@ -206,12 +211,13 @@ export class AccountRotator {
       const isBanned = this.isAccountBanned(p, now);
       const isDisabled = this.disabledProfiles.has(p.name);
       const effectiveBanUntil = Math.max(s?.cooldownUntil || 0, p.bannedUntil || 0);
-      const isCooldown = (!isBanned && s?.cooldownUntil && s.cooldownUntil > now) || false;
+      const acpCooldownSec = p.type === 'agy_acp' ? agyAcpPool.getCooldownRemainingSeconds(p.name) : 0;
+      const isCooldown = (!isBanned && ((s?.cooldownUntil && s.cooldownUntil > now) || acpCooldownSec > 0)) || false;
       const cooldownRemainingSeconds =
         isBanned && effectiveBanUntil > now
           ? Math.ceil((effectiveBanUntil - now) / 1000)
-          : isCooldown && s?.cooldownUntil
-            ? Math.ceil((s.cooldownUntil - now) / 1000)
+          : isCooldown
+            ? Math.max(s?.cooldownUntil ? Math.ceil((s.cooldownUntil - now) / 1000) : 0, acpCooldownSec)
             : 0;
 
       let linkStatus: 'up' | 'cooldown' | 'banned' | 'down' = 'up';
@@ -509,7 +515,23 @@ export class AccountRotator {
     this.recentRequestTimestamps.set(profileName, list);
   }
 
-  public async getAvailableAccounts(options?: { allowedTypes?: Array<'oauth' | 'token' | 'api_key' | 'web_session'> }): Promise<string[]> {
+  /**
+   * Trả về danh sách tài khoản Antigravity ACP (`agy_acp`) đang bật và không bị khóa để AgyAcpPool xoay vòng.
+   */
+  public getAvailableAgyAcpAccounts(): AgyPoolAccountDescriptor[] {
+    const descriptors = this.manager.listAgyAcpDescriptors();
+    const summaries = new Map(this.manager.listProfiles().map((p) => [p.name, p]));
+    const now = Date.now();
+
+    return descriptors.filter((desc) => {
+      if (this.disabledProfiles.has(desc.key)) return false;
+      const summary = summaries.get(desc.key);
+      if (summary && this.isAccountBanned(summary, now)) return false;
+      return true;
+    });
+  }
+
+  public async getAvailableAccounts(options?: { allowedTypes?: ProfileType[] }): Promise<string[]> {
     const allowedTypes = options?.allowedTypes;
     const profiles = this.manager
       .listProfiles()
@@ -580,7 +602,7 @@ export class AccountRotator {
 
   public async getNextAccount(
     excludedAccounts: string[] = [],
-    options?: { allowedTypes?: Array<'oauth' | 'token' | 'api_key' | 'web_session'> }
+    options?: { allowedTypes?: ProfileType[] }
   ): Promise<AccountCredentials> {
     const allowedTypes = options?.allowedTypes;
     const allProfiles = this.manager
@@ -714,7 +736,7 @@ export class AccountRotator {
 
   public async executeWithFailover<T>(
     fn: (creds: AccountCredentials) => Promise<T>,
-    options?: { allowedTypes?: Array<'oauth' | 'token' | 'api_key' | 'web_session'> }
+    options?: { allowedTypes?: ProfileType[] }
   ): Promise<{ result: T; accountUsed: string }> {
     const validAvailable = await this.getAvailableAccounts(options);
     if (validAvailable.length === 0) {
