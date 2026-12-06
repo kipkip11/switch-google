@@ -4,6 +4,8 @@ import {
   AgyAcpClient,
   buildAcpPromptBlocksFromOpenAIMessages,
   parseAcpToolCallsFromText,
+  parseQuotaResetSeconds,
+  getAcpModelFamily,
   classifyAcpError,
   resolveAcpModelId
 } from '../src/services/agyAcpClient';
@@ -413,5 +415,21 @@ describe('AgyAcpClient (Persistent JSON-RPC stdio — Kiến trúc T3 Code)', ()
     expect(authErr.message).toContain('agy acp --login');
 
     client.shutdown();
+  });
+
+  test('parseQuotaResetSeconds, getAcpModelFamily, and classifyAcpError extract reset duration on 429', () => {
+    expect(parseQuotaResetSeconds('Individual quota reached. Resets in 2h9m31s.')).toBe(2 * 3600 + 9 * 60 + 31);
+    expect(parseQuotaResetSeconds('Quota limit reached. reset in 45m')).toBe(45 * 60);
+    expect(parseQuotaResetSeconds('Resets in 30s')).toBe(30);
+    expect(parseQuotaResetSeconds('No reset info')).toBeUndefined();
+
+    expect(getAcpModelFamily('gemini-4-neon-high')).toBe('gemini');
+    expect(getAcpModelFamily('gemini-4-carbon-high')).toBe('gemini');
+    expect(getAcpModelFamily('claude-sonnet-5-5-high')).toBe('claude');
+    expect(getAcpModelFamily('claude-opus-5-5-high')).toBe('claude');
+
+    const quotaErr = classifyAcpError('Individual quota reached. Please upgrade your subscription. Resets in 2h9m31s.');
+    expect(quotaErr.status).toBe(429);
+    expect(quotaErr.retryAfterSeconds).toBe(7771);
   });
 });

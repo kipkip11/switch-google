@@ -272,4 +272,96 @@ describe('AgyAcpPool — Multi-Account Isolation, Quota Parsing & OpenAI Adapter
     expect(macEnv.USERPROFILE).toBeUndefined();
     expect(macEnv.APPDATA).toBeUndefined();
   });
+
+  test('per-family quota cooldown skips exhausted Gemini ACP models immediately and fails over to Claude ACP', async () => {
+    const tmpDir = makeTempDir('sg-acp-family-');
+    const storage = new ProfileStorage(tmpDir);
+    const manager = new ProfileManager(storage);
+    const rotator = new AccountRotator(manager);
+
+    manager.addAgyAcpProfile('acp-single', 'single@gmail.com');
+    const combo = manager.createCombo(
+      'AcpFamilyCombo',
+      'fallback',
+      ['agy::gemini-4-neon-high', 'agy::gemini-4-carbon-high', 'agy::claude-sonnet-5-5-high'],
+      { strictOfficialOnly: true, stickyPinning: true }
+    );
+    manager.setSystemActiveCombo(combo.id, true);
+
+    const attemptedModels: string[] = [];
+    const mockPool = new AgyAcpPool({
+      clientFactory: (opts) =>
+        ({
+          profileKey: opts.profileKey,
+          isRunning: () => true,
+          isBusy: () => false,
+          getLastActivityAt: () => Date.now(),
+          getCachedModels: () => [],
+          getCachedTier: () => ({ name: 'Google AI Pro' }),
+          shutdown: jest.fn(),
+          runPrompt: jest.fn(async (promptOpts: any) => {
+            attemptedModels.push(promptOpts.modelId);
+            if (String(promptOpts.modelId).includes('gemini')) {
+              const err: any = new Error('Individual quota reached. Resets in 2h9m31s.');
+              err.status = 429;
+              err.retryAfterSeconds = 7771;
+              throw err;
+            }
+            return {
+              text: 'OK from Claude ACP!',
+              reasoning: '',
+              stopReason: 'end_turn',
+              modelId: promptOpts.modelId,
+              usage: {
+                inputTokens: 10,
+                outputTokens: 5,
+                cachedReadTokens: 0,
+                cachedWriteTokens: 0,
+                thoughtTokens: 0,
+                totalTokens: 15
+              },
+              availableModels: []
+            };
+          })
+        } as any)
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/v1', createOpenAiRouter(manager, rotator, 1909, { agyPool: mockPool }));
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      // Turn 1: gemini-4-neon-high hits 429 -> skips gemini-4-carbon-high (same family!) -> succeeds on claude-sonnet-5-5-high
+      const r1 = await sendJsonRequest(server, '/v1/chat/completions', {
+        model: 'AcpFamilyCombo',
+        stream: false,
+        messages: [{ role: 'user', content: 'Hello' }]
+      });
+      expect(r1.status).toBe(200);
+      expect(JSON.parse(r1.text).choices[0].message.content).toBe('OK from Claude ACP!');
+      expect(attemptedModels).toEqual(['gemini-4-neon-high', 'claude-sonnet-5-5-high']);
+
+      // Gemini family is on cooldown (~7771s), Claude family is NOT on cooldown (0s)
+      expect(mockPool.getCooldownRemainingSeconds('acp-single', 'gemini-4-carbon-high')).toBeGreaterThan(7000);
+      expect(mockPool.getCooldownRemainingSeconds('acp-single', 'claude-sonnet-5-5-high')).toBe(0);
+
+      // Turn 2: goes straight to claude-sonnet-5-5-high without touching any Gemini model
+      attemptedModels.length = 0;
+      const r2 = await sendJsonRequest(server, '/v1/chat/completions', {
+        model: 'AcpFamilyCombo',
+        stream: false,
+        messages: [{ role: 'user', content: 'Turn 2' }]
+      });
+      expect(r2.status).toBe(200);
+      expect(attemptedModels).toEqual(['claude-sonnet-5-5-high']);
+    } finally {
+      mockPool.shutdownAll();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

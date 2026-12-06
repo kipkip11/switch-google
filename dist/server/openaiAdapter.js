@@ -38,7 +38,7 @@ const APP_VERSION = (() => {
         }
     }
     catch (_) { }
-    return '1.4.3';
+    return '1.4.4';
 })();
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map();
@@ -1173,6 +1173,20 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                         ];
                     const usePersistentAcp = !customAgyRunner || Boolean(routerOptions?.agyPool);
                     const agyAcpModelId = (0, agyCliProvider_1.toAcpModelId)(agySpec);
+                    // Failover theo nhóm quota: nếu nhóm (Gemini / Claude) của model này đã cạn trên TẤT CẢ tài khoản ACP
+                    // và còn model khác để thử -> bỏ qua ngay (không tốn 1 lượt gọi để nhận lại lỗi quota).
+                    if (usePersistentAcp &&
+                        typeof activeAgyPool.getFamilyCooldownRemaining === 'function' &&
+                        modelCandidates.indexOf(targetModel) < modelCandidates.length - 1) {
+                        const familyWaitSec = activeAgyPool.getFamilyCooldownRemaining(poolAccounts, agyAcpModelId);
+                        if (familyWaitSec > 0) {
+                            const family = (0, agyAcpClient_1.getAcpModelFamily)(agyAcpModelId);
+                            const waitLabel = `${Math.floor(familyWaitSec / 3600)}h${Math.floor((familyWaitSec % 3600) / 60)}m${familyWaitSec % 60}s`;
+                            console.log(`[AgyACP Quota] Bỏ qua [${targetModel}] vì nhóm quota ${family} đang cạn trên toàn bộ ${poolAccounts.length} tài khoản ACP (reset sau ~${waitLabel}). Chuyển sang model kế tiếp...`);
+                            lastError = Object.assign(new Error(`Individual quota reached (Antigravity ACP nhóm ${family}). Resets in ${waitLabel}.`), { status: 429, retryAfterSeconds: familyWaitSec });
+                            continue;
+                        }
+                    }
                     console.log(`[${usePersistentAcp ? 'AgyACP Pool' : 'AgyCLI Routing'}] Chuyển tiếp [${targetModel}] -> model=${agyAcpModelId} (${poolAccounts.length} tài khoản ACP${hasExternalTools ? `, ${tools.length} OpenAI tools qua Tool Bridge` : ''})`);
                     rotator.setCurrentlyServing(poolAccounts[0].key);
                     const abortController = new AbortController();
@@ -1477,6 +1491,20 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     catch (agyErr) {
                         lastError = agyErr;
                         smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
+                        // Hết quota ACP trên toàn pool: đánh dấu mọi model agy:: cùng nhóm là "cạn" để request sau đẩy xuống cuối
+                        // danh sách ưu tiên và sticky-pinning không ghim lại model đã hết hạn mức.
+                        if (agyErr?.status === 429) {
+                            const exhaustFamily = (0, agyAcpClient_1.getAcpModelFamily)(agyAcpModelId);
+                            const exhaustSec = typeof agyErr.retryAfterSeconds === 'number' && agyErr.retryAfterSeconds > 0
+                                ? Math.min(agyErr.retryAfterSeconds, 6 * 3600)
+                                : 300;
+                            for (const cand of modelCandidates) {
+                                const candSpec = (0, agyCliProvider_1.parseAgyModelSpec)(cand);
+                                if (candSpec.isAgy && (0, agyAcpClient_1.getAcpModelFamily)((0, agyCliProvider_1.toAcpModelId)(candSpec)) === exhaustFamily) {
+                                    exhaustedModelsCache.set(cand, Date.now() + exhaustSec * 1000);
+                                }
+                            }
+                        }
                         if (res.headersSent) {
                             if (!res.writableEnded) {
                                 try {

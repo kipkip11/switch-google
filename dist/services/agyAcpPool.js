@@ -159,6 +159,7 @@ class AgyAcpPool {
     static instance;
     clients = new Map();
     cooldownUntil = new Map();
+    familyCooldownUntil = new Map();
     usageCache = new Map();
     loginSessions = new Map();
     rrCursor = 0;
@@ -206,25 +207,70 @@ class AgyAcpPool {
         this.clients.set(account.key, client);
         return client;
     }
-    markCooldown(accountKey, durationSeconds) {
-        const until = Date.now() + Math.max(15, durationSeconds) * 1000;
+    /**
+     * Đặt cooldown cho tài khoản. Nếu truyền modelId thì chỉ khóa đúng nhóm quota (Gemini hoặc Claude/GPT)
+     * của tài khoản đó, nhóm còn lại vẫn dùng được.
+     */
+    markCooldown(accountKey, durationSeconds, modelId) {
+        const seconds = Math.max(15, durationSeconds);
+        const until = Date.now() + seconds * 1000;
+        if (modelId) {
+            this.familyCooldownUntil.set(`${accountKey}::${(0, agyAcpClient_1.getAcpModelFamily)(modelId)}`, until);
+            return;
+        }
         this.cooldownUntil.set(accountKey, until);
-        quotaTracker_1.quotaTracker.markThrottled(accountKey, Math.max(15, durationSeconds));
+        quotaTracker_1.quotaTracker.markThrottled(accountKey, seconds);
     }
-    clearCooldown(accountKey) {
+    clearCooldown(accountKey, modelId) {
+        if (modelId) {
+            this.familyCooldownUntil.delete(`${accountKey}::${(0, agyAcpClient_1.getAcpModelFamily)(modelId)}`);
+        }
         this.cooldownUntil.delete(accountKey);
         quotaTracker_1.quotaTracker.clearThrottled(accountKey);
     }
-    getCooldownRemainingSeconds(accountKey) {
-        const until = this.cooldownUntil.get(accountKey);
-        if (!until)
-            return 0;
-        const rem = Math.ceil((until - Date.now()) / 1000);
-        if (rem <= 0) {
-            this.cooldownUntil.delete(accountKey);
-            return 0;
+    /**
+     * Thời gian cooldown còn lại (giây). Có modelId: tính cooldown toàn tài khoản + nhóm quota của model đó.
+     * Không có modelId: lấy giá trị lớn nhất trong cooldown toàn tài khoản và mọi nhóm.
+     */
+    getCooldownRemainingSeconds(accountKey, modelId) {
+        const now = Date.now();
+        const readEntry = (map, key) => {
+            const until = map.get(key);
+            if (!until)
+                return 0;
+            const rem = Math.ceil((until - now) / 1000);
+            if (rem <= 0) {
+                map.delete(key);
+                return 0;
+            }
+            return rem;
+        };
+        let remaining = readEntry(this.cooldownUntil, accountKey);
+        if (modelId) {
+            remaining = Math.max(remaining, readEntry(this.familyCooldownUntil, `${accountKey}::${(0, agyAcpClient_1.getAcpModelFamily)(modelId)}`));
         }
-        return rem;
+        else {
+            for (const family of ['gemini', 'claude']) {
+                remaining = Math.max(remaining, readEntry(this.familyCooldownUntil, `${accountKey}::${family}`));
+            }
+        }
+        return remaining;
+    }
+    /**
+     * Thời gian chờ ngắn nhất để CÓ ÍT NHẤT 1 tài khoản dùng lại được nhóm quota của model này.
+     * Trả 0 nếu đang có ít nhất 1 tài khoản khả dụng.
+     */
+    getFamilyCooldownRemaining(accounts, modelId) {
+        if (!accounts || accounts.length === 0)
+            return 0;
+        let minRemaining = Number.POSITIVE_INFINITY;
+        for (const acc of accounts) {
+            const rem = this.getCooldownRemainingSeconds(acc.key, modelId);
+            if (rem === 0)
+                return 0;
+            minRemaining = Math.min(minRemaining, rem);
+        }
+        return Number.isFinite(minRemaining) ? minRemaining : 0;
     }
     /**
      * Lấy hạn mức quota thực tế từ `agy usage --json` cho một tài khoản (hệ thống mặc định hoặc cô lập).
@@ -330,7 +376,7 @@ class AgyAcpPool {
         const available = [];
         const cooling = [];
         for (const acc of accounts) {
-            if (this.getCooldownRemainingSeconds(acc.key) > 0) {
+            if (this.getCooldownRemainingSeconds(acc.key, modelId) > 0) {
                 cooling.push(acc);
             }
             else {
@@ -364,7 +410,7 @@ class AgyAcpPool {
             ? [...available.slice(offset), ...available.slice(0, offset)]
             : [];
         rotated.sort((a, b) => scoreAccount(b) - scoreAccount(a));
-        cooling.sort((a, b) => this.getCooldownRemainingSeconds(a.key) - this.getCooldownRemainingSeconds(b.key));
+        cooling.sort((a, b) => this.getCooldownRemainingSeconds(a.key, modelId) - this.getCooldownRemainingSeconds(b.key, modelId));
         return rotated.length > 0 ? rotated : cooling;
     }
     /**
@@ -397,7 +443,7 @@ class AgyAcpPool {
                         options.onReasoningDelta?.(delta);
                     }
                 });
-                this.clearCooldown(acc.key);
+                this.clearCooldown(acc.key, options.modelId);
                 return {
                     ...result,
                     accountKey: acc.key,
@@ -412,7 +458,11 @@ class AgyAcpPool {
                     throw err;
                 }
                 if (err?.status === 429) {
-                    this.markCooldown(acc.key, 300);
+                    // Cạn quota: khóa đúng nhóm quota (Gemini / Claude) theo thời gian reset thật nếu có trong thông báo
+                    const retrySec = typeof err.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
+                        ? Math.min(err.retryAfterSeconds, 6 * 3600)
+                        : 300;
+                    this.markCooldown(acc.key, retrySec, options.modelId || 'gemini');
                 }
                 else if (err?.status === 401 || err?.status === 403) {
                     this.markCooldown(acc.key, 1800);

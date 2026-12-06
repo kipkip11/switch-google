@@ -390,10 +390,36 @@ export function buildAcpPromptBlocksFromOpenAIMessages(
 /**
  * Chuẩn hóa lỗi trả về từ ACP JSON-RPC hoặc stderr thành HTTP status code phù hợp cho failover.
  */
-export function classifyAcpError(message: string, rpcCode?: number): Error & { status?: number; code?: number } {
+/**
+ * Đọc thời gian reset hạn mức từ thông báo kiểu "Resets in 2h9m31s" / "reset in 45m" / "resets in 30s".
+ * Trả về số giây, hoặc undefined nếu thông báo không chứa thời gian reset.
+ */
+export function parseQuotaResetSeconds(message: string): number | undefined {
+  const m = String(message || '').match(/resets?\s+in\s+((?:\d+\s*d)?\s*(?:\d+\s*h)?\s*(?:\d+\s*m)?\s*(?:\d+(?:\.\d+)?\s*s)?)/i);
+  if (!m || !m[1] || !m[1].trim()) return undefined;
+  const part = (unit: string): number => {
+    const r = m[1].match(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}`, 'i'));
+    return r ? parseFloat(r[1]) : 0;
+  };
+  const total = part('d') * 86400 + part('h') * 3600 + part('m') * 60 + part('s');
+  return total > 0 ? Math.ceil(total) : undefined;
+}
+
+/**
+ * Hạn mức ACP chia theo nhóm model: Claude/GPT dùng chung 1 nhóm, Gemini (neon/carbon/hydrogen/orchestrator) 1 nhóm.
+ */
+export function getAcpModelFamily(modelId?: string): 'claude' | 'gemini' {
+  const lower = String(modelId || '').toLowerCase();
+  return lower.includes('claude') || lower.includes('gpt') ? 'claude' : 'gemini';
+}
+
+export function classifyAcpError(
+  message: string,
+  rpcCode?: number
+): Error & { status?: number; code?: number; retryAfterSeconds?: number } {
   const clean = String(message || 'Antigravity ACP error').trim();
   const lower = clean.toLowerCase();
-  const err: Error & { status?: number; code?: number } = new Error(clean);
+  const err: Error & { status?: number; code?: number; retryAfterSeconds?: number } = new Error(clean);
   if (typeof rpcCode === 'number') {
     err.code = rpcCode;
   }
@@ -420,6 +446,10 @@ export function classifyAcpError(message: string, rpcCode?: number): Error & { s
     lower.includes('capacity')
   ) {
     err.status = 429;
+    const resetSec = parseQuotaResetSeconds(clean);
+    if (resetSec) {
+      err.retryAfterSeconds = resetSec;
+    }
   } else if (
     lower.includes('403') ||
     lower.includes('permission_denied') ||
@@ -670,7 +700,7 @@ export class AgyAcpClient {
         clientCapabilities: {},
         clientInfo: {
           name: 'switch-google-acp-pool',
-          version: '1.4.3'
+          version: '1.4.4'
         }
       },
       20_000

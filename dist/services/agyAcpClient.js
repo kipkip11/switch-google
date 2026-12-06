@@ -6,6 +6,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.AgyAcpClient = void 0;
 exports.parseAcpToolCallsFromText = parseAcpToolCallsFromText;
 exports.buildAcpPromptBlocksFromOpenAIMessages = buildAcpPromptBlocksFromOpenAIMessages;
+exports.parseQuotaResetSeconds = parseQuotaResetSeconds;
+exports.getAcpModelFamily = getAcpModelFamily;
 exports.classifyAcpError = classifyAcpError;
 exports.resolveAcpModelId = resolveAcpModelId;
 const fs_1 = __importDefault(require("fs"));
@@ -304,6 +306,28 @@ function buildAcpPromptBlocksFromOpenAIMessages(messages, options) {
 /**
  * Chuẩn hóa lỗi trả về từ ACP JSON-RPC hoặc stderr thành HTTP status code phù hợp cho failover.
  */
+/**
+ * Đọc thời gian reset hạn mức từ thông báo kiểu "Resets in 2h9m31s" / "reset in 45m" / "resets in 30s".
+ * Trả về số giây, hoặc undefined nếu thông báo không chứa thời gian reset.
+ */
+function parseQuotaResetSeconds(message) {
+    const m = String(message || '').match(/resets?\s+in\s+((?:\d+\s*d)?\s*(?:\d+\s*h)?\s*(?:\d+\s*m)?\s*(?:\d+(?:\.\d+)?\s*s)?)/i);
+    if (!m || !m[1] || !m[1].trim())
+        return undefined;
+    const part = (unit) => {
+        const r = m[1].match(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}`, 'i'));
+        return r ? parseFloat(r[1]) : 0;
+    };
+    const total = part('d') * 86400 + part('h') * 3600 + part('m') * 60 + part('s');
+    return total > 0 ? Math.ceil(total) : undefined;
+}
+/**
+ * Hạn mức ACP chia theo nhóm model: Claude/GPT dùng chung 1 nhóm, Gemini (neon/carbon/hydrogen/orchestrator) 1 nhóm.
+ */
+function getAcpModelFamily(modelId) {
+    const lower = String(modelId || '').toLowerCase();
+    return lower.includes('claude') || lower.includes('gpt') ? 'claude' : 'gemini';
+}
 function classifyAcpError(message, rpcCode) {
     const clean = String(message || 'Antigravity ACP error').trim();
     const lower = clean.toLowerCase();
@@ -330,6 +354,10 @@ function classifyAcpError(message, rpcCode) {
         lower.includes('too many requests') ||
         lower.includes('capacity')) {
         err.status = 429;
+        const resetSec = parseQuotaResetSeconds(clean);
+        if (resetSec) {
+            err.retryAfterSeconds = resetSec;
+        }
     }
     else if (lower.includes('403') ||
         lower.includes('permission_denied') ||
@@ -550,7 +578,7 @@ class AgyAcpClient {
             clientCapabilities: {},
             clientInfo: {
                 name: 'switch-google-acp-pool',
-                version: '1.4.3'
+                version: '1.4.4'
             }
         }, 20_000);
         this.agentVersion = initResult?.agentInfo?.version;
