@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import { spawn, ChildProcess } from 'child_process';
 import { resolveAgyBinaryPath } from './agyCliProvider';
 
@@ -76,11 +77,207 @@ interface ActiveTurnListener {
   reportedUsage?: Partial<AgyAcpUsage>;
 }
 
+export interface ParsedAcpToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface ParsedAcpToolResponse {
+  content: string | null;
+  toolCalls: ParsedAcpToolCall[];
+}
+
+export interface BuildAcpPromptOptions {
+  tools?: any[];
+  toolChoice?: any;
+}
+
+function compactSchemaNode(node: any, depth = 0): any {
+  if (!node || typeof node !== 'object' || depth > 4) return undefined;
+  const out: Record<string, any> = {};
+  if (typeof node.type === 'string') out.type = node.type;
+  if (Array.isArray(node.enum)) out.enum = node.enum.slice(0, 20);
+  if (Array.isArray(node.required) && node.required.length > 0) out.required = node.required;
+  if (typeof node.description === 'string' && node.description.trim()) {
+    out.description = node.description.trim().slice(0, depth === 0 ? 180 : 100);
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [k, v] of Object.entries(node.properties)) {
+      const compacted = compactSchemaNode(v, depth + 1);
+      props[k] = compacted || { type: 'string' };
+    }
+    out.properties = props;
+  }
+  if (node.items && typeof node.items === 'object') {
+    const compactedItems = compactSchemaNode(node.items, depth + 1);
+    if (compactedItems) out.items = compactedItems;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function formatOpenAIToolsBridgeInstruction(tools: any[], toolChoice?: any): string {
+  if (!Array.isArray(tools) || tools.length === 0 || toolChoice === 'none') {
+    return '';
+  }
+
+  const declarations: Array<{ name: string; description?: string; parameters?: any }> = [];
+  for (const t of tools) {
+    if (!t || typeof t !== 'object') continue;
+    const fn = t.type === 'function' && t.function ? t.function : t.name ? t : null;
+    if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) continue;
+    const item: { name: string; description?: string; parameters?: any } = {
+      name: fn.name.trim()
+    };
+    if (typeof fn.description === 'string' && fn.description.trim()) {
+      item.description = fn.description.trim().slice(0, 220);
+    }
+    if (fn.parameters && typeof fn.parameters === 'object') {
+      const compacted = compactSchemaNode(fn.parameters, 0);
+      if (compacted) item.parameters = compacted;
+    }
+    declarations.push(item);
+  }
+
+  if (declarations.length === 0) return '';
+
+  let choiceRule =
+    '- If you do NOT need to call any tool to answer the user, reply directly in normal text WITHOUT <sg_tool_calls>.';
+  if (toolChoice === 'required') {
+    choiceRule = '- You MUST invoke at least one tool from the list below in this turn using <sg_tool_calls>.';
+  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.function?.name) {
+    choiceRule = `- You MUST invoke the tool "${toolChoice.function.name}" in this turn using <sg_tool_calls>.`;
+  }
+
+  return [
+    '[External OpenAI Tool-Calling Protocol]',
+    'You are serving as an OpenAI-compatible model behind Switch Google Gateway.',
+    '- NEVER invoke any built-in/local CLI, filesystem, or shell tools of Antigravity directly; they are disabled.',
+    '- Instead, when you want the client to execute one or more external tools from the catalog below, output a single block in this exact format (valid JSON array, no markdown fences around the tag):',
+    '<sg_tool_calls>[{"name":"tool_name","arguments":{"param":"value"}}]</sg_tool_calls>',
+    choiceRule,
+    '- Every "name" MUST exactly match one of the available tools below, and "arguments" MUST be a JSON object matching its parameters.',
+    '',
+    `Available external tools (${declarations.length}):`,
+    JSON.stringify(declarations)
+  ].join('\n');
+}
+
 /**
- * Chuyển đổi mảng OpenAI messages thành các khối prompt chuẩn ACP (hỗ trợ cả text và base64 image).
+ * Tách các lời gọi công cụ chuẩn OpenAI từ phản hồi ACP chứa thẻ `<sg_tool_calls>...</sg_tool_calls>`.
  */
-export function buildAcpPromptBlocksFromOpenAIMessages(messages: any[]): AgyAcpPromptBlock[] {
-  if (!Array.isArray(messages) || messages.length === 0) {
+export function parseAcpToolCallsFromText(text: string, allowedTools?: any[]): ParsedAcpToolResponse {
+  const raw = typeof text === 'string' ? text : '';
+  if (!raw || !raw.toLowerCase().includes('<sg_tool_calls>')) {
+    return { content: raw, toolCalls: [] };
+  }
+
+  const allowedNames = new Set<string>();
+  if (Array.isArray(allowedTools)) {
+    for (const t of allowedTools) {
+      const name = t?.type === 'function' ? t?.function?.name : t?.name;
+      if (typeof name === 'string' && name.trim()) {
+        allowedNames.add(name.trim());
+      }
+    }
+  }
+
+  const tagRegex = /<sg_tool_calls>\s*([\s\S]*?)\s*<\/sg_tool_calls>/gi;
+  const toolCalls: ParsedAcpToolCall[] = [];
+  const matchedSpans: string[] = [];
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRegex.exec(raw)) !== null) {
+    const fullMatch = match[0];
+    let inner = (match[1] || '').trim();
+    // Gỡ bỏ markdown code fence nếu model lỡ bọc ```json ... ``` bên trong thẻ
+    inner = inner.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!inner) continue;
+
+    let parsedJson: any;
+    try {
+      parsedJson = JSON.parse(inner);
+    } catch (_) {
+      continue;
+    }
+
+    const items = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
+    let addedFromBlock = 0;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const fnName = String(item.name || item.function?.name || '').trim();
+      if (!fnName) continue;
+      if (allowedNames.size > 0 && !allowedNames.has(fnName)) continue;
+
+      const rawArgs = item.arguments !== undefined ? item.arguments : item.function?.arguments;
+      let serializedArgs = '{}';
+      if (typeof rawArgs === 'string') {
+        const trimmedArgs = rawArgs.trim();
+        if (trimmedArgs) {
+          try {
+            JSON.parse(trimmedArgs);
+            serializedArgs = trimmedArgs;
+          } catch (_) {
+            serializedArgs = JSON.stringify({ input: trimmedArgs });
+          }
+        }
+      } else if (rawArgs !== undefined && rawArgs !== null) {
+        try {
+          serializedArgs = JSON.stringify(rawArgs);
+        } catch (_) {
+          serializedArgs = '{}';
+        }
+      }
+
+      toolCalls.push({
+        id: `call_acp_${crypto.randomBytes(6).toString('hex')}`,
+        type: 'function',
+        function: {
+          name: fnName,
+          arguments: serializedArgs
+        }
+      });
+      addedFromBlock += 1;
+    }
+
+    if (addedFromBlock > 0) {
+      matchedSpans.push(fullMatch);
+    }
+  }
+
+  if (toolCalls.length === 0) {
+    return { content: raw, toolCalls: [] };
+  }
+
+  let cleanedContent = raw;
+  for (const span of matchedSpans) {
+    cleanedContent = cleanedContent.replace(span, '');
+  }
+  cleanedContent = cleanedContent.trim();
+
+  return {
+    content: cleanedContent.length > 0 ? cleanedContent : null,
+    toolCalls
+  };
+}
+
+/**
+ * Chuyển đổi mảng OpenAI messages thành các khối prompt chuẩn ACP (hỗ trợ text, base64 image và OpenAI tools/tool_calls).
+ */
+export function buildAcpPromptBlocksFromOpenAIMessages(
+  messages: any[],
+  options?: BuildAcpPromptOptions
+): AgyAcpPromptBlock[] {
+  const toolInstruction =
+    options?.tools && options.tools.length > 0
+      ? formatOpenAIToolsBridgeInstruction(options.tools, options.toolChoice)
+      : '';
+
+  if ((!Array.isArray(messages) || messages.length === 0) && !toolInstruction) {
     return [{ type: 'text', text: 'Hello' }];
   }
 
@@ -88,7 +285,7 @@ export function buildAcpPromptBlocksFromOpenAIMessages(messages: any[]): AgyAcpP
   const turns: Array<{ role: string; text: string }> = [];
   const imageBlocks: AgyAcpPromptBlock[] = [];
 
-  for (const msg of messages) {
+  for (const msg of Array.isArray(messages) ? messages : []) {
     if (!msg) continue;
     const textParts: string[] = [];
 
@@ -122,14 +319,51 @@ export function buildAcpPromptBlocksFromOpenAIMessages(messages: any[]): AgyAcpP
       textParts.push(JSON.stringify(msg.content));
     }
 
+    // Bảo toàn lịch sử gọi tool của assistant để model nắm mạch multi-turn tool loop
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      const serializedCalls = msg.tool_calls.map((tc: any) => {
+        let argsObj: any = {};
+        if (typeof tc?.function?.arguments === 'string') {
+          try {
+            argsObj = JSON.parse(tc.function.arguments || '{}');
+          } catch (_) {
+            argsObj = tc.function.arguments;
+          }
+        } else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') {
+          argsObj = tc.function.arguments;
+        }
+        return {
+          id: tc?.id,
+          name: tc?.function?.name || 'unknown_tool',
+          arguments: argsObj
+        };
+      });
+      textParts.push(`<sg_tool_calls>${JSON.stringify(serializedCalls)}</sg_tool_calls>`);
+    }
+
     const joined = textParts.join('\n').trim();
     if (!joined) continue;
 
     if (msg.role === 'system' || msg.role === 'developer') {
       systemParts.push(joined);
+    } else if (msg.role === 'tool') {
+      const toolLabel = [
+        msg.name ? `name=${msg.name}` : '',
+        msg.tool_call_id ? `id=${msg.tool_call_id}` : ''
+      ]
+        .filter(Boolean)
+        .join(', ');
+      turns.push({
+        role: toolLabel ? `TOOL_RESULT (${toolLabel})` : 'TOOL_RESULT',
+        text: joined
+      });
     } else {
       turns.push({ role: String(msg.role || 'user').toUpperCase(), text: joined });
     }
+  }
+
+  if (toolInstruction) {
+    systemParts.push(toolInstruction);
   }
 
   let finalPrompt = 'Hello';
@@ -421,7 +655,7 @@ export class AgyAcpClient {
         clientCapabilities: {},
         clientInfo: {
           name: 'switch-google-acp-pool',
-          version: '1.4.1'
+          version: '1.4.2'
         }
       },
       20_000

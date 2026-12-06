@@ -3,6 +3,7 @@ import { PassThrough } from 'stream';
 import {
   AgyAcpClient,
   buildAcpPromptBlocksFromOpenAIMessages,
+  parseAcpToolCallsFromText,
   classifyAcpError,
   resolveAcpModelId
 } from '../src/services/agyAcpClient';
@@ -300,5 +301,78 @@ describe('AgyAcpClient (Persistent JSON-RPC stdio — Kiến trúc T3 Code)', ()
     expect(res2.text).toBe('Recovered OK');
 
     client.shutdown();
+  });
+
+  test('buildAcpPromptBlocksFromOpenAIMessages encodes 40 OpenAI tools, multi-turn tool_calls, and tool results', () => {
+    const tools = Array.from({ length: 40 }, (_, i) => ({
+      type: 'function',
+      function: {
+        name: `tool_${i + 1}`,
+        description: `Tool number ${i + 1} description`,
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Query parameter' }
+          },
+          required: ['query']
+        }
+      }
+    }));
+
+    const blocks = buildAcpPromptBlocksFromOpenAIMessages(
+      [
+        { role: 'system', content: 'You are helpful.' },
+        { role: 'user', content: 'Run tool_1' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'tool_1', arguments: '{"query":"abc"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'call_1', name: 'tool_1', content: '{"ok":true}' }
+      ],
+      { tools, toolChoice: 'auto' }
+    );
+
+    const promptText = (blocks[0] as any).text;
+    expect(promptText).toContain('[External OpenAI Tool-Calling Protocol]');
+    expect(promptText).toContain('Available external tools (40):');
+    expect(promptText).toContain('"name":"tool_40"');
+    expect(promptText).toContain('TOOL_RESULT (name=tool_1, id=call_1): {"ok":true}');
+    expect(promptText).toContain('<sg_tool_calls>');
+  });
+
+  test('parseAcpToolCallsFromText extracts valid OpenAI tool_calls, strips tags, and falls back cleanly on plain text', () => {
+    const allowed = [
+      { type: 'function', function: { name: 'read_file' } },
+      { type: 'function', function: { name: 'run_cmd' } }
+    ];
+
+    expect(parseAcpToolCallsFromText('Hello world', allowed)).toEqual({
+      content: 'Hello world',
+      toolCalls: []
+    });
+
+    const raw =
+      'Let me inspect.\n<sg_tool_calls>```json\n[{"name":"read_file","arguments":{"path":"README.md"}},{"name":"run_cmd","arguments":{"cmd":"ls"}}]\n```</sg_tool_calls>';
+    const parsed = parseAcpToolCallsFromText(raw, allowed);
+    expect(parsed.content).toBe('Let me inspect.');
+    expect(parsed.toolCalls).toHaveLength(2);
+    expect(parsed.toolCalls[0].function).toEqual({
+      name: 'read_file',
+      arguments: '{"path":"README.md"}'
+    });
+    expect(parsed.toolCalls[1].function).toEqual({
+      name: 'run_cmd',
+      arguments: '{"cmd":"ls"}'
+    });
+
+    const pure = parseAcpToolCallsFromText('<sg_tool_calls>[{"name":"read_file","arguments":{"path":"a.ts"}}]</sg_tool_calls>', allowed);
+    expect(pure.content).toBeNull();
+    expect(pure.toolCalls).toHaveLength(1);
+
+    expect(
+      parseAcpToolCallsFromText('<sg_tool_calls>[{"name":"unknown_tool","arguments":{}}]</sg_tool_calls>', allowed).toolCalls
+    ).toHaveLength(0);
+    expect(parseAcpToolCallsFromText('<sg_tool_calls>{broken json</sg_tool_calls>', allowed).toolCalls).toHaveLength(0);
   });
 });

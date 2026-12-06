@@ -225,11 +225,13 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
     let server: http.Server;
     let agyCalls: Array<{ model: string; effort?: string; prompt: string }>;
     let agyShouldFailAuth = false;
+    let agyCustomResponseText: string | null = null;
     const originalFetch = global.fetch;
 
     beforeEach(async () => {
       agyCalls = [];
       agyShouldFailAuth = false;
+      agyCustomResponseText = null;
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-agy-hybrid-'));
       storage = new ProfileStorage(tmpDir);
       manager = new ProfileManager(storage);
@@ -242,10 +244,11 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
           err.status = 401;
           throw err;
         }
+        const replyText = agyCustomResponseText ?? 'Hello from agy CLI!';
         opts.onReasoningDelta?.('Plan...');
-        opts.onTextDelta?.('Hello from agy CLI!');
+        opts.onTextDelta?.(replyText);
         return {
-          text: 'Hello from agy CLI!',
+          text: replyText,
           reasoning: 'Plan...',
           usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
           model: opts.model
@@ -297,9 +300,65 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
       expect(streamed.text).toContain('data: [DONE]');
     });
 
-    test('Hybrid Rule: automatically skips agy:: and routes to External Provider when OpenAI tools are passed (0% CloudCode leak)', async () => {
+    test('Tool Bridge: executes agy:: models directly with OpenAI tools (both non-stream & SSE stream) and returns valid tool_calls', async () => {
+      agyCustomResponseText =
+        '<sg_tool_calls>[{"name":"read_file","arguments":{"path":"README.md"}}]</sg_tool_calls>';
+
+      const combo = manager.createCombo(
+        'AcpOnlyCombo',
+        'fallback',
+        ['agy::claude-opus-5-5-high', 'agy::gemini-4-neon-high'],
+        { strictOfficialOnly: true, stickyPinning: true }
+      );
+      manager.setSystemActiveCombo(combo.id, true);
+
+      const tools40 = [
+        { type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } },
+        ...Array.from({ length: 39 }, (_, i) => ({
+          type: 'function',
+          function: { name: `extra_tool_${i + 1}`, parameters: { type: 'object', properties: {} } }
+        }))
+      ];
+
+      // 1. Non-stream with 40 OpenAI tools
+      const resp = await requestRaw(server, 'POST', '/v1/chat/completions', {
+        model: 'AcpOnlyCombo',
+        stream: false,
+        messages: [{ role: 'user', content: 'Read README.md' }],
+        tools: tools40
+      });
+
+      expect(resp.status).toBe(200);
+      expect(agyCalls).toHaveLength(1);
+      expect(agyCalls[0].model).toBe('claude-opus-5-5');
+      expect(agyCalls[0].effort).toBe('high');
+      expect(agyCalls[0].prompt).toContain('Available external tools (40):');
+      expect(resp.json.choices[0].finish_reason).toBe('tool_calls');
+      expect(resp.json.choices[0].message.content).toBeNull();
+      expect(resp.json.choices[0].message.tool_calls[0].function).toEqual({
+        name: 'read_file',
+        arguments: '{"path":"README.md"}'
+      });
+
+      // 2. SSE streaming with 40 OpenAI tools (must emit tool_calls delta and NOT leak raw <sg_tool_calls> tag)
+      const streamed = await requestRaw(server, 'POST', '/v1/chat/completions', {
+        model: 'AcpOnlyCombo',
+        stream: true,
+        messages: [{ role: 'user', content: 'Read README.md' }],
+        tools: tools40
+      });
+
+      expect(streamed.status).toBe(200);
+      expect(streamed.text).not.toContain('<sg_tool_calls>');
+      expect(streamed.text).toContain('"reasoning_content":"Plan..."');
+      expect(streamed.text).toContain('"name":"read_file"');
+      expect(streamed.text).toContain('"finish_reason":"tool_calls"');
+      expect(streamed.text).toContain('data: [DONE]');
+    });
+
+    test('fails over from agy:: to External Provider when ACP fails with tools (0% CloudCode leak)', async () => {
+      agyShouldFailAuth = true;
       const sqlite = storage.getSqlite();
-      // Có sẵn tài khoản OAuth để chứng minh KHÔNG rò rỉ sang daily-cloudcode-pa
       manager.addDirectTokenProfile('oauth-user', 'u@example.com', 'fake-tok', 'fake-ref', Date.now() + 3600_000);
       ExternalProviderManager.saveProviders(sqlite, [
         {
@@ -354,22 +413,10 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
       });
 
       expect(resp.status).toBe(200);
-      expect(agyCalls).toHaveLength(0); // Đã bỏ qua agy CLI vì có tools!
+      expect(agyCalls).toHaveLength(1);
       expect(calledUrls.some((u) => u.includes('openrouter.ai'))).toBe(true);
       expect(calledUrls.some((u) => u.includes('daily-cloudcode-pa.googleapis.com'))).toBe(false);
       expect(resp.json.choices[0].message.tool_calls[0].function.name).toBe('read_file');
-    });
-
-    test('returns clear HTTP 400 if direct agy:: model is called with OpenAI tools and no fallback candidates', async () => {
-      const resp = await requestRaw(server, 'POST', '/v1/chat/completions', {
-        model: 'agy::gemini-4-neon',
-        messages: [{ role: 'user', content: 'Run tool' }],
-        tools: [{ type: 'function', function: { name: 'shell', parameters: { type: 'object', properties: {} } } }]
-      });
-
-      expect(resp.status).toBe(400);
-      expect(resp.json.error.message).toContain('không hỗ trợ OpenAI external tools');
-      expect(agyCalls).toHaveLength(0);
     });
 
     test('fails over cleanly to Official API Key when agy CLI is not signed in (401)', async () => {

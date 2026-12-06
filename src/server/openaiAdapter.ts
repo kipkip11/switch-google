@@ -19,7 +19,7 @@ import {
   DEFAULT_AGY_MODELS,
   resolveAgyBinaryPath
 } from '../services/agyCliProvider';
-import { buildAcpPromptBlocksFromOpenAIMessages } from '../services/agyAcpClient';
+import { buildAcpPromptBlocksFromOpenAIMessages, parseAcpToolCallsFromText } from '../services/agyAcpClient';
 import { agyAcpPool, AgyAcpPool, AgyPoolAccountDescriptor } from '../services/agyAcpPool';
 
 // Đọc phiên bản ứng dụng động từ package.json (tránh hardcode lệch bản)
@@ -31,7 +31,7 @@ const APP_VERSION: string = (() => {
       return pkg.version.trim();
     }
   } catch (_) {}
-  return '1.4.1';
+  return '1.4.2';
 })();
 
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
@@ -1265,20 +1265,7 @@ export function createOpenAiRouter(
         }
 
         if (agySpec.isAgy) {
-          const hasExternalTools = Array.isArray(tools) && tools.length > 0;
-          if (hasExternalTools) {
-            if (modelCandidates.length > 1) {
-              const skipMsg = `[Hybrid Routing] Bỏ qua [${targetModel}] vì request có ${tools.length} OpenAI tools — chuyển sang Official API Key / External Provider để bảo toàn tool_calls.`;
-              console.log(skipMsg);
-              lastError = Object.assign(new Error(skipMsg), { status: 503 });
-              continue;
-            }
-            const err: any = new Error(
-              `Model [${targetModel}] chạy qua Antigravity ACP/CLI (agy) không hỗ trợ OpenAI external tools (${tools.length} tools). Hãy dùng Combo kết hợp Google Official API Key hoặc External Provider cho tác vụ Agent gọi tool.`
-            );
-            err.status = 400;
-            throw err;
-          }
+          const hasExternalTools = Array.isArray(tools) && tools.length > 0 && tool_choice !== 'none';
 
           const acpAccounts: AgyPoolAccountDescriptor[] = rotator.getAvailableAgyAcpAccounts();
           const poolAccounts: AgyPoolAccountDescriptor[] =
@@ -1295,7 +1282,7 @@ export function createOpenAiRouter(
 
           const agyAcpModelId = toAcpModelId(agySpec);
           console.log(
-            `[${usePersistentAcp ? 'AgyACP Pool' : 'AgyCLI Routing'}] Chuyển tiếp [${targetModel}] -> model=${agyAcpModelId} (${poolAccounts.length} tài khoản ACP)`
+            `[${usePersistentAcp ? 'AgyACP Pool' : 'AgyCLI Routing'}] Chuyển tiếp [${targetModel}] -> model=${agyAcpModelId} (${poolAccounts.length} tài khoản ACP${hasExternalTools ? `, ${tools.length} OpenAI tools qua Tool Bridge` : ''})`
           );
           rotator.setCurrentlyServing(poolAccounts[0].key);
 
@@ -1306,6 +1293,11 @@ export function createOpenAiRouter(
             }
           };
           res.on('close', onClientClose);
+
+          const promptBlocks = buildAcpPromptBlocksFromOpenAIMessages(
+            messages,
+            hasExternalTools ? { tools, toolChoice: tool_choice } : undefined
+          );
 
           const executeAgyUnified = async (callbacks?: {
             onTextDelta?: (delta: string) => void;
@@ -1321,7 +1313,6 @@ export function createOpenAiRouter(
           }> => {
             if (usePersistentAcp) {
               let streamedAny = false;
-              const promptBlocks = buildAcpPromptBlocksFromOpenAIMessages(messages);
               try {
                 const acpRes = await activeAgyPool.executeCompletionWithFailover({
                   accounts: poolAccounts,
@@ -1330,12 +1321,16 @@ export function createOpenAiRouter(
                   effort: agySpec.effort,
                   signal: abortController.signal,
                   onTextDelta: (delta) => {
-                    streamedAny = true;
-                    callbacks?.onTextDelta?.(delta);
+                    if (callbacks?.onTextDelta) {
+                      streamedAny = true;
+                      callbacks.onTextDelta(delta);
+                    }
                   },
                   onReasoningDelta: (delta) => {
-                    streamedAny = true;
-                    callbacks?.onReasoningDelta?.(delta);
+                    if (callbacks?.onReasoningDelta) {
+                      streamedAny = true;
+                      callbacks.onReasoningDelta(delta);
+                    }
                   },
                   onAccountFailover: (acc, err) => {
                     console.warn(
@@ -1384,7 +1379,8 @@ export function createOpenAiRouter(
               }
             }
 
-            const agyPrompt = formatMessagesForAgyPrompt(messages);
+            const firstTextBlock = promptBlocks.find((b) => b.type === 'text') as { type: 'text'; text: string } | undefined;
+            const agyPrompt = hasExternalTools && firstTextBlock?.text ? firstTextBlock.text : formatMessagesForAgyPrompt(messages);
             const fallbackAcc = poolAccounts[0];
             const cliRes = await agyRunner({
               prompt: agyPrompt,
@@ -1456,27 +1452,75 @@ export function createOpenAiRouter(
                     choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }]
                   })}\n\n`);
                 },
-                onTextDelta: (delta) => {
-                  if (!delta || res.writableEnded) return;
-                  ensureStreamStarted();
-                  res.write(`data: ${JSON.stringify({
-                    id: completionId,
-                    object: 'chat.completion.chunk',
-                    created: Math.floor(Date.now() / 1000),
-                    model: targetModel,
-                    choices: [{ index: 0, delta: { content: delta }, finish_reason: null }]
-                  })}\n\n`);
-                }
+                // Khi có OpenAI tools: giữ buffer phần text để tách sạch thẻ <sg_tool_calls> trước khi phát SSE
+                onTextDelta: hasExternalTools
+                  ? undefined
+                  : (delta) => {
+                      if (!delta || res.writableEnded) return;
+                      ensureStreamStarted();
+                      res.write(`data: ${JSON.stringify({
+                        id: completionId,
+                        object: 'chat.completion.chunk',
+                        created: Math.floor(Date.now() / 1000),
+                        model: targetModel,
+                        choices: [{ index: 0, delta: { content: delta }, finish_reason: null }]
+                      })}\n\n`);
+                    }
               });
 
               if (!res.writableEnded) {
                 ensureStreamStarted();
+                let streamFinishReason = 'stop';
+
+                if (hasExternalTools) {
+                  const parsed = parseAcpToolCallsFromText(agyRes.text, tools);
+                  if (parsed.content) {
+                    res.write(`data: ${JSON.stringify({
+                      id: completionId,
+                      object: 'chat.completion.chunk',
+                      created: Math.floor(Date.now() / 1000),
+                      model: targetModel,
+                      choices: [{ index: 0, delta: { content: parsed.content }, finish_reason: null }]
+                    })}\n\n`);
+                  }
+                  if (parsed.toolCalls.length > 0) {
+                    streamFinishReason = 'tool_calls';
+                    parsed.toolCalls.forEach((tc, idx) => {
+                      res.write(`data: ${JSON.stringify({
+                        id: completionId,
+                        object: 'chat.completion.chunk',
+                        created: Math.floor(Date.now() / 1000),
+                        model: targetModel,
+                        choices: [
+                          {
+                            index: 0,
+                            delta: {
+                              tool_calls: [
+                                {
+                                  index: idx,
+                                  id: tc.id,
+                                  type: 'function',
+                                  function: {
+                                    name: tc.function.name,
+                                    arguments: tc.function.arguments
+                                  }
+                                }
+                              ]
+                            },
+                            finish_reason: null
+                          }
+                        ]
+                      })}\n\n`);
+                    });
+                  }
+                }
+
                 res.write(`data: ${JSON.stringify({
                   id: completionId,
                   object: 'chat.completion.chunk',
                   created: Math.floor(Date.now() / 1000),
                   model: targetModel,
-                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+                  choices: [{ index: 0, delta: {}, finish_reason: streamFinishReason }]
                 })}\n\n`);
                 res.write('data: [DONE]\n\n');
                 res.end();
@@ -1509,6 +1553,9 @@ export function createOpenAiRouter(
             }
 
             const agyRes = await executeAgyUnified();
+            const parsedNonStream = hasExternalTools
+              ? parseAcpToolCallsFromText(agyRes.text, tools)
+              : { content: agyRes.text || '', toolCalls: [] };
 
             const accountHeaderVal =
               agyRes.routeMode === 'agy-cli' && agyRes.accountKey === 'agy:cli'
@@ -1518,12 +1565,16 @@ export function createOpenAiRouter(
             res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
             res.setHeader('X-Route-Mode', agyRes.routeMode);
 
+            const hasParsedTools = parsedNonStream.toolCalls.length > 0;
             const choiceMessage: any = {
               role: 'assistant',
-              content: agyRes.text || ''
+              content: hasParsedTools ? parsedNonStream.content : (parsedNonStream.content || '')
             };
             if (agyRes.reasoning) {
               choiceMessage.reasoning_content = agyRes.reasoning;
+            }
+            if (hasParsedTools) {
+              choiceMessage.tool_calls = parsedNonStream.toolCalls;
             }
 
             res.json({
@@ -1535,7 +1586,7 @@ export function createOpenAiRouter(
                 {
                   index: 0,
                   message: choiceMessage,
-                  finish_reason: 'stop'
+                  finish_reason: hasParsedTools ? 'tool_calls' : 'stop'
                 }
               ],
               usage: {
