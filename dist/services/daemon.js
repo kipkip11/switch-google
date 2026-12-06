@@ -67,6 +67,9 @@ class DaemonManager {
         const platform = process.platform;
         const nodeBin = process.execPath;
         const cliScript = path_1.default.join(this.appRoot, 'dist', 'cli.js');
+        const homeDir = os_1.default.homedir();
+        const defaultPath = `${path_1.default.join(homeDir, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+        const mergedPath = Array.from(new Set([path_1.default.dirname(nodeBin), ...(process.env.PATH ? process.env.PATH.split(':') : []), ...defaultPath.split(':')].filter(Boolean))).join(':');
         try {
             if (platform === 'win32') {
                 const startupDir = path_1.default.join(process.env.APPDATA || path_1.default.join(os_1.default.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
@@ -98,6 +101,13 @@ class DaemonManager {
         <string>-p</string>
         <string>${port}</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>${homeDir}</string>
+        <key>PATH</key>
+        <string>${mergedPath}</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -199,13 +209,16 @@ WantedBy=default.target`;
                 message: 'Chưa biên dịch mã nguồn (dist/cli.js không tồn tại). Vui lòng chạy npm run build trước.'
             };
         }
+        const childEnv = { ...process.env, PORT: port.toString() };
+        delete childEnv.XPC_SERVICE_NAME;
+        delete childEnv.INVOCATION_ID;
         const logStream = fs_1.default.openSync(this.logFile, 'a');
         const child = (0, child_process_1.spawn)(process.execPath, [cliScript, 'serve', '-p', port.toString()], {
             detached: true,
             stdio: ['ignore', logStream, logStream],
             cwd: this.appRoot,
             windowsHide: true,
-            env: { ...process.env, PORT: port.toString() }
+            env: childEnv
         });
         child.unref();
         if (child.pid) {
@@ -596,6 +609,30 @@ WantedBy=default.target`;
             this.autoUpdateTimer = null;
         }
     }
+    /**
+     * Kiểm tra chính xác tiến trình hiện tại có thực sự đang được quản lý bởi service manager
+     * (LaunchAgent/LaunchDaemon của Switch Google hoặc systemd user service có KeepAlive/Restart) hay không.
+     * Lưu ý: Trên macOS, mọi tiến trình chạy từ Terminal/IDE đều kế thừa XPC_SERVICE_NAME dạng
+     * "application.com.google.antigravity-ide..." — tuyệt đối không được nhận nhầm là LaunchAgent của Switch Google.
+     */
+    isManagedByServiceManager(env = process.env, platform = process.platform) {
+        if (platform === 'darwin') {
+            const xpcLabel = String(env.XPC_SERVICE_NAME || '').trim();
+            const allowedLabels = new Set(['com.switchgoogle.daemon', 'com.switch-google.daemon']);
+            if (!allowedLabels.has(xpcLabel)) {
+                return false;
+            }
+            if (this.isAutoStartEnabled()) {
+                return true;
+            }
+            const systemPlist = path_1.default.join('/Library/LaunchDaemons', `${xpcLabel}.plist`);
+            return fs_1.default.existsSync(systemPlist);
+        }
+        if (platform === 'linux') {
+            return Boolean(env.INVOCATION_ID) && this.isAutoStartEnabled();
+        }
+        return false;
+    }
     performSelfRestart(port = 1909, onBeforeExit) {
         try {
             if (onBeforeExit) {
@@ -604,14 +641,25 @@ WantedBy=default.target`;
                 }
                 catch (_) { }
             }
+            // Chỉ thoát sạch để service manager tự respawn khi tiến trình THỰC SỰ chạy dưới LaunchAgent/systemd của Switch Google
+            if (this.isManagedByServiceManager()) {
+                console.log('[Daemon] Đang chạy dưới service manager (launchd/systemd) -> thoát sạch để tự khởi động lại bản mới...');
+                setTimeout(() => {
+                    process.exit(0);
+                }, 400);
+                return;
+            }
             const cliScript = path_1.default.join(this.appRoot, 'dist', 'cli.js');
+            const childEnv = { ...process.env, PORT: port.toString() };
+            delete childEnv.XPC_SERVICE_NAME;
+            delete childEnv.INVOCATION_ID;
             const logStream = fs_1.default.openSync(this.logFile, 'a');
             const child = (0, child_process_1.spawn)(process.execPath, [cliScript, 'serve', '-p', port.toString()], {
                 detached: true,
                 stdio: ['ignore', logStream, logStream],
                 cwd: this.appRoot,
                 windowsHide: true,
-                env: { ...process.env, PORT: port.toString() }
+                env: childEnv
             });
             child.unref();
             if (child.pid) {

@@ -36,6 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.diagnoseComboModel = diagnoseComboModel;
 exports.startApiServer = startApiServer;
 const express_1 = __importDefault(require("express"));
 const path_1 = __importDefault(require("path"));
@@ -94,6 +95,106 @@ function setupUpstreamDirectDns() {
         console.warn('[DirectDNS] Warning: Could not set global undici dispatcher:', e.message);
     }
 }
+function diagnoseComboModel(modelSpec, ctx) {
+    // 0. Nhận diện Antigravity ACP chính chủ (agy::*, agy_acp::*, agy_cli::*, antigravity_cli::*)
+    const agySpec = (0, agyCliProvider_1.parseAgyModelSpec)(modelSpec);
+    if (agySpec.isAgy) {
+        const acpModelId = (0, agyCliProvider_1.toAcpModelId)(agySpec);
+        if (ctx.hasAgyCli) {
+            return {
+                model: modelSpec,
+                route: 'agy_acp',
+                providerId: 'agy_acp',
+                providerName: ctx.agyAcpAccountsCount > 0
+                    ? `Antigravity ACP Chính Chủ (${ctx.agyAcpAccountsCount} cổng T3 Code)`
+                    : 'Antigravity ACP Chính Chủ (phiên agy mặc định trên máy)',
+                resolvedModel: acpModelId,
+                safeOfficial: true,
+                ready: true
+            };
+        }
+        return {
+            model: modelSpec,
+            route: 'provider_disabled',
+            providerId: 'agy',
+            providerName: 'Chưa tìm thấy binary Antigravity CLI (agy) trên máy',
+            resolvedModel: acpModelId,
+            safeOfficial: false,
+            ready: false
+        };
+    }
+    const extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(ctx.sqlite, modelSpec);
+    if (extResolved) {
+        return {
+            model: modelSpec,
+            route: 'external',
+            providerId: extResolved.provider.id,
+            providerName: extResolved.provider.name,
+            resolvedModel: extResolved.modelName,
+            safeOfficial: true,
+            ready: true
+        };
+    }
+    const parsed = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(modelSpec);
+    const isGoogle = (parsed.providerId && ['google', 'google_official'].includes(parsed.providerId.toLowerCase())) ||
+        (!parsed.providerId &&
+            (parsed.modelName.toLowerCase().startsWith('gemini-') ||
+                parsed.modelName.toLowerCase() === 'gemini-pro' ||
+                parsed.modelName.toLowerCase() === 'gemini-flash'));
+    if (isGoogle && ctx.hasOfficialApiKey) {
+        return {
+            model: modelSpec,
+            route: 'google_official',
+            providerId: 'google_official',
+            providerName: 'Google Official API Key',
+            resolvedModel: parsed.modelName,
+            safeOfficial: true,
+            ready: true
+        };
+    }
+    if (parsed.providerId && ['google', 'google_official'].includes(parsed.providerId.toLowerCase())) {
+        return {
+            model: modelSpec,
+            route: 'provider_disabled',
+            providerId: 'google_official',
+            providerName: 'Chưa thêm cổng Google Official API Key (Thêm Cổng → tab API Key)',
+            resolvedModel: parsed.modelName,
+            safeOfficial: false,
+            ready: false
+        };
+    }
+    if (parsed.providerId) {
+        const allExternal = ctx.allExternalProviders || externalProviders_1.ExternalProviderManager.getProviders(ctx.sqlite);
+        const matchedExt = allExternal.find((p) => p.id.toLowerCase() === parsed.providerId.toLowerCase());
+        let reason = `Provider "${parsed.providerId}" đang tắt hoặc chưa tồn tại`;
+        if (matchedExt) {
+            if (!matchedExt.enabled) {
+                reason = `Dịch vụ "${matchedExt.name}" đang tắt (vào tab Dịch Vụ AI Mở Rộng để bật)`;
+            }
+            else if (!matchedExt.isFree && !(matchedExt.apiKey && matchedExt.apiKey.trim())) {
+                reason = `Dịch vụ "${matchedExt.name}" chưa nhập API Key`;
+            }
+        }
+        return {
+            model: modelSpec,
+            route: 'provider_disabled',
+            providerId: parsed.providerId,
+            providerName: reason,
+            resolvedModel: parsed.modelName,
+            safeOfficial: false,
+            ready: false
+        };
+    }
+    return {
+        model: modelSpec,
+        route: 'cloudcode_fallback',
+        providerId: null,
+        providerName: 'Google CloudCode (OAuth/Token)',
+        resolvedModel: parsed.modelName,
+        safeOfficial: false,
+        ready: true
+    };
+}
 function startApiServer(port = Number(process.env.PORT) || 1909) {
     setupUpstreamDirectDns();
     const app = (0, express_1.default)();
@@ -104,7 +205,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     app.use(express_1.default.json({ limit: '100mb' }));
     app.use(express_1.default.urlencoded({ extended: true, limit: '100mb' }));
     app.use('/api/backup/sqlite', express_1.default.raw({ type: ['application/vnd.sqlite3', 'application/octet-stream'], limit: '100mb' }));
-    // Serve static files for Web UI
+    // Serve static files for Web UI (tắt cache cho HTML/JS để cập nhật phiên bản mới hiển thị tức thì)
     const publicPaths = [
         path_1.default.join(__dirname, '../../public'),
         path_1.default.join(__dirname, '../public'),
@@ -112,7 +213,13 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     ];
     for (const p of publicPaths) {
         if (fs_1.default.existsSync(p)) {
-            app.use(express_1.default.static(p));
+            app.use(express_1.default.static(p, {
+                setHeaders: (res, filePath) => {
+                    if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
+                        res.setHeader('Cache-Control', 'no-cache');
+                    }
+                }
+            }));
             break;
         }
     }
@@ -558,7 +665,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
                         const portProxyUrl = creds.deviceProfile?.proxyUrl;
                         let fetchRes = null;
                         if (creds.type === 'api_key' && creds.apiKey) {
-                            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${creds.apiKey}`;
+                            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${creds.apiKey}`;
                             fetchRes = await (0, openaiAdapter_1.fetchWithOptionalProxy)(apiUrl, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
@@ -1291,51 +1398,25 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     // Model Combos Management (kèm chuẩn đoán trạng thái an toàn cho từng model)
     app.get('/api/combos', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
-        const hasOfficialApiKey = manager.listProfiles().some((p) => p.type === 'api_key');
+        const profiles = manager.listProfiles();
+        const hasOfficialApiKey = profiles.some((p) => p.type === 'api_key');
+        const hasAgyCli = Boolean((0, agyCliProvider_1.resolveAgyBinaryPath)());
+        const agyAcpAccountsCount = profiles.filter((p) => p.type === 'agy_acp').length;
+        const allExternalProviders = externalProviders_1.ExternalProviderManager.getProviders(sqlite);
         const combos = manager.getCombos().map((c) => {
-            const modelDiagnostics = (c.models || []).map((m) => {
-                const extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, m);
-                if (extResolved) {
-                    return {
-                        model: m,
-                        route: 'external',
-                        providerId: extResolved.provider.id,
-                        providerName: extResolved.provider.name,
-                        resolvedModel: extResolved.modelName,
-                        safeOfficial: true,
-                        ready: true
-                    };
-                }
-                const parsed = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(m);
-                const isGoogle = (parsed.providerId && ['google', 'google_official'].includes(parsed.providerId.toLowerCase())) ||
-                    (!parsed.providerId && (parsed.modelName.toLowerCase().startsWith('gemini-') || parsed.modelName.toLowerCase() === 'gemini-pro' || parsed.modelName.toLowerCase() === 'gemini-flash'));
-                if (isGoogle && hasOfficialApiKey) {
-                    return {
-                        model: m,
-                        route: 'google_official',
-                        providerId: 'google_official',
-                        providerName: 'Google Official API Key',
-                        resolvedModel: parsed.modelName,
-                        safeOfficial: true,
-                        ready: true
-                    };
-                }
-                return {
-                    model: m,
-                    route: parsed.providerId ? 'provider_disabled' : 'cloudcode_fallback',
-                    providerId: parsed.providerId || null,
-                    providerName: parsed.providerId ? `Provider "${parsed.providerId}" đang tắt` : 'Google CloudCode (OAuth/Token)',
-                    resolvedModel: parsed.modelName,
-                    safeOfficial: false,
-                    ready: !parsed.providerId
-                };
-            });
+            const modelDiagnostics = (c.models || []).map((m) => diagnoseComboModel(m, {
+                sqlite,
+                hasOfficialApiKey,
+                hasAgyCli,
+                agyAcpAccountsCount,
+                allExternalProviders
+            }));
             return {
                 ...c,
                 modelDiagnostics
             };
         });
-        res.json({ combos, hasOfficialApiKey });
+        res.json({ combos, hasOfficialApiKey, hasAgyCli, agyAcpAccountsCount });
     });
     // Seed / Reset Standard Presets (bao gồm cả preset Safe Official Combo không rò rỉ CloudCode)
     app.post('/api/combos/presets/seed', (req, res) => {
@@ -1383,8 +1464,24 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
                 agyAcpPool_1.agyAcpPool.shutdownAll();
             }
             catch (_) { }
-            process.exit(0);
-        }, 500);
+            let restarted = false;
+            const triggerRestart = () => {
+                if (restarted)
+                    return;
+                restarted = true;
+                daemon.performSelfRestart(port);
+            };
+            if (serverInstance) {
+                serverInstance.close(triggerRestart);
+                if (typeof serverInstance.closeAllConnections === 'function') {
+                    serverInstance.closeAllConnections();
+                }
+                setTimeout(triggerRestart, 1200).unref();
+            }
+            else {
+                triggerRestart();
+            }
+        }, 300);
     });
     // External Multi-Providers Endpoints (Dịch Vụ AI Mở Rộng)
     // Trạng thái Antigravity ACP/CLI chính chủ (`agy acp --stdio`) theo kiến trúc Provider Harness giống T3 Code
@@ -2279,13 +2376,26 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         try {
             res.json({ success: true, message: 'Server đang khởi động lại...' });
             setTimeout(() => {
+                try {
+                    agyAcpPool_1.agyAcpPool.shutdownAll();
+                }
+                catch (_) { }
+                let restarted = false;
+                const triggerRestart = () => {
+                    if (restarted)
+                        return;
+                    restarted = true;
+                    daemon.performSelfRestart(port);
+                };
                 if (serverInstance) {
-                    serverInstance.close(() => {
-                        daemon.performSelfRestart(port);
-                    });
+                    serverInstance.close(triggerRestart);
+                    if (typeof serverInstance.closeAllConnections === 'function') {
+                        serverInstance.closeAllConnections();
+                    }
+                    setTimeout(triggerRestart, 1200).unref();
                 }
                 else {
-                    daemon.performSelfRestart(port);
+                    triggerRestart();
                 }
             }, 300);
         }

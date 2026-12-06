@@ -91,4 +91,39 @@ describe('DaemonManager', () => {
     expect(failedRes.status).toBe('failed');
     mockFailed.mockRestore();
   });
+
+  test('should not misidentify IDE or Terminal XPC_SERVICE_NAME as Switch Google launchd service', () => {
+    const autoStartSpy = jest.spyOn(daemon, 'isAutoStartEnabled');
+
+    // IDE / Terminal inherited XPC_SERVICE_NAME must ALWAYS return false on macOS
+    autoStartSpy.mockReturnValue(true);
+    expect(
+      daemon.isManagedByServiceManager(
+        { XPC_SERVICE_NAME: 'application.com.google.antigravity-ide.31728007.31728013' },
+        'darwin'
+      )
+    ).toBe(false);
+    expect(
+      daemon.isManagedByServiceManager({ XPC_SERVICE_NAME: 'application.com.apple.Terminal.1234' }, 'darwin')
+    ).toBe(false);
+    expect(daemon.isManagedByServiceManager({ XPC_SERVICE_NAME: '0' }, 'darwin')).toBe(false);
+    expect(daemon.isManagedByServiceManager({}, 'darwin')).toBe(false);
+
+    // Exact LaunchAgent label returns true ONLY when plist/auto-start is enabled
+    expect(
+      daemon.isManagedByServiceManager({ XPC_SERVICE_NAME: 'com.switchgoogle.daemon' }, 'darwin')
+    ).toBe(true);
+
+    autoStartSpy.mockReturnValue(false);
+    expect(
+      daemon.isManagedByServiceManager({ XPC_SERVICE_NAME: 'com.switchgoogle.daemon' }, 'darwin')
+    ).toBe(false);
+
+    // Linux systemd check
+    autoStartSpy.mockReturnValue(true);
+    expect(daemon.isManagedByServiceManager({ INVOCATION_ID: 'abc123' }, 'linux')).toBe(true);
+    expect(daemon.isManagedByServiceManager({}, 'linux')).toBe(false);
+
+    autoStartSpy.mockRestore();
+  });
 });

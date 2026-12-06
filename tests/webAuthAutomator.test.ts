@@ -9,6 +9,7 @@ import {
   getFreePort,
   isCdpAlive,
   getIsolatedAuthProfileDir,
+  sanitizeExtractedEmail,
   evaluateCapturedEmailMatch,
   buildChromeLaunchArgs,
   ensureOwnedDirectoryHierarchy,
@@ -355,6 +356,16 @@ describe('webAuthAutomator', () => {
         expect.any(Number)
       );
       expect(spyAutoUpgrade).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sanitizeExtractedEmail', () => {
+    it('strips Google inline script Unicode escape prefixes like \\u003d / u003d / %3D', () => {
+      expect(sanitizeExtractedEmail('Email\\u003deco2026v2@gmail.com')).toBe('eco2026v2@gmail.com');
+      expect(sanitizeExtractedEmail('u003dhoangnamkipkip@gmail.com')).toBe('hoangnamkipkip@gmail.com');
+      expect(sanitizeExtractedEmail('https://gemini.google.com/?authuser%3Duser.test@gmail.com')).toBe('user.test@gmail.com');
+      expect(sanitizeExtractedEmail('  Normal.User@Gmail.com  ')).toBe('normal.user@gmail.com');
+      expect(evaluateCapturedEmailMatch('u003deco2026v2@gmail.com', 'eco2026v2@gmail.com')).toEqual({ matched: true });
     });
   });
 });

@@ -1,10 +1,13 @@
 {
   "name": "switch-google",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Multi-account Google Profile & OAuth Manager with local token server",
   "main": "dist/cli.js",
   "bin": {
     "switch-google": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   },
   "scripts": {
     "build": "tsc",

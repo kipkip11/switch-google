@@ -1,5 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { ProfileManager } from '../profiles/manager';
 import { AccountRotator } from '../profiles/rotator';
@@ -19,6 +21,18 @@ import {
 } from '../services/agyCliProvider';
 import { buildAcpPromptBlocksFromOpenAIMessages } from '../services/agyAcpClient';
 import { agyAcpPool, AgyAcpPool, AgyPoolAccountDescriptor } from '../services/agyAcpPool';
+
+// Đọc phiên bản ứng dụng động từ package.json (tránh hardcode lệch bản)
+const APP_VERSION: string = (() => {
+  try {
+    const pkgPath = path.resolve(__dirname, '../../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch (_) {}
+  return '1.4.1';
+})();
 
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map<string, ProxyAgent>();
@@ -913,7 +927,7 @@ export function createOpenAiRouter(
     const active = manager.getActiveProfileName();
     res.json({
       status: 'healthy',
-      version: '1.2.1',
+      version: APP_VERSION,
       totalProfiles: profiles.length,
       activeProfile: active,
       hasProfiles: profiles.length > 0,
@@ -1051,7 +1065,7 @@ export function createOpenAiRouter(
     const requestStartTime = Date.now();
     try {
       const {
-        model = 'gemini-1.5-flash',
+        model = 'gemini-2.5-flash',
         messages = [],
         temperature,
         max_tokens,

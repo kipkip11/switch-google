@@ -16,6 +16,8 @@ exports.clearRoutingCachesForTesting = clearRoutingCachesForTesting;
 exports.createOpenAiRouter = createOpenAiRouter;
 const express_1 = require("express");
 const crypto_1 = __importDefault(require("crypto"));
+const fs_1 = __importDefault(require("fs"));
+const path_1 = __importDefault(require("path"));
 const undici_1 = require("undici");
 const geminiWebClient_1 = require("../services/geminiWebClient");
 const schemaCleaner_1 = require("./schemaCleaner");
@@ -26,6 +28,18 @@ const smartRouter_1 = require("../services/smartRouter");
 const agyCliProvider_1 = require("../services/agyCliProvider");
 const agyAcpClient_1 = require("../services/agyAcpClient");
 const agyAcpPool_1 = require("../services/agyAcpPool");
+// Đọc phiên bản ứng dụng động từ package.json (tránh hardcode lệch bản)
+const APP_VERSION = (() => {
+    try {
+        const pkgPath = path_1.default.resolve(__dirname, '../../package.json');
+        const pkg = JSON.parse(fs_1.default.readFileSync(pkgPath, 'utf8'));
+        if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+            return pkg.version.trim();
+        }
+    }
+    catch (_) { }
+    return '1.4.1';
+})();
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map();
 /**
@@ -844,7 +858,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
         const active = manager.getActiveProfileName();
         res.json({
             status: 'healthy',
-            version: '1.2.1',
+            version: APP_VERSION,
             totalProfiles: profiles.length,
             activeProfile: active,
             hasProfiles: profiles.length > 0,
@@ -975,7 +989,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
     router.post('/chat/completions', async (req, res) => {
         const requestStartTime = Date.now();
         try {
-            const { model = 'gemini-1.5-flash', messages = [], temperature, max_tokens, tools, tool_choice, stream = false } = req.body;
+            const { model = 'gemini-2.5-flash', messages = [], temperature, max_tokens, tools, tool_choice, stream = false } = req.body;
             console.log(`[Request] model=${model}, stream=${stream}, msgs=${messages.length}, tools=${tools?.length || 0}`);
             // Check if requested model is a Model Combo or System Active Combo Override
             // Lưu ý: nếu client chỉ định đích danh `agy::<model>`, giữ nguyên để chạy thẳng qua Antigravity CLI chính chủ

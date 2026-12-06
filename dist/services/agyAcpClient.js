@@ -324,7 +324,7 @@ class AgyAcpClient {
             clientCapabilities: {},
             clientInfo: {
                 name: 'switch-google-acp-pool',
-                version: '1.4.0'
+                version: '1.4.1'
             }
         }, 20_000);
         this.agentVersion = initResult?.agentInfo?.version;

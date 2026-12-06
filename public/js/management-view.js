@@ -139,6 +139,15 @@
         AVAILABLE_MODELS.splice(extGroupIdx, 1);
       }
 
+      // Ẩn/hiện badge trạng thái Google Official API Key trong picker để người dùng biết trước khi thêm
+      const hasOfficialApiKey = Boolean(data.hasOfficialApiKey);
+      const googleOfficialGroup = AVAILABLE_MODELS.find((g) => g.group.includes('Google Official API Key'));
+      if (googleOfficialGroup) {
+        googleOfficialGroup.group = hasOfficialApiKey
+          ? '🛡 Google Official API Key (An Toàn Tuyệt Đối)'
+          : '🛡 Google Official API Key (Cần thêm cổng API Key trước)';
+      }
+
       // Render danh sách chip cho khối tạo Combo nhanh phía trên (gộp cả ACP + External)
       const agyChipItems = agyModels.map((id) => ({
         qualifiedId: id,
@@ -214,10 +223,18 @@
             const diag = diagMap.get(m);
             let routeBadge = '';
             if (diag) {
-              if (diag.safeOfficial) {
+              if (diag.route === 'agy_acp') {
+                routeBadge = `<span class="badge badge-success" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">⚡ ACP Chính Chủ</span>`;
+              } else if (diag.safeOfficial) {
                 routeBadge = `<span class="badge badge-success" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">🌐 ${esc(diag.providerId || 'Official')}</span>`;
               } else if (diag.route === 'provider_disabled') {
-                routeBadge = `<span class="badge badge-danger" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">⚠ TẮT PROVIDER</span>`;
+                const disabledLabel =
+                  diag.providerId === 'google_official'
+                    ? '⚠ CHƯA CÓ API KEY'
+                    : diag.providerId === 'agy'
+                      ? '⚠ CHƯA CÀI AGY'
+                      : '⚠ TẮT PROVIDER';
+                routeBadge = `<span class="badge badge-danger" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">${disabledLabel}</span>`;
               } else {
                 routeBadge = `<span class="badge badge-neutral" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">Google</span>`;
               }
@@ -1121,7 +1138,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.4.0';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.4.1';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;
@@ -1238,8 +1255,11 @@
       const res = await fetch('/api/system/update', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        window.SG.toast('Cập nhật thành công! Đang tải lại giao diện...');
-        setTimeout(() => window.location.reload(), 2000);
+        window.SG.toast('Cập nhật thành công! Đang khởi động lại máy chủ để nạp bản mới...');
+        try {
+          await fetch('/api/system/restart', { method: 'POST' });
+        } catch (_) {}
+        setTimeout(() => window.location.reload(), 3000);
       } else {
         window.SG.toast(data.message || 'Cập nhật thất bại', 'error');
       }

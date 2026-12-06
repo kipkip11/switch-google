@@ -119,6 +119,23 @@ export function getIsolatedAuthProfileDir(targetEmail?: string, baseHomeDir?: st
 }
 
 /**
+ * Làm sạch địa chỉ email trích xuất từ HTML/script của Google (loại bỏ tiền tố Unicode escape như \u003d / u003d / %3D).
+ */
+export function sanitizeExtractedEmail(raw?: string): string {
+  if (!raw) return '';
+  const decoded = String(raw)
+    .replace(/\\+u003d/gi, '=')
+    .replace(/\\+u0026/gi, '&')
+    .replace(/\\+u0022/gi, '"')
+    .replace(/\\+u003[ce]/gi, ' ')
+    .replace(/%3d/gi, '=')
+    .trim();
+  const m = decoded.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+  if (!m || !m[1]) return '';
+  return m[1].replace(/^(?:u003d)+/i, '').trim().toLowerCase();
+}
+
+/**
  * Kiểm tra khớp email trích xuất từ phiên trình duyệt với email mục tiêu (MAC-24).
  * Chống ghi nhầm cookie tài khoản A cho profile tài khoản B.
  */
@@ -126,8 +143,8 @@ export function evaluateCapturedEmailMatch(
   detectedEmail?: string,
   targetEmail?: string
 ): { matched: boolean; reason?: string } {
-  const normTarget = (targetEmail || '').trim().toLowerCase();
-  const normDetected = (detectedEmail || '').trim().toLowerCase();
+  const normTarget = sanitizeExtractedEmail(targetEmail) || (targetEmail || '').trim().toLowerCase();
+  const normDetected = sanitizeExtractedEmail(detectedEmail) || (detectedEmail || '').trim().toLowerCase();
   if (normTarget && normTarget.includes('@') && normDetected && normDetected.includes('@')) {
     if (normDetected !== normTarget) {
       return { matched: false, reason: 'email_mismatch' };
@@ -1014,10 +1031,11 @@ export async function autoCaptureGeminiWebSession(
                     if (!email) {
                       const scripts = document.querySelectorAll('script');
                       for (const s of scripts) {
-                        const text = s.textContent || "";
-                        if (text.includes('@gmail.com') || text.includes('@googlemail.com')) {
-                          const m = text.match(/([a-zA-Z0-9._%+-]+@(gmail|googlemail)\\.[a-zA-Z]{2,})/i);
-                          if (m && m[1]) { email = m[1]; break; }
+                        const rawScript = s.textContent || "";
+                        if (rawScript.includes('@gmail.com') || rawScript.includes('@googlemail.com')) {
+                          const normalizedScript = rawScript.replace(/\\+u003d/gi, '=').replace(/%3d/gi, '=');
+                          const m = normalizedScript.match(/([a-zA-Z0-9._%+-]+@(gmail|googlemail)\\.[a-zA-Z]{2,})/i);
+                          if (m && m[1]) { email = m[1].replace(/^(?:u003d)+/i, ''); break; }
                         }
                       }
                     }
@@ -1037,7 +1055,7 @@ export async function autoCaptureGeminiWebSession(
                 inPageSn = info.sn;
               }
               if (info && info.email && !detectedEmail) {
-                detectedEmail = info.email;
+                detectedEmail = sanitizeExtractedEmail(info.email) || info.email;
               }
               if (info && info.docCookie) {
                 const parts = info.docCookie.split(';');
