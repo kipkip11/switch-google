@@ -38,7 +38,7 @@ const APP_VERSION = (() => {
         }
     }
     catch (_) { }
-    return '1.4.2';
+    return '1.4.3';
 })();
 // Cache ProxyAgent theo proxyUrl chuẩn hóa để tái sử dụng pool kết nối an toàn
 const proxyAgentCache = new Map();

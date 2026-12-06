@@ -112,6 +112,34 @@ export function resolveIsolatedAgyProfileDirs(baseDir: string, profileName: stri
 }
 
 /**
+ * Dựng bộ biến môi trường cô lập đầy đủ cho 1 tài khoản `agy_acp` (hỗ trợ chuẩn cả macOS/Linux lẫn Windows).
+ * Trên Windows phải đồng bộ đủ HOME, USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA và LOCALAPPDATA
+ * để `agy.exe` (login / acp / usage) luôn đọc/ghi đúng cùng một kho credential cô lập.
+ */
+export function buildIsolatedAgyEnv(
+  rootDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!rootDir || !rootDir.trim()) return env;
+
+  const cleanRoot = rootDir.trim();
+  env.HOME = cleanRoot;
+  if (platform === 'win32') {
+    env.USERPROFILE = cleanRoot;
+    const driveMatch = cleanRoot.match(/^([a-zA-Z]:)(.*)$/);
+    if (driveMatch) {
+      env.HOMEDRIVE = driveMatch[1];
+      env.HOMEPATH = driveMatch[2] || '\\';
+    }
+    env.APPDATA = path.win32.join(cleanRoot, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.win32.join(cleanRoot, 'AppData', 'Local');
+  }
+  return env;
+}
+
+/**
  * Parse đầu ra JSON của lệnh `agy usage --json`.
  */
 export function parseAgyUsageJson(accountKey: string, rawStdout: string): AgyAccountUsageSnapshot {
@@ -241,12 +269,15 @@ export class AgyAcpPool {
       return existing;
     }
 
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (account.rootDir && !account.isDefaultSystem) {
-      env.HOME = account.rootDir;
-      if (process.platform === 'win32') {
-        env.USERPROFILE = account.rootDir;
-      }
+    const env: NodeJS.ProcessEnv =
+      account.rootDir && !account.isDefaultSystem
+        ? buildIsolatedAgyEnv(account.rootDir)
+        : { ...process.env };
+    if (account.rootDir && !account.isDefaultSystem && process.platform === 'win32') {
+      try {
+        if (env.APPDATA) fs.mkdirSync(env.APPDATA, { recursive: true });
+        if (env.LOCALAPPDATA) fs.mkdirSync(env.LOCALAPPDATA, { recursive: true });
+      } catch (_) {}
     }
 
     const client = this.clientFactory({
@@ -311,17 +342,20 @@ export class AgyAcpPool {
       };
     }
 
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    let env: NodeJS.ProcessEnv = { ...process.env };
     if (account.rootDir && !account.isDefaultSystem) {
       fs.mkdirSync(account.rootDir, { recursive: true, mode: 0o700 });
-      env.HOME = account.rootDir;
+      env = buildIsolatedAgyEnv(account.rootDir);
       if (process.platform === 'win32') {
-        env.USERPROFILE = account.rootDir;
+        try {
+          if (env.APPDATA) fs.mkdirSync(env.APPDATA, { recursive: true });
+          if (env.LOCALAPPDATA) fs.mkdirSync(env.LOCALAPPDATA, { recursive: true });
+        } catch (_) {}
       }
     }
 
     const snapshot = await new Promise<AgyAccountUsageSnapshot>((resolve) => {
-      this.execFileFn(bin, ['usage', '--json'], { timeout: 12_000, env }, (err: any, stdout: string, stderr: string) => {
+      this.execFileFn(bin, ['usage', '--json'], { timeout: 12_000, env, windowsHide: true }, (err: any, stdout: string, stderr: string) => {
         if (err && !stdout) {
           resolve({
             accountKey: account.key,
@@ -536,16 +570,17 @@ export class AgyAcpPool {
     if (account.geminiDir) fs.mkdirSync(account.geminiDir, { recursive: true, mode: 0o700 });
     if (account.appDataDir) fs.mkdirSync(account.appDataDir, { recursive: true, mode: 0o700 });
 
-    const args = ['acp', '--login'];
-    if (account.appDataDir) args.push('--app-data-dir', account.appDataDir);
-    if (account.geminiDir) args.push('--gemini-dir', account.geminiDir);
+    const args = ['acp', '--login', '--app-data-dir', 'antigravity-cli', '--gemini-dir', '.gemini'];
 
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (account.rootDir && !account.isDefaultSystem) {
-      env.HOME = account.rootDir;
-      if (process.platform === 'win32') {
-        env.USERPROFILE = account.rootDir;
-      }
+    const env: NodeJS.ProcessEnv =
+      account.rootDir && !account.isDefaultSystem
+        ? buildIsolatedAgyEnv(account.rootDir)
+        : { ...process.env };
+    if (account.rootDir && !account.isDefaultSystem && process.platform === 'win32') {
+      try {
+        if (env.APPDATA) fs.mkdirSync(env.APPDATA, { recursive: true });
+        if (env.LOCALAPPDATA) fs.mkdirSync(env.LOCALAPPDATA, { recursive: true });
+      } catch (_) {}
     }
 
     const sessionState: AgyLoginSessionStatus = {
@@ -558,6 +593,7 @@ export class AgyAcpPool {
     const child = this.spawnFn(bin, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
+      windowsHide: true,
       env
     });
 

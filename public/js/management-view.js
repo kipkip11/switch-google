@@ -1138,7 +1138,7 @@
       const data = await res.json();
       window.SG.currentSystemInfo = data;
 
-      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.4.2';
+      const versionText = data.currentVersion ? `v${data.currentVersion}` : 'v1.4.3';
       const vBadge = document.getElementById('app-version-badge');
       const vSys = document.getElementById('sys-current-version');
       if (vBadge) vBadge.textContent = versionText;

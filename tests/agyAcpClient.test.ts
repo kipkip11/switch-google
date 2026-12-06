@@ -375,4 +375,43 @@ describe('AgyAcpClient (Persistent JSON-RPC stdio — Kiến trúc T3 Code)', ()
     ).toHaveLength(0);
     expect(parseAcpToolCallsFromText('<sg_tool_calls>{broken json</sg_tool_calls>', allowed).toolCalls).toHaveLength(0);
   });
+
+  test('spawns agy acp with windowsHide:true and converts absolute appDataDir/geminiDir to relative names', async () => {
+    let capturedArgs: string[] = [];
+    let capturedOpts: any = null;
+
+    const spawnMock = jest.fn((_bin: string, args: string[], opts: any) => {
+      capturedArgs = args;
+      capturedOpts = opts;
+      return createMockAcpChild((msg, child) => {
+        if (msg.method === 'initialize') {
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        }
+      }) as any;
+    });
+
+    const client = new AgyAcpClient({
+      profileKey: 'acp-win-iso',
+      binaryPath: 'C:\\Users\\demo\\.local\\bin\\agy.exe',
+      appDataDir: '/tmp/sg-iso-test/.gemini/antigravity-cli',
+      geminiDir: '/tmp/sg-iso-test/.gemini',
+      spawnFn: spawnMock as any,
+      idleTimeoutMs: 0
+    });
+
+    await client.ensureReady();
+    expect(capturedOpts?.windowsHide).toBe(true);
+    const appDataIdx = capturedArgs.indexOf('--app-data-dir');
+    expect(appDataIdx).toBeGreaterThan(-1);
+    expect(capturedArgs[appDataIdx + 1]).toBe('antigravity-cli');
+    const geminiIdx = capturedArgs.indexOf('--gemini-dir');
+    expect(geminiIdx).toBeGreaterThan(-1);
+    expect(capturedArgs[geminiIdx + 1]).toBe('.gemini');
+
+    const authErr = classifyAcpError('Authentication required', -32000);
+    expect(authErr.status).toBe(401);
+    expect(authErr.message).toContain('agy acp --login');
+
+    client.shutdown();
+  });
 });

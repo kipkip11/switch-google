@@ -9,6 +9,7 @@ import { AccountRotator } from '../src/profiles/rotator';
 import { createOpenAiRouter } from '../src/server/openaiAdapter';
 import {
   AgyAcpPool,
+  buildIsolatedAgyEnv,
   parseAgyUsageJson,
   resolveIsolatedAgyProfileDirs
 } from '../src/services/agyAcpPool';
@@ -251,5 +252,24 @@ describe('AgyAcpPool — Multi-Account Isolation, Quota Parsing & OpenAI Adapter
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test('buildIsolatedAgyEnv sets complete Windows profile env vars (USERPROFILE, HOMEDRIVE, HOMEPATH, APPDATA, LOCALAPPDATA)', () => {
+    const winEnv = buildIsolatedAgyEnv(
+      'C:\\Users\\quoc\\.switch-google\\agy-profiles\\acc1',
+      { PATH: 'C:\\Windows\\System32' },
+      'win32'
+    );
+    expect(winEnv.HOME).toBe('C:\\Users\\quoc\\.switch-google\\agy-profiles\\acc1');
+    expect(winEnv.USERPROFILE).toBe('C:\\Users\\quoc\\.switch-google\\agy-profiles\\acc1');
+    expect(winEnv.HOMEDRIVE).toBe('C:');
+    expect(winEnv.HOMEPATH).toBe('\\Users\\quoc\\.switch-google\\agy-profiles\\acc1');
+    expect(winEnv.APPDATA).toBe('C:\\Users\\quoc\\.switch-google\\agy-profiles\\acc1\\AppData\\Roaming');
+    expect(winEnv.LOCALAPPDATA).toBe('C:\\Users\\quoc\\.switch-google\\agy-profiles\\acc1\\AppData\\Local');
+
+    const macEnv = buildIsolatedAgyEnv('/Users/quoc/.switch-google/agy-profiles/acc1', {}, 'darwin');
+    expect(macEnv.HOME).toBe('/Users/quoc/.switch-google/agy-profiles/acc1');
+    expect(macEnv.USERPROFILE).toBeUndefined();
+    expect(macEnv.APPDATA).toBeUndefined();
   });
 });

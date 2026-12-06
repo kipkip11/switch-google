@@ -319,6 +319,9 @@ function classifyAcpError(message, rpcCode) {
         lower.includes('authentication required') ||
         rpcCode === -32000) {
         err.status = 401;
+        if (!lower.includes('agy acp --login')) {
+            err.message = `${clean} — Tài khoản Antigravity ACP chưa đăng nhập. Hãy mở Terminal/PowerShell chạy "agy acp --login" (hoặc bấm "Đăng nhập ACP" trên Dashboard Switch Google).`;
+        }
     }
     else if (lower.includes('429') ||
         lower.includes('quota') ||
@@ -495,12 +498,23 @@ class AgyAcpClient {
         if (this.options.geminiDir) {
             fs_1.default.mkdirSync(this.options.geminiDir, { recursive: true, mode: 0o700 });
         }
+        const toRelativeSubdir = (val, fallback) => {
+            if (!val || !val.trim())
+                return undefined;
+            const trimmed = val.trim();
+            if (path_1.default.isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+                return path_1.default.basename(trimmed) || fallback;
+            }
+            return trimmed;
+        };
         const args = ['acp', '--stdio', '--include-default-customizations=false'];
-        if (this.options.appDataDir) {
-            args.push('--app-data-dir', this.options.appDataDir);
+        const relAppData = toRelativeSubdir(this.options.appDataDir, 'antigravity-cli');
+        if (relAppData) {
+            args.push('--app-data-dir', relAppData);
         }
-        if (this.options.geminiDir) {
-            args.push('--gemini-dir', this.options.geminiDir);
+        const relGeminiDir = toRelativeSubdir(this.options.geminiDir, '.gemini');
+        if (relGeminiDir) {
+            args.push('--gemini-dir', relGeminiDir);
         }
         if (this.options.disableTelemetry !== false) {
             args.push('--disable-telemetry');
@@ -509,6 +523,7 @@ class AgyAcpClient {
         const child = spawner(bin, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
             shell: false,
+            windowsHide: true,
             cwd: this.resolveSafeCwd(),
             env: this.options.env || process.env
         });
@@ -535,7 +550,7 @@ class AgyAcpClient {
             clientCapabilities: {},
             clientInfo: {
                 name: 'switch-google-acp-pool',
-                version: '1.4.2'
+                version: '1.4.3'
             }
         }, 20_000);
         this.agentVersion = initResult?.agentInfo?.version;

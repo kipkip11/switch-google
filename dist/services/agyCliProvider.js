@@ -81,6 +81,11 @@ function resolveAgyBinaryPath() {
         path_1.default.join('/opt/homebrew/bin', exeName),
         path_1.default.join('/usr/local/bin', exeName)
     ];
+    if (process.platform === 'win32') {
+        const localAppData = process.env.LOCALAPPDATA || path_1.default.join(home, 'AppData', 'Local');
+        const appData = process.env.APPDATA || path_1.default.join(home, 'AppData', 'Roaming');
+        candidates.push(path_1.default.join(localAppData, 'Programs', 'antigravity', 'bin', exeName), path_1.default.join(localAppData, 'antigravity', 'bin', exeName), path_1.default.join(appData, 'npm', exeName));
+    }
     const pathEnv = process.env.PATH || '';
     for (const dir of pathEnv.split(path_1.default.delimiter)) {
         const trimmed = dir.trim();
@@ -313,7 +318,7 @@ async function checkAgyCliStatus(options) {
     }
     const runner = options?.execFileFn || child_process_1.execFile;
     const status = await new Promise((resolve) => {
-        runner(bin, ['models'], { timeout: 8000 }, (err, stdout, stderr) => {
+        runner(bin, ['models'], { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
             const combined = `${stdout || ''}\n${stderr || ''}`;
             const lower = combined.toLowerCase();
             const needsSignIn = lower.includes('please sign in') ||
@@ -393,12 +398,20 @@ async function runAgyCliCompletion(options) {
             childEnv.HOME = options.rootDir;
             if (process.platform === 'win32') {
                 childEnv.USERPROFILE = options.rootDir;
+                const driveMatch = options.rootDir.match(/^([a-zA-Z]:)(.*)$/);
+                if (driveMatch) {
+                    childEnv.HOMEDRIVE = driveMatch[1];
+                    childEnv.HOMEPATH = driveMatch[2] || '\\';
+                }
+                childEnv.APPDATA = path_1.default.win32.join(options.rootDir, 'AppData', 'Roaming');
+                childEnv.LOCALAPPDATA = path_1.default.win32.join(options.rootDir, 'AppData', 'Local');
             }
         }
         try {
             child = spawner(bin, args, {
                 stdio: ['pipe', 'pipe', 'pipe'],
                 shell: false,
+                windowsHide: true,
                 env: childEnv
             });
         }

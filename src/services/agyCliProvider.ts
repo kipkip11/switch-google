@@ -122,6 +122,16 @@ export function resolveAgyBinaryPath(): string | null {
     path.join('/usr/local/bin', exeName)
   ];
 
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    candidates.push(
+      path.join(localAppData, 'Programs', 'antigravity', 'bin', exeName),
+      path.join(localAppData, 'antigravity', 'bin', exeName),
+      path.join(appData, 'npm', exeName)
+    );
+  }
+
   const pathEnv = process.env.PATH || '';
   for (const dir of pathEnv.split(path.delimiter)) {
     const trimmed = dir.trim();
@@ -377,7 +387,7 @@ export async function checkAgyCliStatus(options?: {
   const runner = options?.execFileFn || execFile;
 
   const status = await new Promise<AgyCliStatus>((resolve) => {
-    runner(bin, ['models'], { timeout: 8000 }, (err: any, stdout: string, stderr: string) => {
+    runner(bin, ['models'], { timeout: 8000, windowsHide: true }, (err: any, stdout: string, stderr: string) => {
       const combined = `${stdout || ''}\n${stderr || ''}`;
       const lower = combined.toLowerCase();
 
@@ -468,12 +478,20 @@ export async function runAgyCliCompletion(options: AgyCompletionOptions): Promis
       childEnv.HOME = options.rootDir;
       if (process.platform === 'win32') {
         childEnv.USERPROFILE = options.rootDir;
+        const driveMatch = options.rootDir.match(/^([a-zA-Z]:)(.*)$/);
+        if (driveMatch) {
+          childEnv.HOMEDRIVE = driveMatch[1];
+          childEnv.HOMEPATH = driveMatch[2] || '\\';
+        }
+        childEnv.APPDATA = path.win32.join(options.rootDir, 'AppData', 'Roaming');
+        childEnv.LOCALAPPDATA = path.win32.join(options.rootDir, 'AppData', 'Local');
       }
     }
     try {
       child = spawner(bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
+        windowsHide: true,
         env: childEnv
       });
     } catch (spawnErr: any) {
