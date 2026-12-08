@@ -1200,10 +1200,29 @@
       }
 
       const autoStartBtn = document.getElementById('btn-toggle-autostart');
-      if (autoStartBtn && data.daemon) {
+      const daemonBadge = document.getElementById('sys-daemon-running-badge');
+      const autoStartMeta = document.getElementById('sys-autostart-meta');
+      if (data.daemon) {
         const enabled = Boolean(data.daemon.autoStartEnabled);
-        autoStartBtn.textContent = enabled ? 'Đang BẬT' : 'Đang TẮT';
-        autoStartBtn.className = enabled ? 'btn btn-primary btn-sm' : 'btn btn-sm';
+        if (autoStartBtn) {
+          autoStartBtn.textContent = enabled ? '✓ Đang BẬT (Tự khởi động)' : 'Đang TẮT';
+          autoStartBtn.className = enabled ? 'btn btn-primary btn-sm' : 'btn btn-sm';
+          autoStartBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+        }
+        if (daemonBadge) {
+          if (data.daemon.isRunning && data.daemon.pid) {
+            daemonBadge.textContent = `● Đang chạy ngầm · PID ${data.daemon.pid} · :${data.daemon.port || 1909}`;
+            daemonBadge.className = 'badge badge-success';
+          } else {
+            daemonBadge.textContent = `● Trực tuyến · :${data.daemon.port || 1909}`;
+            daemonBadge.className = 'badge badge-neutral';
+          }
+        }
+        if (autoStartMeta) {
+          const mech = data.daemon.autoStartMechanism || (data.daemon.platform === 'win32' ? 'Windows Startup' : 'macOS LaunchAgent');
+          const cfgPath = data.daemon.autoStartPath || '';
+          autoStartMeta.textContent = cfgPath ? `${mech} · ${cfgPath}` : mech;
+        }
       }
     } catch (_) { }
   };
@@ -1230,6 +1249,11 @@
   window.toggleAutoStart = async function () {
     const isEnabled = window.SG.currentSystemInfo?.daemon?.autoStartEnabled || false;
     const willEnable = !isEnabled;
+    const btn = document.getElementById('btn-toggle-autostart');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = willEnable ? 'Đang bật...' : 'Đang tắt...';
+    }
     try {
       const res = await fetch('/api/system/daemon/autostart', {
         method: 'POST',
@@ -1239,12 +1263,16 @@
       const data = await res.json();
       if (data.success) {
         window.SG.toast(data.message || `Đã ${willEnable ? 'bật' : 'tắt'} khởi động cùng máy`);
-        window.checkSystemVersion();
+        await window.checkSystemVersion();
       } else {
         window.SG.toast(data.message || 'Không thể đổi cấu hình khởi động', 'error');
+        await window.checkSystemVersion();
       }
     } catch (err) {
       window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+      await window.checkSystemVersion();
+    } finally {
+      if (btn) btn.disabled = false;
     }
   };
 

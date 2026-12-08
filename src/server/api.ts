@@ -2522,8 +2522,10 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   app.post('/api/system/daemon/autostart', (req: Request, res: Response) => {
     try {
       const { enabled } = req.body;
-      const result = enabled ? daemon.enableAutoStart(port) : daemon.disableAutoStart();
-      res.json({ ...result, autoStartEnabled: daemon.isAutoStartEnabled() });
+      const result = enabled
+        ? daemon.enableAutoStart(port, { skipImmediateLoad: true })
+        : daemon.disableAutoStart({ keepCurrentProcessAlive: true });
+      res.json({ ...result, ...daemon.getStatus(port) });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -2720,6 +2722,8 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
   let serverInstance: any = null;
   serverInstance = app.listen(port, '0.0.0.0', () => {
+    // Ghi PID tiến trình đang lắng nghe để `daemon status` và Web UI luôn hiển thị đúng trạng thái kể cả khi chạy qua LaunchAgent/Startup
+    daemon.registerCurrentProcessPid();
     console.log(`\n======================================================`);
     console.log(`  🚀 switch-google Web Dashboard & API Server:`);
     console.log(`  🌐 Dashboard: http://localhost:${port} hoặc http://0.0.0.0:${port}`);
@@ -2732,11 +2736,12 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     console.log(`======================================================\n`);
   });
 
-  // Dọn sạch toàn bộ tiến trình con `agy acp --stdio` khi thoát server
+  // Dọn sạch toàn bộ tiến trình con `agy acp --stdio` và PID file khi thoát server
   const cleanupAcpOnExit = () => {
     try {
       agyAcpPool.shutdownAll();
     } catch (_) {}
+    daemon.unregisterCurrentProcessPid();
   };
   process.once('SIGINT', cleanupAcpOnExit);
   process.once('SIGTERM', cleanupAcpOnExit);

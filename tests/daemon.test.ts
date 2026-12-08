@@ -126,4 +126,38 @@ describe('DaemonManager', () => {
 
     autoStartSpy.mockRestore();
   });
+
+  test('should generate valid Windows Startup VBS and macOS LaunchAgent plist with WorkingDirectory', () => {
+    const vbs = DaemonManager.buildWindowsStartupVbs(
+      'C:\\Program Files\\nodejs\\node.exe',
+      'C:\\Users\\demo\\switch-google\\dist\\cli.js',
+      'C:\\Users\\demo\\switch-google',
+      1909
+    );
+    expect(vbs).toContain('Set WshShell = CreateObject("WScript.Shell")');
+    expect(vbs).toContain('WshShell.CurrentDirectory = "C:\\Users\\demo\\switch-google"');
+    expect(vbs).toContain('daemon start -p 1909');
+    expect(vbs).toContain(', 0, False');
+
+    const plist = DaemonManager.buildMacLaunchAgentPlist({
+      nodeBin: '/usr/local/bin/node',
+      cliScript: '/Users/demo/switch-google/dist/cli.js',
+      appRoot: '/Users/demo/switch-google',
+      port: 1909,
+      homeDir: '/Users/demo',
+      mergedPath: '/usr/local/bin:/usr/bin',
+      logFile: '/Users/demo/.switch-google/daemon.log'
+    });
+    expect(plist).toContain('<string>com.switchgoogle.daemon</string>');
+    expect(plist).toContain('<key>WorkingDirectory</key>');
+    expect(plist).toContain('<string>/Users/demo/switch-google</string>');
+    expect(plist).toContain('<key>RunAtLoad</key>');
+    expect(plist).toContain('<key>KeepAlive</key>');
+
+    const status = daemon.getStatus(1909);
+    expect(status).toHaveProperty('platform');
+    expect(status).toHaveProperty('autoStartMechanism');
+    expect(status).toHaveProperty('autoStartPath');
+    expect(status).toHaveProperty('managedByServiceManager');
+  });
 });

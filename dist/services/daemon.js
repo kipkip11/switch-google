@@ -48,22 +48,93 @@ class DaemonManager {
             return false;
         }
     }
-    isAutoStartEnabled() {
-        const platform = process.platform;
+    registerCurrentProcessPid() {
+        try {
+            fs_1.default.writeFileSync(this.pidFile, process.pid.toString(), 'utf8');
+        }
+        catch (_) { }
+    }
+    unregisterCurrentProcessPid() {
+        try {
+            if (fs_1.default.existsSync(this.pidFile)) {
+                const stored = parseInt(fs_1.default.readFileSync(this.pidFile, 'utf8').trim(), 10);
+                if (stored === process.pid) {
+                    fs_1.default.unlinkSync(this.pidFile);
+                }
+            }
+        }
+        catch (_) { }
+    }
+    getAutoStartInfo(platform = process.platform) {
         if (platform === 'win32') {
             const startupDir = path_1.default.join(process.env.APPDATA || path_1.default.join(os_1.default.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
-            return fs_1.default.existsSync(path_1.default.join(startupDir, 'switch-google-daemon.vbs'));
+            return {
+                platform,
+                mechanism: 'Windows Startup (VBScript chạy ẩn nền)',
+                configPath: path_1.default.join(startupDir, 'switch-google-daemon.vbs')
+            };
         }
-        else if (platform === 'darwin') {
-            const plistPath = path_1.default.join(os_1.default.homedir(), 'Library', 'LaunchAgents', 'com.switchgoogle.daemon.plist');
-            return fs_1.default.existsSync(plistPath);
+        if (platform === 'darwin') {
+            return {
+                platform,
+                mechanism: 'macOS LaunchAgent (launchd KeepAlive)',
+                configPath: path_1.default.join(os_1.default.homedir(), 'Library', 'LaunchAgents', 'com.switchgoogle.daemon.plist')
+            };
         }
-        else {
-            const servicePath = path_1.default.join(os_1.default.homedir(), '.config', 'systemd', 'user', 'switch-google.service');
-            return fs_1.default.existsSync(servicePath);
-        }
+        return {
+            platform,
+            mechanism: 'Linux systemd user service',
+            configPath: path_1.default.join(os_1.default.homedir(), '.config', 'systemd', 'user', 'switch-google.service')
+        };
     }
-    enableAutoStart(port = 1909) {
+    static buildWindowsStartupVbs(nodeBin, cliScript, appRoot, port = 1909) {
+        const escVbs = (s) => s.replace(/"/g, '""');
+        // Chạy `daemon start -p <port>` với 0 (vbHide) để ẩn hoàn toàn cửa sổ CMD, tự ghi daemon.pid + daemon.log và chống chạy trùng 2 bản
+        return [
+            'Set WshShell = CreateObject("WScript.Shell")',
+            `WshShell.CurrentDirectory = "${escVbs(appRoot)}"`,
+            `WshShell.Run """${escVbs(nodeBin)}"" ""${escVbs(cliScript)}"" daemon start -p ${port}", 0, False`
+        ].join('\r\n');
+    }
+    static buildMacLaunchAgentPlist(opts) {
+        return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.switchgoogle.daemon</string>
+    <key>WorkingDirectory</key>
+    <string>${opts.appRoot}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${opts.nodeBin}</string>
+        <string>${opts.cliScript}</string>
+        <string>serve</string>
+        <string>-p</string>
+        <string>${opts.port}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>${opts.homeDir}</string>
+        <key>PATH</key>
+        <string>${opts.mergedPath}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${opts.logFile}</string>
+    <key>StandardErrorPath</key>
+    <string>${opts.logFile}</string>
+</dict>
+</plist>`;
+    }
+    isAutoStartEnabled() {
+        return fs_1.default.existsSync(this.getAutoStartInfo().configPath);
+    }
+    enableAutoStart(port = 1909, options) {
         const platform = process.platform;
         const nodeBin = process.execPath;
         const cliScript = path_1.default.join(this.appRoot, 'dist', 'cli.js');
@@ -72,69 +143,58 @@ class DaemonManager {
         const mergedPath = Array.from(new Set([path_1.default.dirname(nodeBin), ...(process.env.PATH ? process.env.PATH.split(':') : []), ...defaultPath.split(':')].filter(Boolean))).join(':');
         try {
             if (platform === 'win32') {
-                const startupDir = path_1.default.join(process.env.APPDATA || path_1.default.join(os_1.default.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
-                fs_1.default.mkdirSync(startupDir, { recursive: true });
-                const vbsPath = path_1.default.join(startupDir, 'switch-google-daemon.vbs');
-                // VBScript hides window completely (0 = vbHide) and opens browser to port
-                const vbsContent = [
-                    'Set WshShell = CreateObject("WScript.Shell")',
-                    `WshShell.Run """${nodeBin}"" """${cliScript}""" serve -p ${port}", 0, False`
-                ].join('\r\n');
-                fs_1.default.writeFileSync(vbsPath, vbsContent, 'utf8');
-                return { success: true, message: `Đã kích hoạt tự khởi động ngầm cùng Windows tại: ${vbsPath}` };
+                const info = this.getAutoStartInfo('win32');
+                fs_1.default.mkdirSync(path_1.default.dirname(info.configPath), { recursive: true });
+                const vbsContent = DaemonManager.buildWindowsStartupVbs(nodeBin, cliScript, this.appRoot, port);
+                fs_1.default.writeFileSync(info.configPath, vbsContent, 'utf8');
+                return {
+                    success: true,
+                    configPath: info.configPath,
+                    message: `Đã bật chạy ngầm & tự khởi động cùng Windows tại: ${info.configPath}`
+                };
             }
             else if (platform === 'darwin') {
-                const agentsDir = path_1.default.join(os_1.default.homedir(), 'Library', 'LaunchAgents');
-                fs_1.default.mkdirSync(agentsDir, { recursive: true });
-                const plistPath = path_1.default.join(agentsDir, 'com.switchgoogle.daemon.plist');
-                const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.switchgoogle.daemon</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${nodeBin}</string>
-        <string>${cliScript}</string>
-        <string>serve</string>
-        <string>-p</string>
-        <string>${port}</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>HOME</key>
-        <string>${homeDir}</string>
-        <key>PATH</key>
-        <string>${mergedPath}</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>${this.logFile}</string>
-    <key>StandardErrorPath</key>
-    <string>${this.logFile}</string>
-</dict>
-</plist>`;
-                fs_1.default.writeFileSync(plistPath, plistContent, 'utf8');
-                try {
-                    (0, child_process_1.execSync)(`launchctl load "${plistPath}"`, { stdio: 'ignore' });
+                const info = this.getAutoStartInfo('darwin');
+                fs_1.default.mkdirSync(path_1.default.dirname(info.configPath), { recursive: true });
+                const plistContent = DaemonManager.buildMacLaunchAgentPlist({
+                    nodeBin,
+                    cliScript,
+                    appRoot: this.appRoot,
+                    port,
+                    homeDir,
+                    mergedPath,
+                    logFile: this.logFile
+                });
+                fs_1.default.writeFileSync(info.configPath, plistContent, 'utf8');
+                // Khi bật từ Web UI (cổng 1909 đang chạy sẵn): không gọi launchctl load trùng cổng để tránh EADDRINUSE crash-loop
+                if (!options?.skipImmediateLoad) {
+                    try {
+                        (0, child_process_1.execSync)(`launchctl unload "${info.configPath}"`, { stdio: 'ignore' });
+                    }
+                    catch (_) { }
+                    try {
+                        (0, child_process_1.execSync)(`launchctl load "${info.configPath}"`, { stdio: 'ignore' });
+                    }
+                    catch (_) { }
                 }
-                catch (_) { }
-                return { success: true, message: `Đã kích hoạt tự khởi động cùng macOS qua LaunchAgent: ${plistPath}` };
+                return {
+                    success: true,
+                    configPath: info.configPath,
+                    message: options?.skipImmediateLoad
+                        ? `Đã bật tự khởi động ngầm cùng macOS (LaunchAgent). Sẽ tự động chạy mỗi khi mở máy!`
+                        : `Đã kích hoạt tự khởi động cùng macOS qua LaunchAgent: ${info.configPath}`
+                };
             }
             else {
-                const systemdDir = path_1.default.join(os_1.default.homedir(), '.config', 'systemd', 'user');
-                fs_1.default.mkdirSync(systemdDir, { recursive: true });
-                const servicePath = path_1.default.join(systemdDir, 'switch-google.service');
+                const info = this.getAutoStartInfo('linux');
+                fs_1.default.mkdirSync(path_1.default.dirname(info.configPath), { recursive: true });
                 const serviceContent = `[Unit]
 Description=Switch Google Multi-Account Local Token Server
 After=network.target
 
 [Service]
 Type=simple
+WorkingDirectory=${this.appRoot}
 ExecStart=${nodeBin} ${cliScript} serve -p ${port}
 Restart=always
 RestartSec=5
@@ -143,50 +203,57 @@ StandardError=append:${this.logFile}
 
 [Install]
 WantedBy=default.target`;
-                fs_1.default.writeFileSync(servicePath, serviceContent, 'utf8');
+                fs_1.default.writeFileSync(info.configPath, serviceContent, 'utf8');
                 try {
                     (0, child_process_1.execSync)('systemctl --user daemon-reload && systemctl --user enable switch-google', { stdio: 'ignore' });
                 }
                 catch (_) { }
-                return { success: true, message: `Đã kích hoạt tự khởi động cùng Linux systemd user service.` };
+                return {
+                    success: true,
+                    configPath: info.configPath,
+                    message: `Đã kích hoạt tự khởi động cùng Linux systemd user service.`
+                };
             }
         }
         catch (err) {
             return { success: false, message: `Lỗi kích hoạt khởi động: ${err.message}` };
         }
     }
-    disableAutoStart() {
+    disableAutoStart(options) {
         const platform = process.platform;
         try {
             if (platform === 'win32') {
-                const startupDir = path_1.default.join(process.env.APPDATA || path_1.default.join(os_1.default.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
-                const vbsPath = path_1.default.join(startupDir, 'switch-google-daemon.vbs');
-                if (fs_1.default.existsSync(vbsPath)) {
-                    fs_1.default.unlinkSync(vbsPath);
+                const { configPath } = this.getAutoStartInfo('win32');
+                if (fs_1.default.existsSync(configPath)) {
+                    fs_1.default.unlinkSync(configPath);
                 }
-                return { success: true, message: 'Đã hủy tự khởi động cùng Windows.' };
+                return { success: true, message: 'Đã tắt tự khởi động ngầm cùng Windows.' };
             }
             else if (platform === 'darwin') {
-                const plistPath = path_1.default.join(os_1.default.homedir(), 'Library', 'LaunchAgents', 'com.switchgoogle.daemon.plist');
-                if (fs_1.default.existsSync(plistPath)) {
-                    try {
-                        (0, child_process_1.execSync)(`launchctl unload "${plistPath}"`, { stdio: 'ignore' });
+                const { configPath } = this.getAutoStartInfo('darwin');
+                if (fs_1.default.existsSync(configPath)) {
+                    // Nếu đang gọi từ chính Web Server chạy dưới launchd, không gọi launchctl unload để tránh tự ngắt kết nối HTTP giữa chừng
+                    const skipUnload = Boolean(options?.keepCurrentProcessAlive && this.isManagedByServiceManager());
+                    if (!skipUnload) {
+                        try {
+                            (0, child_process_1.execSync)(`launchctl unload "${configPath}"`, { stdio: 'ignore' });
+                        }
+                        catch (_) { }
                     }
-                    catch (_) { }
-                    fs_1.default.unlinkSync(plistPath);
+                    fs_1.default.unlinkSync(configPath);
                 }
-                return { success: true, message: 'Đã hủy tự khởi động cùng macOS.' };
+                return { success: true, message: 'Đã tắt tự khởi động ngầm cùng macOS.' };
             }
             else {
-                const servicePath = path_1.default.join(os_1.default.homedir(), '.config', 'systemd', 'user', 'switch-google.service');
-                if (fs_1.default.existsSync(servicePath)) {
+                const { configPath } = this.getAutoStartInfo('linux');
+                if (fs_1.default.existsSync(configPath)) {
                     try {
                         (0, child_process_1.execSync)('systemctl --user disable switch-google', { stdio: 'ignore' });
                     }
                     catch (_) { }
-                    fs_1.default.unlinkSync(servicePath);
+                    fs_1.default.unlinkSync(configPath);
                 }
-                return { success: true, message: 'Đã hủy tự khởi động cùng Linux.' };
+                return { success: true, message: 'Đã tắt tự khởi động ngầm cùng Linux.' };
             }
         }
         catch (err) {
@@ -266,12 +333,18 @@ WantedBy=default.target`;
         }
     }
     getStatus(port = 1909) {
+        const pid = this.getPid();
+        const info = this.getAutoStartInfo();
         return {
-            isRunning: this.getPid() !== null,
-            pid: this.getPid(),
+            isRunning: pid !== null,
+            pid,
             port,
             autoStartEnabled: this.isAutoStartEnabled(),
-            logFile: this.logFile
+            logFile: this.logFile,
+            platform: info.platform,
+            autoStartMechanism: info.mechanism,
+            autoStartPath: info.configPath,
+            managedByServiceManager: this.isManagedByServiceManager()
         };
     }
     async fetchGithubJson(apiPath) {

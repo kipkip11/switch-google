@@ -1393,12 +1393,28 @@ coding-agent --model gemini-3-flash</pre>
                 <button class="btn btn-sm" id="btn-toggle-autoupdate" onclick="toggleAutoUpdate()">Đang tải...</button>
               </div>
 
-              <div class="setting-row">
-                <div class="setting-info">
-                  <div class="setting-title">Tự khởi động cùng máy tính</div>
-                  <div class="setting-desc">Bật/tắt daemon chạy ngầm ngay khi đăng nhập hệ điều hành.</div>
+              <div class="setting-row" style="align-items: flex-start; gap: 12px;">
+                <div class="setting-info" style="flex: 1;">
+                  <div class="setting-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <span>Chạy ngầm &amp; Tự khởi động cùng máy tính</span>
+                    <span class="badge badge-neutral" id="sys-daemon-running-badge" style="font-size: 0.7rem;">Đang kiểm tra...</span>
+                  </div>
+                  <div class="setting-desc" id="sys-autostart-desc">
+                    Tự động chạy ngầm Switch Google (không hiện cửa sổ terminal) ngay khi khởi động lại Windows hoặc macOS.
+                  </div>
+                  <div id="sys-autostart-meta" style="margin-top: 6px; font-size: 0.74rem; color: var(--text-muted); font-family: var(--font-mono, monospace); word-break: break-all;"></div>
                 </div>
-                <button class="btn btn-sm" id="btn-toggle-autostart" onclick="toggleAutoStart()">Đang tải...</button>
+                <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Bật hoặc tắt chạy ngầm và tự khởi động cùng máy tính"
+                    class="btn btn-sm"
+                    id="btn-toggle-autostart"
+                    onclick="toggleAutoStart()"
+                  >Đang tải...</button>
+                </div>
               </div>
 
               <div class="setting-row">

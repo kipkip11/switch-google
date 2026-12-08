@@ -393,6 +393,13 @@ export class SqliteStorage {
 
     this.initTables();
 
+    if (this.isNativeSqlite && this.db) {
+      try {
+        this.db.exec('PRAGMA journal_mode = WAL;');
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+      } catch (_) {}
+    }
+
     // Nếu có dữ liệu từ Fallback JSON cần migrate sang Native SQLite
     if (fallbackDataToMigrate && this.isNativeSqlite) {
       this.importFallbackData(fallbackDataToMigrate);

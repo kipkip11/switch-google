@@ -1,6 +1,6 @@
 {
   "name": "switch-google",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "description": "Multi-account Google Profile & OAuth Manager with local token server",
   "main": "dist/cli.js",
   "bin": {
