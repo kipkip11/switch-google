@@ -163,6 +163,9 @@ class AgyAcpPool {
     usageCache = new Map();
     loginSessions = new Map();
     rrCursor = 0;
+    currentTurnAccount = null;
+    currentTurnRequests = 0;
+    currentTurnTokens = 0;
     clientFactory;
     execFileFn;
     spawnFn;
@@ -364,12 +367,16 @@ class AgyAcpPool {
         };
     }
     /**
-     * Chọn thứ tự ứng viên tối ưu:
+     * Chọn thứ tự ứng viên tối ưu theo chế độ xoay (RotationConfig):
      * 1. Loại bỏ tài khoản đang cooldown (nếu tất cả đều cooldown, vẫn thử tài khoản sắp hết hạn nhất).
-     * 2. Ưu tiên tài khoản rảnh (không bận inFlight) và có % quota 5h/weekly còn cao cho đúng dòng model (Claude vs Gemini).
-     * 3. Xoay vòng round-robin giữa các tài khoản ngang điểm để phân tải đều.
+     * 2. Tuân theo 4 chiến lược:
+     *    - `fixed`: Luôn ưu tiên tài khoản `activeAccountKey` (hoặc tài khoản đầu tiên) cố định, các tài khoản còn lại đứng sau làm failover.
+     *    - `fallback`: Giữ nguyên thứ tự ưu tiên danh sách tài khoản (chỉ chuyển sang tài khoản sau khi tài khoản chính lỗi/cooldown).
+     *    - `least-traffic`: Ưu tiên tài khoản có tổng token đã dùng thấp nhất -> lâu chưa dùng nhất -> rảnh & còn nhiều quota.
+     *    - `round-robin` (mặc định): Ưu tiên tài khoản rảnh + % quota 5h/weekly cao, luân phiên đều qua `rrCursor`.
+     * 3. Hỗ trợ giữ nguyên tài khoản trong cùng 1 lượt (`requestsPerTurn` / `tokensPerTurn`) cho `round-robin` và `least-traffic`.
      */
-    orderCandidateAccounts(accounts, modelId) {
+    orderCandidateAccounts(accounts, modelId, rotation) {
         if (accounts.length <= 1)
             return [...accounts];
         const isClaude = String(modelId || '').toLowerCase().includes('claude');
@@ -383,13 +390,15 @@ class AgyAcpPool {
                 available.push(acc);
             }
         }
+        cooling.sort((a, b) => this.getCooldownRemainingSeconds(a.key, modelId) - this.getCooldownRemainingSeconds(b.key, modelId));
+        if (available.length === 0) {
+            return cooling;
+        }
         const scoreAccount = (acc) => {
             let score = 100;
             const client = this.clients.get(acc.key);
             if (client?.isBusy())
                 score -= 25;
-            if (client?.isRunning())
-                score += 5;
             const cachedUsage = this.usageCache.get(acc.key)?.value;
             if (cachedUsage?.available) {
                 const fiveH = isClaude ? cachedUsage.claude5hPercent : cachedUsage.gemini5hPercent;
@@ -403,15 +412,59 @@ class AgyAcpPool {
             }
             return score;
         };
-        // Xoay vòng mảng gốc trước khi sort ổn định để tài khoản ngang điểm được luân phiên đều
+        const strategy = rotation?.strategy || 'round-robin';
+        // 1. Chế độ Cố định (fixed): Ghim tài khoản active lên vị trí #1 (nếu thuộc nhóm ACP khả dụng)
+        if (strategy === 'fixed') {
+            const activeKey = rotation?.activeAccountKey;
+            if (activeKey) {
+                const idx = available.findIndex((a) => a.key === activeKey);
+                if (idx > 0) {
+                    return [available[idx], ...available.slice(0, idx), ...available.slice(idx + 1)];
+                }
+            }
+            return [...available];
+        }
+        // 2. Chế độ Dự phòng (fallback): Giữ nguyên thứ tự ưu tiên danh sách tài khoản
+        if (strategy === 'fallback') {
+            return [...available];
+        }
+        // Kiểm tra Multi-turn (`requestsPerTurn > 1`): giữ nguyên tài khoản đang phục vụ trong lượt nếu chưa chạm ngưỡng
+        const requestsPerTurn = Math.max(1, rotation?.requestsPerTurn || 1);
+        const tokensPerTurn = Math.max(1, rotation?.tokensPerTurn || 50000);
+        const canContinueCurrentTurn = requestsPerTurn > 1 &&
+            this.currentTurnAccount !== null &&
+            this.currentTurnRequests < requestsPerTurn &&
+            this.currentTurnTokens < tokensPerTurn;
+        if (canContinueCurrentTurn) {
+            const turnIdx = available.findIndex((a) => a.key === this.currentTurnAccount);
+            if (turnIdx >= 0) {
+                const currentAcc = available[turnIdx];
+                const rest = [...available.slice(0, turnIdx), ...available.slice(turnIdx + 1)];
+                return [currentAcc, ...rest];
+            }
+        }
+        // 3. Chế độ Ít lưu lượng nhất (least-traffic): Chọn tài khoản tiêu thụ ít token nhất
+        if (strategy === 'least-traffic') {
+            const tokensMap = rotation?.tokensByAccount || {};
+            const lastUsedMap = rotation?.lastUsedByAccount || {};
+            return [...available].sort((a, b) => {
+                const tokA = tokensMap[a.key] || 0;
+                const tokB = tokensMap[b.key] || 0;
+                if (tokA !== tokB)
+                    return tokA - tokB;
+                const lastA = lastUsedMap[a.key] || 0;
+                const lastB = lastUsedMap[b.key] || 0;
+                if (lastA !== lastB)
+                    return lastA - lastB;
+                return scoreAccount(b) - scoreAccount(a);
+            });
+        }
+        // 4. Chế độ Xoay vòng (round-robin): Xoay vòng mảng gốc trước khi sort ổn định theo điểm quota/trạng thái
         const offset = this.rrCursor % Math.max(1, available.length);
         this.rrCursor = (this.rrCursor + 1) % 100000;
-        const rotated = available.length > 0
-            ? [...available.slice(offset), ...available.slice(0, offset)]
-            : [];
+        const rotated = [...available.slice(offset), ...available.slice(0, offset)];
         rotated.sort((a, b) => scoreAccount(b) - scoreAccount(a));
-        cooling.sort((a, b) => this.getCooldownRemainingSeconds(a.key, modelId) - this.getCooldownRemainingSeconds(b.key, modelId));
-        return rotated.length > 0 ? rotated : cooling;
+        return rotated;
     }
     /**
      * Thực thi completion qua ACP Pool với tự động xoay vòng & failover đa tài khoản.
@@ -422,7 +475,7 @@ class AgyAcpPool {
             err.status = 503;
             throw err;
         }
-        const ordered = this.orderCandidateAccounts(options.accounts, options.modelId);
+        const ordered = this.orderCandidateAccounts(options.accounts, options.modelId, options.rotation);
         let lastError = null;
         for (const acc of ordered) {
             let hasStreamed = false;
@@ -444,6 +497,17 @@ class AgyAcpPool {
                     }
                 });
                 this.clearCooldown(acc.key, options.modelId);
+                // Cập nhật trạng thái lượt (turn) để hỗ trợ `requestsPerTurn` / `tokensPerTurn`
+                const usedTokens = result.usage?.totalTokens || 0;
+                if (this.currentTurnAccount === acc.key) {
+                    this.currentTurnRequests += 1;
+                    this.currentTurnTokens += usedTokens;
+                }
+                else {
+                    this.currentTurnAccount = acc.key;
+                    this.currentTurnRequests = 1;
+                    this.currentTurnTokens = usedTokens;
+                }
                 return {
                     ...result,
                     accountKey: acc.key,
@@ -453,6 +517,11 @@ class AgyAcpPool {
             }
             catch (err) {
                 lastError = err;
+                if (this.currentTurnAccount === acc.key) {
+                    this.currentTurnAccount = null;
+                    this.currentTurnRequests = 0;
+                    this.currentTurnTokens = 0;
+                }
                 // Nếu client đã ngắt kết nối (499) hoặc đã gửi dữ liệu stream về client -> không failover nữa
                 if (err?.status === 499 || options.signal?.aborted || hasStreamed) {
                     throw err;

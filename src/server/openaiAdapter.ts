@@ -1340,12 +1340,22 @@ export function createOpenAiRouter(
             if (usePersistentAcp) {
               let streamedAny = false;
               try {
+                const rotCfg = rotator.getRotationConfig();
+                const usageStats = usageTracker.getStats();
                 const acpRes = await activeAgyPool.executeCompletionWithFailover({
                   accounts: poolAccounts,
                   promptBlocks,
                   modelId: agyAcpModelId,
                   effort: agySpec.effort,
                   signal: abortController.signal,
+                  rotation: {
+                    strategy: rotCfg.strategy,
+                    activeAccountKey: activeProfileName,
+                    requestsPerTurn: rotCfg.requestsPerTurn,
+                    tokensPerTurn: rotCfg.tokensPerTurn,
+                    tokensByAccount: usageStats.tokensByAccount,
+                    lastUsedByAccount: rotator.getAccountLastUsedMap()
+                  },
                   onTextDelta: (delta) => {
                     if (callbacks?.onTextDelta) {
                       streamedAny = true;

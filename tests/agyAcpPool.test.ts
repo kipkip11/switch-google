@@ -364,4 +364,114 @@ describe('AgyAcpPool — Multi-Account Isolation, Quota Parsing & OpenAI Adapter
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('AgyAcpPool tuân thủ đầy đủ 4 chế độ xoay tài khoản (fallback, fixed, least-traffic, round-robin + requestsPerTurn)', async () => {
+    const accounts = [
+      { key: 'acp-1', email: 'acp1@gmail.com' },
+      { key: 'acp-2', email: 'acp2@gmail.com' },
+      { key: 'acp-3', email: 'acp3@gmail.com' }
+    ];
+
+    let failKey: string | null = null;
+    const makePool = () =>
+      new AgyAcpPool({
+        clientFactory: (opts) =>
+          ({
+            profileKey: opts.profileKey,
+            isRunning: () => true,
+            isBusy: () => false,
+            getLastActivityAt: () => Date.now(),
+            getCachedModels: () => [],
+            getCachedTier: () => undefined,
+            shutdown: jest.fn(),
+            runPrompt: jest.fn(async () => {
+              if (failKey && opts.profileKey === failKey) {
+                throw Object.assign(new Error('429 quota exceeded'), { status: 429, retryAfterSeconds: 600 });
+              }
+              return {
+                text: `ok:${opts.profileKey}`,
+                reasoning: '',
+                stopReason: 'end_turn',
+                modelId: 'gemini-4-neon-high',
+                usage: {
+                  inputTokens: 10,
+                  outputTokens: 5,
+                  cachedReadTokens: 0,
+                  cachedWriteTokens: 0,
+                  thoughtTokens: 0,
+                  totalTokens: 15
+                },
+                availableModels: []
+              };
+            })
+          } as any)
+      });
+
+    // 1. fallback: luôn giữ acp-1 cho tới khi acp-1 bị 429 mới nhảy sang acp-2
+    const fallbackPool = makePool();
+    const fb1 = await fallbackPool.executeCompletionWithFailover({
+      accounts,
+      promptBlocks: [{ type: 'text', text: '1' }],
+      modelId: 'gemini-4-neon-high',
+      rotation: { strategy: 'fallback' }
+    });
+    const fb2 = await fallbackPool.executeCompletionWithFailover({
+      accounts,
+      promptBlocks: [{ type: 'text', text: '2' }],
+      modelId: 'gemini-4-neon-high',
+      rotation: { strategy: 'fallback' }
+    });
+    expect(fb1.accountKey).toBe('acp-1');
+    expect(fb2.accountKey).toBe('acp-1');
+
+    failKey = 'acp-1';
+    const fb3 = await fallbackPool.executeCompletionWithFailover({
+      accounts,
+      promptBlocks: [{ type: 'text', text: '3' }],
+      modelId: 'gemini-4-neon-high',
+      rotation: { strategy: 'fallback' }
+    });
+    expect(fb3.accountKey).toBe('acp-2');
+    failKey = null;
+
+    // 2. fixed: luôn chọn đúng activeAccountKey (acp-2) bất kể thứ tự mảng
+    const fixedPool = makePool();
+    for (let i = 0; i < 3; i++) {
+      const fx = await fixedPool.executeCompletionWithFailover({
+        accounts,
+        promptBlocks: [{ type: 'text', text: `fx-${i}` }],
+        modelId: 'gemini-4-neon-high',
+        rotation: { strategy: 'fixed', activeAccountKey: 'acp-2' }
+      });
+      expect(fx.accountKey).toBe('acp-2');
+    }
+
+    // 3. least-traffic: chọn tài khoản có tổng token ít nhất (hòa token thì chọn lâu chưa dùng nhất)
+    const ltPool = makePool();
+    const lt1 = await ltPool.executeCompletionWithFailover({
+      accounts,
+      promptBlocks: [{ type: 'text', text: 'lt-1' }],
+      modelId: 'gemini-4-neon-high',
+      rotation: {
+        strategy: 'least-traffic',
+        tokensByAccount: { 'acp-1': 5000, 'acp-2': 1000, 'acp-3': 1000 },
+        lastUsedByAccount: { 'acp-2': 2000, 'acp-3': 1000 }
+      }
+    });
+    expect(lt1.accountKey).toBe('acp-3');
+
+    // 4. round-robin + requestsPerTurn = 2: giữ nguyên acp-1 đủ 2 lượt rồi mới xoay sang acp-2
+    const rrPool = makePool();
+    const rrSeq: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const rr = await rrPool.executeCompletionWithFailover({
+        accounts: accounts.slice(0, 2),
+        promptBlocks: [{ type: 'text', text: `rr-${i}` }],
+        modelId: 'gemini-4-neon-high',
+        rotation: { strategy: 'round-robin', requestsPerTurn: 2, tokensPerTurn: 50000 }
+      });
+      rrSeq.push(rr.accountKey);
+    }
+    expect(rrSeq).toEqual(['acp-1', 'acp-1', 'acp-2', 'acp-2']);
+  });
 });

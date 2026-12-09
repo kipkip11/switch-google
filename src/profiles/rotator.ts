@@ -531,6 +531,16 @@ export class AccountRotator {
     });
   }
 
+  public getAccountLastUsedMap(): Record<string, number> {
+    const map: Record<string, number> = {};
+    for (const [key, stat] of this.stats.entries()) {
+      if (stat.lastUsedAt) {
+        map[key] = stat.lastUsedAt;
+      }
+    }
+    return map;
+  }
+
   public async getAvailableAccounts(options?: { allowedTypes?: ProfileType[] }): Promise<string[]> {
     const allowedTypes = options?.allowedTypes;
     const profiles = this.manager

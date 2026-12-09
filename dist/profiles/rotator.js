@@ -461,6 +461,15 @@ class AccountRotator {
             return true;
         });
     }
+    getAccountLastUsedMap() {
+        const map = {};
+        for (const [key, stat] of this.stats.entries()) {
+            if (stat.lastUsedAt) {
+                map[key] = stat.lastUsedAt;
+            }
+        }
+        return map;
+    }
     async getAvailableAccounts(options) {
         const allowedTypes = options?.allowedTypes;
         const profiles = this.manager
