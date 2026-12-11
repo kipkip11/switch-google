@@ -2537,76 +2537,100 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   const mitm = MitmServer.getInstance(manager, rotator);
   DnsManager.registerExitRollback();
 
-  app.get('/api/mitm/status', (req: Request, res: Response) => {
+  app.get('/api/mitm/status', async (req: Request, res: Response) => {
     try {
       // MAC-21: Read-Only 100% — TUYỆT ĐỐI KHÔNG tiêm CA/settings/Keychain tại đây
       const status = mitm.getStatus();
       const dnsEnabled = DnsManager.isEnabled();
+      const ipv6DnsEnabled = DnsManager.isIpv6Enabled();
       const hostsRedirectActive = DnsManager.hasAnyRedirect();
       const antigravityInjected = CertManager.isAntigravitySettingsInjected();
       const systemCertPemInjected = CertManager.isSystemSslCertPemInjected();
       const keychainInjected = manager.isAntigravityKeychainInjected();
+      const portForwardActive = await mitm.checkPortForwardReachable();
+      const ipv6PortForwardActive = await mitm.checkIpv6PortForwardReachable();
       const staleRedirectDetected =
         !status.running &&
         (hostsRedirectActive || antigravityInjected || systemCertPemInjected || keychainInjected);
 
-      const restoreCmdParts: string[] = [];
-      if (hostsRedirectActive) restoreCmdParts.push(DnsManager.getDisableCommand());
-      if (systemCertPemInjected) {
-        const rmPemCmd = CertManager.getRemoveSystemSslCertPemCommand();
-        if (rmPemCmd) restoreCmdParts.push(rmPemCmd);
-      }
-      const restoreCommand = restoreCmdParts.join(' && ') || DnsManager.getDisableCommand();
-
       const certSyncInfo = CertManager.checkKeychainSyncStatus();
       const targetMitmPort = (status.port && status.port !== 443) ? status.port : 8443;
       const isWin = process.platform === 'win32';
-      const winCaPath = `${CertManager.getMitmDir()}\\rootCA.crt`;
-      const winInnerScript = [
-        DnsManager.getWindowsEnableScript(),
-        `certutil -addstore -f "ROOT" "${winCaPath}"`,
-        `if ($LASTEXITCODE -ne 0) { certutil -user -addstore -f "ROOT" "${winCaPath}" }`,
-        targetMitmPort !== 443
-          ? `netsh interface portproxy delete v4tov4 listenport=443 listenaddress=127.0.0.1`
-          : '',
-        targetMitmPort !== 443
-          ? `netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport=${targetMitmPort} connectaddress=127.0.0.1`
-          : '',
-        `Resolve-DnsName daily-cloudcode-pa.googleapis.com -Type A`,
-        `Write-Host "Hoan tat kich hoat Direct Link cho Windows! Hay khoi dong lai Antigravity IDE." -ForegroundColor Green`
-      ].filter(Boolean).join('\r\n');
-      const winEncodedCmd = isWin ? Buffer.from(winInnerScript, 'utf16le').toString('base64') : '';
+
+      const trustCommand = CertManager.getTrustCommand();
+      const enableDnsCommand = DnsManager.getEnableCommand();
+      const disableDnsCommand = DnsManager.getDisableCommand();
+      const portForwardCommand = PortForwardManager.getEnableCommand(443, targetMitmPort);
+      const disablePortForwardCommand = PortForwardManager.getDisableCommand(443, targetMitmPort);
+
       const winOneClickAdminCmd = isWin
-        ? `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${winEncodedCmd}'"`
+        ? MitmServer.buildOneClickEnableCommand('win32', targetMitmPort, { certSynced: certSyncInfo.synced })
         : '';
+      const unixOneClickAdminCmd = !isWin
+        ? MitmServer.buildOneClickEnableCommand(process.platform, targetMitmPort, { certSynced: certSyncInfo.synced })
+        : '';
+
+      const winRestoreAdminCmd = isWin
+        ? MitmServer.buildOneClickRestoreCommand('win32', targetMitmPort, { removeRootCA: false })
+        : '';
+      const winFactoryRestoreAdminCmd = isWin
+        ? MitmServer.buildOneClickRestoreCommand('win32', targetMitmPort, { removeRootCA: true })
+        : '';
+      const unixRestoreAdminCmd = !isWin
+        ? MitmServer.buildOneClickRestoreCommand(process.platform, targetMitmPort, { removeRootCA: false })
+        : '';
+      const unixFactoryRestoreAdminCmd = !isWin
+        ? MitmServer.buildOneClickRestoreCommand(process.platform, targetMitmPort, { removeRootCA: true })
+        : '';
+
+      const restoreCommand = isWin ? winRestoreAdminCmd : unixRestoreAdminCmd;
+      const factoryRestoreCommand = isWin ? winFactoryRestoreAdminCmd : unixFactoryRestoreAdminCmd;
+
+      const directLinkReady = Boolean(
+        status.running &&
+        certSyncInfo.synced &&
+        dnsEnabled &&
+        portForwardActive
+      );
 
       res.json({
         running: status.running,
         port: status.port,
+        ipv6Listening: status.ipv6Listening,
         isFallback: status.isFallback,
         needsPortForward: status.port !== 443,
+        portForwardActive,
+        ipv6PortForwardActive,
+        directLinkReady,
         certTrusted: status.certTrusted,
         certSynced: certSyncInfo.synced,
         certMismatch: !certSyncInfo.synced,
         diskFingerprint: certSyncInfo.diskFingerprint,
         keychainFingerprint: certSyncInfo.keychainFingerprint,
         dnsEnabled,
+        ipv6DnsEnabled,
         hostsRedirectActive,
         antigravityInjected,
         systemCertPemInjected,
         keychainInjected,
         staleRedirectDetected,
         restoreCommand,
+        factoryRestoreCommand,
         directLinkModel: status.directLinkModel,
         effectiveModel: status.effectiveModel,
         allowedModels: ALLOWED_DIRECT_LINK_MODELS,
         platform: process.platform,
         winOneClickAdminCmd,
-        trustCommand: CertManager.getTrustCommand(),
-        enableDnsCommand: DnsManager.getEnableCommand(),
-        disableDnsCommand: DnsManager.getDisableCommand(),
-        portForwardCommand: PortForwardManager.getEnableCommand(443, targetMitmPort),
-        disablePortForwardCommand: PortForwardManager.getDisableCommand(443, targetMitmPort)
+        unixOneClickAdminCmd,
+        winRestoreAdminCmd,
+        winFactoryRestoreAdminCmd,
+        unixRestoreAdminCmd,
+        unixFactoryRestoreAdminCmd,
+        trustCommand,
+        enableDnsCommand,
+        disableDnsCommand,
+        portForwardCommand,
+        disablePortForwardCommand
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -2659,27 +2683,55 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
 
   app.post('/api/mitm/restore', async (req: Request, res: Response) => {
     try {
+      const resetModel = req.body?.resetModel !== false;
+      const removeRootCA = req.body?.removeRootCA === true;
+
       if (mitm.getStatus().running) {
         await mitm.stop();
       }
-      const restoreReport = mitm.restoreNativeAntigravityState();
+      const restoreReport = mitm.restoreNativeAntigravityState({
+        resetModel,
+        removeRootCA
+      });
       const hostsRedirectActive = DnsManager.hasAnyRedirect();
       const antigravityInjected = CertManager.isAntigravitySettingsInjected();
       const systemCertPemInjected = CertManager.isSystemSslCertPemInjected();
       const keychainInjected = manager.isAntigravityKeychainInjected();
+      const certStillSynced = CertManager.checkKeychainSyncStatus().synced;
       const staleRedirectDetected =
         hostsRedirectActive || antigravityInjected || systemCertPemInjected || keychainInjected;
 
+      const targetMitmPort = mitm.getActivePort() && mitm.getActivePort() !== 443 ? mitm.getActivePort() : 8443;
+      const isWin = process.platform === 'win32';
+      const oneClickRestoreCommand = MitmServer.buildOneClickRestoreCommand(process.platform, targetMitmPort, {
+        removeRootCA
+      });
+      const needsAdminCommand = Boolean(
+        restoreReport.needsSudo ||
+        hostsRedirectActive ||
+        systemCertPemInjected ||
+        (removeRootCA && certStillSynced)
+      );
+
       res.json({
-        success: restoreReport.fullyRestored && !staleRedirectDetected,
-        fullyRestored: restoreReport.fullyRestored && !staleRedirectDetected,
-        needsSudo: restoreReport.needsSudo,
-        restoreCommand: restoreReport.restoreCommand,
+        success: restoreReport.fullyRestored && !staleRedirectDetected && !(removeRootCA && certStillSynced),
+        fullyRestored: restoreReport.fullyRestored && !staleRedirectDetected && !(removeRootCA && certStillSynced),
+        needsSudo: needsAdminCommand,
+        platform: process.platform,
+        directLinkModel: mitm.getDirectLinkModel(),
+        effectiveModel: mitm.getEffectiveDirectLinkModel(),
+        restoreCommand: oneClickRestoreCommand,
+        fullRestoreCommand: restoreReport.fullRestoreCommand,
+        winRestoreAdminCmd: isWin ? oneClickRestoreCommand : '',
+        unixRestoreAdminCmd: !isWin ? oneClickRestoreCommand : '',
         details: {
           dns: restoreReport.dns,
           settings: restoreReport.settings,
           systemCertPem: restoreReport.systemCertPem,
-          keychain: restoreReport.keychain
+          keychain: restoreReport.keychain,
+          modelReset: restoreReport.modelReset,
+          rootCaAttempted: restoreReport.rootCaAttempted,
+          certStillSynced
         },
         hostsRedirectActive,
         antigravityInjected,
@@ -2687,11 +2739,13 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         keychainInjected,
         staleRedirectDetected,
         message:
-          restoreReport.fullyRestored && !staleRedirectDetected
-            ? 'Đã khôi phục Antigravity IDE về trạng thái nguyên bản 100%!'
-            : restoreReport.needsSudo
-              ? 'Đã gỡ cấu hình user-level. Cần chạy lệnh sudo để gỡ phần tử hệ thống (/etc/hosts hoặc /etc/ssl/cert.pem).'
-              : 'Khôi phục một phần — vui lòng kiểm tra chi tiết hoặc chạy lệnh khôi phục.'
+          restoreReport.fullyRestored && !staleRedirectDetected && !(removeRootCA && certStillSynced)
+            ? 'Đã khôi phục Antigravity IDE & cấu hình Direct Link về ban đầu 100%!'
+            : needsAdminCommand
+              ? isWin
+                ? 'Đã khôi phục phần user (Model, settings.json, Credential). Hãy chạy lệnh Windows 1-Click Khôi phục (Run as Admin) để gỡ sạch Hosts, Portproxy & Root CA.'
+                : 'Đã khôi phục phần user (Model, settings.json, Keychain). Hãy chạy lệnh sudo 1-Click Khôi phục để gỡ sạch /etc/hosts, pfctl & chứng chỉ hệ thống.'
+              : 'Khôi phục một phần — vui lòng kiểm tra chi tiết hoặc chạy lệnh khôi phục 1-Click.'
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });

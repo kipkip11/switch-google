@@ -439,8 +439,11 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
           settings: { restored: true, restoredPaths: [], errors: [] },
           systemCertPem: { removed: true, hadBlock: false, remainingCerts: 100, needsSudo: false, command: '' },
           keychain: { restored: true, hadBackup: false, action: 'noop' },
+          modelReset: false,
+          rootCaAttempted: false,
           needsSudo: false,
           restoreCommand: '',
+          fullRestoreCommand: '',
           fullyRestored: true
         });
         await mitm.stop();
@@ -470,6 +473,97 @@ describe('MitmServer & Direct Link Model Speed Engine', () => {
       expect(js).toContain('restoreNativeAntigravity');
       expect(css).toContain('.mitm-banner--stale');
       expect(css).toContain('.mitm-stale-pill');
+    });
+
+    it('Dual-stack IPv6 + agy:: Combo Normalization + Integration cURL Auth & Sidebar Class Guards', async () => {
+      const { DnsManager } = await import('../src/mitm/dnsManager');
+
+      // 1. DnsManager phải sinh cả 127.0.0.1 và ::1 và dùng printf an toàn cho bash/zsh
+      const macHostsCmd = DnsManager.getEnableCommand('darwin');
+      expect(macHostsCmd).toContain('printf');
+      expect(macHostsCmd).toContain('127.0.0.1 daily-cloudcode-pa.googleapis.com');
+      expect(macHostsCmd).toContain('::1 daily-cloudcode-pa.googleapis.com');
+      expect(macHostsCmd).toContain('::1 cloudcode-pa.googleapis.com');
+      expect(macHostsCmd).toContain('dscacheutil -flushcache');
+
+      const ipv6Content = [
+        '127.0.0.1 daily-cloudcode-pa.googleapis.com',
+        '::1 daily-cloudcode-pa.googleapis.com',
+        '127.0.0.1 cloudcode-pa.googleapis.com',
+        '::1 cloudcode-pa.googleapis.com'
+      ].join('\n');
+      expect(DnsManager.hasValidHostEntries(ipv6Content)).toBe(true);
+      expect(DnsManager.hasIpv6HostEntries(ipv6Content)).toBe(true);
+      expect(DnsManager.hasIpv6HostEntries('127.0.0.1 daily-cloudcode-pa.googleapis.com\n127.0.0.1 cloudcode-pa.googleapis.com')).toBe(false);
+
+      // 2. Direct Link chuẩn hóa tiền tố agy:: trong Model Combo thay vì loại bỏ
+      const agyCombo = profileManager.createCombo('AI ACP', 'fallback', [
+        'agy::gemini-4-neon-high',
+        'agy::gemini-3-flash'
+      ]);
+      mitm.setDirectLinkModel(`combo:${agyCombo.id}`);
+      const resolved = mitm.resolveGenerationModelCandidates({
+        model: 'gemini-3.5-flash-lite',
+        contents: [{ role: 'user', parts: [{ text: 'hello' }] }]
+      });
+      expect(resolved.modelCandidates[0]).toBe('gemini-4-neon-high');
+      expect(resolved.modelCandidates).toContain('gemini-3-flash');
+
+      // 3. Integration UI: cURL có Authorization Bearer, có checklist Direct Link, có nút 1-click Unix và không còn class rail-label sai
+      const html = fs.readFileSync(path.join(process.cwd(), 'public', 'index.html'), 'utf8');
+      const js = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'management-view.js'), 'utf8');
+      expect(html).toContain('Authorization: Bearer sk-switch-local');
+      expect(html).toContain('id="mitm-readiness-checklist"');
+      expect(html).toContain('id="unix-oneclick-row"');
+      expect(html).toContain('id="btn-restore-mitm"');
+      expect(html).toContain('id="mitm-restore-oneclick-row"');
+      expect(html).toContain('id="mitm-restore-remove-ca"');
+      expect(html).toContain('id="integ-os-win"');
+      expect(html).toContain('testIntegrationGateway()');
+      expect(html).not.toContain('class="rail-label"');
+      expect(js).toContain('$env:OPENAI_BASE_URL=');
+      expect(js).toContain('curl.exe');
+      expect(js).toContain('confirmRestoreDirectLinkFactory');
+    });
+
+    it('Windows & macOS 1-Click Activate/Restore commands và resetModel về ide-default', async () => {
+      // 1. Windows 1-Click Enable (1 lần UAC, iphlpsvc, IPv4+IPv6 hosts + portproxy)
+      const winEnable = MitmServer.buildOneClickEnableCommand('win32', 8443);
+      expect(winEnable).toContain('-Verb RunAs');
+      expect(winEnable).toContain('-EncodedCommand');
+      const enableB64Match = winEnable.match(/'-EncodedCommand','([^']+)'/);
+      expect(enableB64Match).not.toBeNull();
+      const decodedEnable = Buffer.from(enableB64Match![1], 'base64').toString('utf16le');
+      expect(decodedEnable).toContain('Start-Service iphlpsvc');
+      expect(decodedEnable).toContain('127.0.0.1 daily-cloudcode-pa.googleapis.com');
+      expect(decodedEnable).toContain('::1 daily-cloudcode-pa.googleapis.com');
+      expect(decodedEnable).toContain('portproxy add v4tov4');
+      expect(decodedEnable).toContain('portproxy add v6tov6');
+
+      // 2. Windows 1-Click Restore (1 lần UAC, gỡ cả hosts IPv4+IPv6, portproxy v4/v6, flushdns và Root CA)
+      const winRestore = MitmServer.buildOneClickRestoreCommand('win32', 8443, { removeRootCA: true });
+      expect(winRestore).toContain('-Verb RunAs');
+      const restoreB64Match = winRestore.match(/'-EncodedCommand','([^']+)'/);
+      expect(restoreB64Match).not.toBeNull();
+      const decodedRestore = Buffer.from(restoreB64Match![1], 'base64').toString('utf16le');
+      expect(decodedRestore).toContain('ipconfig /flushdns');
+      expect(decodedRestore).toContain('portproxy delete v4tov4');
+      expect(decodedRestore).toContain('portproxy delete v6tov6');
+      expect(decodedRestore).toContain('certutil -delstore "ROOT" "Switch Google Root CA"');
+      expect(decodedRestore).toContain('certutil -user -delstore "ROOT" "Switch Google Root CA"');
+
+      // 3. macOS 1-Click Restore (gỡ hosts + pfctl + Root CA + flush DNS)
+      const macRestore = MitmServer.buildOneClickRestoreCommand('darwin', 8443, { removeRootCA: true });
+      expect(macRestore).toContain('pfctl -a com.apple/switchgoogle -F all');
+      expect(macRestore).toContain('dscacheutil -flushcache');
+      expect(macRestore).toContain('delete-certificate -c "Switch Google Root CA"');
+
+      // 4. restoreNativeAntigravityState({ resetModel: true }) đặt lại direct_link_model về ide-default
+      mitm.setDirectLinkModel('gemini-4-neon-high');
+      expect(mitm.getDirectLinkModel()).toBe('gemini-4-neon-high');
+      const restoreRes = mitm.restoreNativeAntigravityState({ resetModel: true, removeRootCA: false, platform: 'linux' });
+      expect(restoreRes.modelReset).toBe(true);
+      expect(mitm.getDirectLinkModel()).toBe('ide-default');
     });
   });
 });

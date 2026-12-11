@@ -27,6 +27,26 @@ export class DnsManager {
     });
   }
 
+  public static hasIpv6HostEntries(content: string): boolean {
+    if (!content) return false;
+    return TARGET_DOMAINS.every((domain) => {
+      const escaped = domain.replace(/\./g, '\\.');
+      const regex = new RegExp(`^\\s*::1\\s+${escaped}(?:\\s|#|$)`, 'm');
+      return regex.test(content);
+    });
+  }
+
+  public static isIpv6Enabled(hostsFileOverride?: string): boolean {
+    try {
+      const targetFile = this.getHostsFilePath(hostsFileOverride);
+      if (!fs.existsSync(targetFile)) return false;
+      const content = fs.readFileSync(targetFile, 'utf8');
+      return this.hasIpv6HostEntries(content);
+    } catch {
+      return false;
+    }
+  }
+
   public static hasAnyRedirectInContent(content: string): boolean {
     if (!content) return false;
     if (content.includes(START_MARKER) || content.includes(END_MARKER)) {
@@ -122,7 +142,7 @@ export class DnsManager {
   public static getWindowsEnableScript(hostsFile = 'C:\\Windows\\System32\\drivers\\etc\\hosts'): string {
     const entries = [
       START_MARKER,
-      ...TARGET_DOMAINS.map((d) => `127.0.0.1 ${d}`),
+      ...TARGET_DOMAINS.flatMap((d) => [`127.0.0.1 ${d}`, `::1 ${d}`]),
       END_MARKER
     ].map((line) => `'${line}'`).join(', ');
     return `$h = '${hostsFile}'; $c = Get-Content -Path $h -Raw -ErrorAction SilentlyContinue; if ($null -eq $c) { $c = '' }; $c = [regex]::Replace($c, '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', '').TrimEnd(); $b = @(${entries}) -join [Environment]::NewLine; Set-Content -Path $h -Value ($c + [Environment]::NewLine + $b + [Environment]::NewLine) -Encoding ASCII; ipconfig /flushdns`;
@@ -137,19 +157,35 @@ export class DnsManager {
 
     const lines = [
       START_MARKER,
-      ...TARGET_DOMAINS.map((d) => `127.0.0.1 ${d}`),
+      ...TARGET_DOMAINS.flatMap((d) => [`127.0.0.1 ${d}`, `::1 ${d}`]),
       END_MARKER
     ].join('\\n');
-    return `echo "${lines}" | sudo tee -a ${HOSTS_FILE} > /dev/null`;
+    const cleanCmd =
+      platform === 'darwin'
+        ? `sudo sed -i '' '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || true`
+        : `sudo sed -i '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || true`;
+    const appendCmd = `printf '\\n${lines}\\n' | sudo tee -a ${HOSTS_FILE} > /dev/null`;
+    if (platform === 'darwin') {
+      return `(${cleanCmd}) && ${appendCmd} && (dscacheutil -flushcache 2>/dev/null || true) && (sudo killall -HUP mDNSResponder 2>/dev/null || true)`;
+    }
+    return `(${cleanCmd}) && ${appendCmd}`;
+  }
+
+  public static getWindowsDisableScript(hostsFile = 'C:\\Windows\\System32\\drivers\\etc\\hosts'): string {
+    const domainPattern = TARGET_DOMAINS.map((d) => d.replace(/\./g, '\\.')).join('|');
+    return `$h = '${hostsFile}'; $c = Get-Content -Path $h -Raw -ErrorAction SilentlyContinue; if ($c) { $c = [regex]::Replace($c, '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', ''); $c = [regex]::Replace($c, '(?m)^\\s*(?:127\\.0\\.0\\.1|::1)\\s+(?:${domainPattern})(?:\\s.*)?\\r?\\n?', ''); $c = [regex]::Replace($c, '(\\r?\\n){3,}', [Environment]::NewLine + [Environment]::NewLine); Set-Content -Path $h -Value $c -Encoding ASCII }; ipconfig /flushdns`;
   }
 
   public static getDisableCommand(platformOverride?: string): string {
     const platform = platformOverride || process.platform;
     if (platform === 'win32') {
       const winHosts = process.platform === 'win32' ? HOSTS_FILE : 'C:\\Windows\\System32\\drivers\\etc\\hosts';
-      return `powershell -NoProfile -Command "$h = '${winHosts}'; $c = Get-Content -Path $h -Raw -ErrorAction SilentlyContinue; if ($c) { $c = [regex]::Replace($c, '(?s)${START_MARKER}.*?${END_MARKER}\\r?\\n?', ''); Set-Content -Path $h -Value $c -Encoding ASCII }; ipconfig /flushdns"`;
+      return `powershell -NoProfile -Command "${this.getWindowsDisableScript(winHosts)}"`;
     }
-    return `sudo sed -i '' '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || sudo sed -i '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE}`;
+    if (platform === 'darwin') {
+      return `(sudo sed -i '' '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || true) && (sudo sed -i '' -E '/^[[:space:]]*(127\\.0\\.0\\.1|::1)[[:space:]]+(daily-)?cloudcode-pa\\.googleapis\\.com([[:space:]]|#|$)/d' ${HOSTS_FILE} 2>/dev/null || true) && (dscacheutil -flushcache 2>/dev/null || true) && (sudo killall -HUP mDNSResponder 2>/dev/null || true)`;
+    }
+    return `(sudo sed -i '/${START_MARKER}/,/${END_MARKER}/d' ${HOSTS_FILE} 2>/dev/null || true) && (sudo sed -i -E '/^[[:space:]]*(127\\.0\\.0\\.1|::1)[[:space:]]+(daily-)?cloudcode-pa\\.googleapis\\.com([[:space:]]|#|$)/d' ${HOSTS_FILE} 2>/dev/null || true)`;
   }
 
   public static registerExitRollback(): void {

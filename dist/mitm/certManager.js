@@ -769,5 +769,46 @@ class CertManager {
         // Windows: Tương thích 100% PowerShell 5.1 (không dùng toán tử ||); ưu tiên Machine Root Store khi chạy Admin
         return `certutil -addstore -f "ROOT" "${this.caCertPath}"; if ($LASTEXITCODE -ne 0) { certutil -user -addstore -f "ROOT" "${this.caCertPath}" }`;
     }
+    /**
+     * Sinh lệnh gỡ sạch chứng chỉ Switch Google Root CA khỏi Trust Store hệ thống & user
+     * phục vụ tính năng "Khôi phục lại ban đầu" đa nền tảng (macOS / Windows / Linux).
+     */
+    static getRemoveRootCACommand(platformOverride) {
+        const platform = platformOverride || process.platform;
+        if (platform === 'darwin') {
+            const loginKeychain = `${process.env.HOME || ''}/Library/Keychains/login.keychain-db`;
+            return `(security delete-certificate -c "Switch Google Root CA" "${loginKeychain}" 2>/dev/null || true) && (sudo security delete-certificate -c "Switch Google Root CA" /Library/Keychains/System.keychain 2>/dev/null || true) && (${this.getRemoveSystemSslCertPemCommand('darwin')} 2>/dev/null || true)`;
+        }
+        if (platform === 'linux') {
+            return `(sudo rm -f /usr/local/share/ca-certificates/switch-google.crt 2>/dev/null || true) && (sudo update-ca-certificates 2>/dev/null || true) && (${this.getRemoveSystemSslCertPemCommand('linux')} 2>/dev/null || true)`;
+        }
+        // Windows PowerShell 5.1 compatible
+        return `certutil -delstore "ROOT" "Switch Google Root CA"; certutil -user -delstore "ROOT" "Switch Google Root CA"`;
+    }
+    /**
+     * Thử gỡ chứng chỉ Switch Google Root CA ở mức user (không yêu cầu quyền Admin/sudo).
+     * Trả về true nếu không còn lỗi ở mức user; phần System/Machine store vẫn cần lệnh Admin/sudo nếu đã cài vào đó.
+     */
+    static removeUserRootCA(platformOverride) {
+        const platform = platformOverride || process.platform;
+        try {
+            const { execSync } = require('child_process');
+            if (platform === 'darwin') {
+                const loginKeychain = `${process.env.HOME || ''}/Library/Keychains/login.keychain-db`;
+                execSync(`security delete-certificate -c "Switch Google Root CA" "${loginKeychain}" 2>/dev/null || true`, {
+                    stdio: 'ignore'
+                });
+                return { attempted: true, removedUserCert: true };
+            }
+            if (platform === 'win32') {
+                execSync(`certutil -user -delstore "ROOT" "Switch Google Root CA"`, { stdio: 'ignore' });
+                return { attempted: true, removedUserCert: true };
+            }
+        }
+        catch {
+            return { attempted: true, removedUserCert: false };
+        }
+        return { attempted: false, removedUserCert: false };
+    }
 }
 exports.CertManager = CertManager;

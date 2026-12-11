@@ -34,13 +34,16 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MitmServer = exports.ALLOWED_DIRECT_LINK_MODELS = exports.MANAGEMENT_ENDPOINTS = void 0;
+exports.normalizeCloudCodeModelName = normalizeCloudCodeModelName;
 exports.isCloudCodeNativeModel = isCloudCodeNativeModel;
 exports.formatGoogleRpcError = formatGoogleRpcError;
 const https = __importStar(require("https"));
+const net = __importStar(require("net"));
 const tls = __importStar(require("tls"));
 const dns = __importStar(require("dns"));
 const certManager_1 = require("./certManager");
 const dnsManager_1 = require("./dnsManager");
+const portForwardManager_1 = require("./portForwardManager");
 const modelFallback_1 = require("../services/modelFallback");
 const smartRouter_1 = require("../services/smartRouter");
 const tracker_1 = require("../usage/tracker");
@@ -67,6 +70,15 @@ exports.ALLOWED_DIRECT_LINK_MODELS = [
     'claude-3-7-sonnet',
     'claude-3-5-sonnet'
 ];
+function normalizeCloudCodeModelName(model) {
+    if (!model || typeof model !== 'string')
+        return '';
+    const trimmed = model.trim();
+    if (/^agy::/i.test(trimmed)) {
+        return trimmed.replace(/^agy::/i, '').trim();
+    }
+    return trimmed;
+}
 /**
  * Kiểm tra xem model có phải là model native hợp lệ trên Google CloudCode (cloudcode-pa.googleapis.com) hay không.
  * Lọc bỏ 100% các model bên thứ 3 (OpenRouter, Baidu Ernie, DeepSeek, OpenAI GPT, Qwen, Llama, Mistral...).
@@ -74,7 +86,7 @@ exports.ALLOWED_DIRECT_LINK_MODELS = [
 function isCloudCodeNativeModel(model) {
     if (!model || typeof model !== 'string')
         return false;
-    const m = model.trim().toLowerCase();
+    const m = normalizeCloudCodeModelName(model).toLowerCase();
     if (!m)
         return false;
     if (m.includes('/') ||
@@ -127,6 +139,8 @@ class MitmServer {
     rotator;
     static instance = null;
     server = null;
+    serverV6 = null;
+    ipv6Listening = false;
     isRunning = false;
     port = 443;
     certCache = new Map();
@@ -181,11 +195,118 @@ class MitmServer {
         return {
             running: this.isRunning,
             port: this.port,
+            ipv6Listening: this.ipv6Listening,
             certTrusted: certManager_1.CertManager.isCertTrusted(),
             isFallback: this.port !== 443,
             directLinkModel: this.getDirectLinkModel(),
             effectiveModel: this.getEffectiveDirectLinkModel()
         };
+    }
+    probeTcpPort(host, port, timeoutMs = 250) {
+        return new Promise((resolve) => {
+            let settled = false;
+            const done = (ok) => {
+                if (settled)
+                    return;
+                settled = true;
+                try {
+                    socket.destroy();
+                }
+                catch (_) { }
+                resolve(ok);
+            };
+            const socket = net.connect({ host, port });
+            socket.setTimeout(timeoutMs);
+            socket.once('connect', () => done(true));
+            socket.once('timeout', () => done(false));
+            socket.once('error', () => done(false));
+        });
+    }
+    /**
+     * Kiểm tra thực tế không cần sudo xem lưu lượng tới cổng 443 trên loopback (IPv4)
+     * đã được chuyển tiếp tới MITM Server (hoặc MITM đang chạy thẳng trên 443) hay chưa.
+     */
+    checkPortForwardReachable(timeoutMs = 250) {
+        if (!this.isRunning)
+            return Promise.resolve(false);
+        if (this.port === 443)
+            return Promise.resolve(true);
+        return this.probeTcpPort('127.0.0.1', 443, timeoutMs);
+    }
+    /**
+     * Kiểm tra thực tế không cần sudo xem lưu lượng tới cổng 443 trên loopback IPv6 (::1)
+     * đã được chuyển tiếp tới MITM Server hay chưa.
+     */
+    checkIpv6PortForwardReachable(timeoutMs = 250) {
+        if (!this.isRunning || !this.ipv6Listening)
+            return Promise.resolve(false);
+        if (this.port === 443)
+            return Promise.resolve(true);
+        return this.probeTcpPort('::1', 443, timeoutMs);
+    }
+    static buildOneClickEnableCommand(platform = process.platform, targetMitmPort = 8443, options) {
+        if (platform === 'win32') {
+            const winCaPath = `${certManager_1.CertManager.getMitmDir()}\\rootCA.crt`;
+            const winInnerScript = [
+                dnsManager_1.DnsManager.getWindowsEnableScript(),
+                `certutil -addstore -f "ROOT" "${winCaPath}"`,
+                `if ($LASTEXITCODE -ne 0) { certutil -user -addstore -f "ROOT" "${winCaPath}" }`,
+                targetMitmPort !== 443 ? `Start-Service iphlpsvc -ErrorAction SilentlyContinue` : '',
+                targetMitmPort !== 443
+                    ? `netsh interface portproxy delete v4tov4 listenport=443 listenaddress=127.0.0.1; netsh interface portproxy delete v6tov6 listenport=443 listenaddress=::1`
+                    : '',
+                targetMitmPort !== 443
+                    ? `netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport=${targetMitmPort} connectaddress=127.0.0.1; netsh interface portproxy add v6tov6 listenport=443 listenaddress=::1 connectport=${targetMitmPort} connectaddress=::1`
+                    : '',
+                `Resolve-DnsName daily-cloudcode-pa.googleapis.com -Type A -ErrorAction SilentlyContinue`,
+                `Resolve-DnsName daily-cloudcode-pa.googleapis.com -Type AAAA -ErrorAction SilentlyContinue`,
+                `Write-Host "Hoan tat kich hoat Direct Link (IPv4+IPv6) cho Windows! Hay khoi dong lai Antigravity IDE." -ForegroundColor Green`
+            ]
+                .filter(Boolean)
+                .join('\r\n');
+            const winEncodedCmd = Buffer.from(winInnerScript, 'utf16le').toString('base64');
+            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${winEncodedCmd}'"`;
+        }
+        const parts = [];
+        if (!options?.certSynced) {
+            parts.push(`(${certManager_1.CertManager.getTrustCommand(platform)})`);
+        }
+        parts.push(`(${dnsManager_1.DnsManager.getEnableCommand(platform)})`);
+        if (targetMitmPort !== 443) {
+            parts.push(`(${portForwardManager_1.PortForwardManager.getEnableCommand(443, targetMitmPort, platform)})`);
+        }
+        parts.push('echo "✓ Hoan tat kich hoat Direct Link (IPv4+IPv6)! Hay khoi dong lai Antigravity IDE."');
+        return parts.join(' && ');
+    }
+    static buildOneClickRestoreCommand(platform = process.platform, targetMitmPort = 8443, options) {
+        const removeRootCA = options?.removeRootCA === true;
+        if (platform === 'win32') {
+            const winInnerScript = [
+                dnsManager_1.DnsManager.getWindowsDisableScript(),
+                portForwardManager_1.PortForwardManager.getWindowsDisableScript(443),
+                removeRootCA ? certManager_1.CertManager.getRemoveRootCACommand('win32') : '',
+                `Write-Host "Hoan tat khoi phuc Windows ve trang thai nguyen ban 100%! Hay khoi dong lai Antigravity IDE." -ForegroundColor Green`
+            ]
+                .filter(Boolean)
+                .join('\r\n');
+            const winEncodedCmd = Buffer.from(winInnerScript, 'utf16le').toString('base64');
+            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${winEncodedCmd}'"`;
+        }
+        const parts = [
+            `(${dnsManager_1.DnsManager.getDisableCommand(platform)})`,
+            `(${portForwardManager_1.PortForwardManager.getDisableCommand(443, targetMitmPort, platform)} 2>/dev/null || true)`
+        ];
+        if (removeRootCA) {
+            parts.push(`(${certManager_1.CertManager.getRemoveRootCACommand(platform)})`);
+        }
+        else {
+            const rmPem = certManager_1.CertManager.getRemoveSystemSslCertPemCommand(platform);
+            if (rmPem) {
+                parts.push(`(${rmPem} 2>/dev/null || true)`);
+            }
+        }
+        parts.push('echo "✓ Hoan tat khoi phuc he thong ve trang thai ban dau 100%! Hay khoi dong lai Antigravity IDE."');
+        return parts.join(' && ');
     }
     getActivePort() {
         return this.port;
@@ -245,6 +366,32 @@ class MitmServer {
             });
         };
         await tryListen(this.port);
+        // Mở thêm listener IPv6 trên ::1 cùng cổng để đón lưu lượng dual-stack (Antigravity / Go ưu tiên IPv6)
+        await new Promise((resolve) => {
+            try {
+                const v6Server = https.createServer(options, (req, res) => {
+                    this.handleFastPipe(req, res);
+                });
+                v6Server.once('error', (err) => {
+                    this.ipv6Listening = false;
+                    this.serverV6 = null;
+                    console.warn(`[MitmServer] Không thể lắng nghe IPv6 [::1]:${this.port} (${err?.code || err?.message}). Tiếp tục chạy IPv4.`);
+                    resolve();
+                });
+                v6Server.once('listening', () => {
+                    this.serverV6 = v6Server;
+                    this.ipv6Listening = true;
+                    console.log(`[MitmServer] Fast-Pipe MITM Server (IPv6) đang lắng nghe tại [::1]:${this.port}`);
+                    resolve();
+                });
+                v6Server.listen({ host: '::1', port: this.port, ipv6Only: true });
+            }
+            catch {
+                this.ipv6Listening = false;
+                this.serverV6 = null;
+                resolve();
+            }
+        });
         // MAC-22: Chỉ tiêm cấu hình IDE / cert.pem / Keychain SAU KHI tryListen() thành công
         try {
             certManager_1.CertManager.injectAntigravityIdeSettings();
@@ -253,17 +400,50 @@ class MitmServer {
         }
         catch (_) { }
     }
-    restoreNativeAntigravityState() {
-        const dns = dnsManager_1.DnsManager.disable();
+    restoreNativeAntigravityState(options) {
+        const platform = options?.platform || process.platform;
+        const dns = dnsManager_1.DnsManager.disable({ platform });
         const settings = certManager_1.CertManager.removeAntigravityIdeSettings();
-        const systemCertPem = certManager_1.CertManager.removeSystemSslCertPem();
-        const keychain = this.profileManager.restoreAntigravityKeychain();
+        const systemCertPem = certManager_1.CertManager.removeSystemSslCertPem({ platform });
+        const keychain = this.profileManager.restoreAntigravityKeychain(platform);
+        let modelReset = false;
+        if (options?.resetModel) {
+            try {
+                this.setDirectLinkModel('ide-default');
+                modelReset = true;
+            }
+            catch (_) { }
+        }
+        let rootCaAttempted = false;
+        if (options?.removeRootCA) {
+            try {
+                const rmUserCa = certManager_1.CertManager.removeUserRootCA(platform);
+                rootCaAttempted = rmUserCa.attempted;
+            }
+            catch (_) { }
+        }
         const commands = [];
         if (!dns.removed && dns.command)
             commands.push(dns.command);
         if (!systemCertPem.removed && systemCertPem.needsSudo && systemCertPem.command) {
             commands.push(systemCertPem.command);
         }
+        const targetMitmPort = this.port && this.port !== 443 ? this.port : 8443;
+        const fullParts = [
+            dnsManager_1.DnsManager.getDisableCommand(platform),
+            portForwardManager_1.PortForwardManager.getDisableCommand(443, targetMitmPort, platform)
+        ];
+        if (options?.removeRootCA) {
+            fullParts.push(certManager_1.CertManager.getRemoveRootCACommand(platform));
+        }
+        else if (platform === 'darwin' || platform === 'linux') {
+            const rmPem = certManager_1.CertManager.getRemoveSystemSslCertPemCommand(platform);
+            if (rmPem)
+                fullParts.push(`(${rmPem} 2>/dev/null || true)`);
+        }
+        const fullRestoreCommand = platform === 'win32'
+            ? fullParts.join('; ')
+            : fullParts.map((p) => `(${p})`).join(' && ');
         const needsSudo = Boolean((!dns.removed && dns.needsSudo) ||
             (!systemCertPem.removed && systemCertPem.needsSudo));
         const restoreCommand = commands.join(' && ');
@@ -273,25 +453,39 @@ class MitmServer {
             settings,
             systemCertPem,
             keychain,
+            modelReset,
+            rootCaAttempted,
             needsSudo,
             restoreCommand,
+            fullRestoreCommand,
             fullyRestored
         };
     }
     stop() {
         return new Promise((resolve) => {
+            const closeServer = (srv) => new Promise((done) => {
+                if (!srv)
+                    return done();
+                try {
+                    srv.close(() => done());
+                }
+                catch {
+                    done();
+                }
+            });
             const finalize = () => {
                 this.isRunning = false;
+                this.ipv6Listening = false;
+                this.server = null;
+                this.serverV6 = null;
                 try {
                     this.restoreNativeAntigravityState();
                 }
                 catch (_) { }
                 resolve();
             };
-            if (this.server && this.isRunning) {
-                this.server.close(() => {
-                    finalize();
-                });
+            if (this.isRunning && (this.server || this.serverV6)) {
+                Promise.all([closeServer(this.server), closeServer(this.serverV6)]).then(finalize);
             }
             else {
                 finalize();
@@ -498,6 +692,7 @@ class MitmServer {
         const directLinkModel = this.getDirectLinkModel();
         const sanitizeCandidates = (list) => {
             const valid = list
+                .map((m) => normalizeCloudCodeModelName(m))
                 .filter((m) => isCloudCodeNativeModel(m))
                 .map((m) => (0, modelFallback_1.resolveUpstreamModel)(m))
                 .filter((m) => isCloudCodeNativeModel(m));
@@ -511,10 +706,13 @@ class MitmServer {
             return Array.from(new Set(valid));
         };
         const applyComboStrategy = (combo) => {
-            const cloudCodeModels = (combo.models || []).filter((m) => isCloudCodeNativeModel(m));
+            const cloudCodeModels = Array.from(new Set((combo.models || [])
+                .map((m) => normalizeCloudCodeModelName(m))
+                .filter((m) => isCloudCodeNativeModel(m))));
             if (cloudCodeModels.length === 0) {
                 return sanitizeCandidates([originalModel, ...fallbackMgr.getUpstreamFallbackChain(originalModel)]);
             }
+            const normalizedActiveModel = combo.activeModel ? normalizeCloudCodeModelName(combo.activeModel) : '';
             if (combo.strategy === 'smart-routing') {
                 const contentsOrMessages = parsedBody?.contents || parsedBody?.messages || parsedBody?.request?.contents || [];
                 const tools = parsedBody?.tools || parsedBody?.request?.tools || [];
@@ -522,19 +720,19 @@ class MitmServer {
                 console.log(`[MitmFastPipe] 🧠 SmartRouter phân tích: isComplex=${analysis.isComplex}, score=${analysis.score} (${analysis.reason})`);
                 const prioritized = smartRouter_1.SmartRouter.prioritizeModels(cloudCodeModels, analysis.isComplex);
                 let orderedModels = prioritized;
-                if (combo.activeModel && cloudCodeModels.includes(combo.activeModel)) {
-                    const isChosenSmart = smartRouter_1.SmartRouter.isSmartModel(combo.activeModel);
-                    const isChosenFast = smartRouter_1.SmartRouter.isFastModel(combo.activeModel);
+                if (normalizedActiveModel && cloudCodeModels.includes(normalizedActiveModel)) {
+                    const isChosenSmart = smartRouter_1.SmartRouter.isSmartModel(normalizedActiveModel);
+                    const isChosenFast = smartRouter_1.SmartRouter.isFastModel(normalizedActiveModel);
                     if ((analysis.isComplex && isChosenSmart) || (!analysis.isComplex && isChosenFast)) {
-                        orderedModels = [combo.activeModel, ...prioritized.filter((m) => m !== combo.activeModel)];
+                        orderedModels = [normalizedActiveModel, ...prioritized.filter((m) => m !== normalizedActiveModel)];
                     }
                 }
                 const candidates = sanitizeCandidates(orderedModels);
                 console.log(`[MitmFastPipe] ⚡ Áp dụng Smart-Routing [${combo.name}]: Model ưu tiên hàng đầu [${orderedModels[0]}] -> ${candidates[0]}`);
                 return candidates;
             }
-            const chosen = combo.activeModel && isCloudCodeNativeModel(combo.activeModel)
-                ? combo.activeModel
+            const chosen = normalizedActiveModel && isCloudCodeNativeModel(normalizedActiveModel)
+                ? normalizedActiveModel
                 : cloudCodeModels[0];
             const otherModels = cloudCodeModels.filter((m) => m !== chosen);
             const candidates = sanitizeCandidates([chosen, ...otherModels]);

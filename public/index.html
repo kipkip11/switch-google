@@ -95,7 +95,7 @@
             <line x1="6" y1="6" x2="6.01" y2="6"></line>
             <line x1="6" y1="18" x2="6.01" y2="18"></line>
           </svg>
-          <span class="rail-label">Dịch Vụ AI</span>
+          <span class="rail-label-mobile">Dịch Vụ AI</span>
         </button>
 
         <button class="rail-btn" role="tab" aria-selected="false" data-tab="subscriptions" data-tooltip="Gói Đăng Ký &amp; Thời Hạn" onclick="navigateTab('subscriptions')">
@@ -105,7 +105,7 @@
             <line x1="8" y1="2" x2="8" y2="6"></line>
             <line x1="3" y1="10" x2="21" y2="10"></line>
           </svg>
-          <span class="rail-label">Gói &amp; Hạn</span>
+          <span class="rail-label-mobile">Gói &amp; Hạn</span>
         </button>
 
         <button class="rail-btn" role="tab" aria-selected="false" data-tab="tunnels" data-tooltip="Kết Nối Đa Thiết Bị" onclick="navigateTab('tunnels')">
@@ -1251,16 +1251,29 @@
                   </select>
                 </div>
                 <button class="btn btn-primary" id="btn-toggle-mitm" onclick="toggleMitmDirectLink()">Kích Hoạt Direct Link</button>
+                <button class="btn btn-sm" id="btn-restore-mitm" onclick="confirmRestoreDirectLinkFactory()" title="Dừng Direct Link, đưa Model về mặc định và khôi phục Antigravity IDE / hệ thống về ban đầu">🧹 Khôi Phục Ban Đầu</button>
               </div>
+            </div>
+
+            <div id="mitm-readiness-checklist" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); font-size: 0.78rem;">
+              <div id="mitm-readiness-pills" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;"></div>
+              <button class="btn btn-sm btn-ghost" onclick="checkMitmStatus()">↻ Kiểm tra lại</button>
             </div>
 
             <div id="mitm-stale-redirect-alert" class="mitm-stale-alert" style="display: none;"></div>
 
             <div class="mitm-commands">
-              <div class="command-row" id="win-oneclick-row" style="display: none; background: rgba(37, 99, 235, 0.08); border-left: 3px solid var(--primary);">
+              <div class="command-row" id="unix-oneclick-row" style="display: none; background: rgba(37, 99, 235, 0.08); border-left: 3px solid var(--brand);">
                 <div>
-                  <span style="font-weight: 600; color: var(--primary);">Kích hoạt 1-Click cho Windows (Run as Admin)</span>
-                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Tự động cấu hình Hosts + Cài SSL Root CA + Portproxy chỉ với 1 lệnh PowerShell</small>
+                  <span style="font-weight: 600; color: var(--brand-text);">Kích hoạt 1-Click cho macOS / Linux (chạy trong Terminal)</span>
+                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Tự động cấu hình SSL Root CA + /etc/hosts (IPv4 &amp; IPv6) + Port Forward 443 &rarr; 8443 chỉ trong 1 lệnh</small>
+                </div>
+                <button class="btn btn-primary btn-sm" onclick="copyUnixOneClickCommand()">Copy lệnh 1-Click</button>
+              </div>
+              <div class="command-row" id="win-oneclick-row" style="display: none; background: rgba(37, 99, 235, 0.08); border-left: 3px solid var(--brand);">
+                <div>
+                  <span style="font-weight: 600; color: var(--brand-text);">Kích hoạt 1-Click cho Windows (Run as Admin)</span>
+                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Tự động cấu hình Hosts (IPv4 &amp; IPv6) + Cài SSL Root CA + Portproxy chỉ với 1 lệnh PowerShell</small>
                 </div>
                 <button class="btn btn-primary btn-sm" onclick="copyWinOneClickCommand()">Copy lệnh Windows 1-Click</button>
               </div>
@@ -1269,27 +1282,45 @@
                 <button class="btn btn-sm" onclick="copyTrustCommand()">Copy lệnh SSL</button>
               </div>
               <div class="command-row">
-                <span>2. Lệnh chuyển hướng /etc/hosts sang Switch Google</span>
+                <span>2. Lệnh chuyển hướng /etc/hosts (IPv4 + IPv6) sang Switch Google</span>
                 <button class="btn btn-sm" onclick="copyHostsCommand()">Copy lệnh Hosts</button>
               </div>
               <div class="command-row">
                 <div>
-                  <span>3. Lệnh chuyển hướng cổng 443 &rarr; 8443 (macOS pfctl / Linux iptables)</span>
-                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Bắt buộc khi ứng dụng chạy với user thường (không dùng sudo)</small>
+                  <span>3. Lệnh chuyển hướng cổng 443 &rarr; 8443 (IPv4 + IPv6 · macOS pfctl / Linux iptables / Windows netsh)</span>
+                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Bắt buộc khi ứng dụng chạy với user thường (không dùng sudo / Admin)</small>
                 </div>
                 <div style="display: flex; gap: 6px;">
                   <button class="btn btn-sm" onclick="copyPortForwardCommand()">Copy lệnh Port Forward</button>
                   <button class="btn btn-sm btn-ghost" onclick="copyDisablePortForwardCommand()" title="Hủy chuyển hướng cổng">Hủy Rule</button>
                 </div>
               </div>
+              <div class="command-row" id="mitm-restore-oneclick-row" style="background: rgba(239, 68, 68, 0.06); border-left: 3px solid var(--status-err, #ef4444);">
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-weight: 600; color: var(--text-primary);">🧹 Khôi phục 1-Click về trạng thái ban đầu (<span id="mitm-restore-os-label">macOS / Linux / Windows</span>)</span>
+                  <small style="display: block; color: var(--text-muted); font-size: 0.76rem;">Dừng Direct Link, đưa Model về Mặc định, gỡ Hosts (IPv4+IPv6), gỡ Port Forward 443, khôi phục settings.json &amp; Keyring/Credential.</small>
+                  <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.75rem; color: var(--text-secondary); cursor: pointer; margin-top: 2px;">
+                    <input type="checkbox" id="mitm-restore-remove-ca" />
+                    <span>Gỡ luôn chứng chỉ <strong>Switch Google Root CA</strong> khỏi Trust Store của máy (dọn sạch 100%)</span>
+                  </label>
+                </div>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                  <button class="btn btn-danger btn-sm" onclick="confirmRestoreDirectLinkFactory()">🧹 Khôi Phục Ngay</button>
+                  <button class="btn btn-sm" onclick="copyFullRestoreCommand()">📋 Copy lệnh Khôi Phục 1-Click</button>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header">
+            <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
               <div class="card-title-group">
                 <h2 class="card-title">Tích Hợp 1-Click Vào Công Cụ Lập Trình</h2>
-                <p class="card-desc">Sao chép nhanh cấu hình OpenAI-Compatible cho IDE, Agent hoặc kiểm thử bằng cURL.</p>
+                <p class="card-desc">Sao chép nhanh cấu hình OpenAI-Compatible cho IDE, Agent hoặc kiểm thử bằng cURL / PowerShell.</p>
+              </div>
+              <div style="display: inline-flex; gap: 6px; align-items: center; background: var(--bg-subtle); padding: 4px; border-radius: 8px; border: 1px solid var(--border-subtle);">
+                <button type="button" class="btn btn-sm btn-primary" id="integ-os-unix" onclick="setIntegrationOsMode('unix')">🍎 macOS / Linux</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="integ-os-win" onclick="setIntegrationOsMode('win32')">🪟 Windows (PowerShell)</button>
               </div>
             </div>
 
@@ -1301,7 +1332,7 @@
                     <span class="badge badge-primary">Khuyên dùng</span>
                   </div>
                   <p class="card-desc">Cấu hình Switch Google làm Custom OpenAI Gateway để dùng trọn bộ tài khoản xoay vòng:</p>
-                  <pre class="code-block">Provider:  OpenAI Compatible
+                  <pre class="code-block" id="integ-antigravity-code">Provider:  OpenAI Compatible
 Base URL:  http://localhost:1909/v1
 API Key:   sk-switch-local
 Models:    gemini-3-flash, gemini-4-neon-high, claude-sonnet-5-5-high</pre>
@@ -1316,7 +1347,7 @@ Models:    gemini-3-flash, gemini-4-neon-high, claude-sonnet-5-5-high</pre>
                     <span class="badge badge-neutral">OpenAI Compatible</span>
                   </div>
                   <p class="card-desc">Vào Cursor Settings &gt; Models &gt; Override OpenAI Base URL và điền thông số:</p>
-                  <pre class="code-block">Base URL:  http://localhost:1909/v1
+                  <pre class="code-block" id="integ-cursor-code">Base URL:  http://localhost:1909/v1
 API Key:   sk-switch-local
 Models:    gemini-3-flash, claude-sonnet-5-5-high</pre>
                 </div>
@@ -1330,11 +1361,11 @@ Models:    gemini-3-flash, claude-sonnet-5-5-high</pre>
                     <span class="badge badge-success">Extension</span>
                   </div>
                   <p class="card-desc">Chọn Provider "OpenAI Compatible" trong cài đặt tiện ích mở rộng:</p>
-                  <pre class="code-block">API Base URL: http://localhost:1909/v1
+                  <pre class="code-block" id="integ-roocode-code">API Base URL: http://localhost:1909/v1
 API Key:      sk-switch-local
 Model ID:     gemini-4-neon-high</pre>
                 </div>
-                <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet(window.SG.gatewayBaseUrl)">Copy cấu hình Roo-Code</button>
+                <button class="btn btn-sm" style="width: 100%;" onclick="copyRooCodeSnippet()">Copy Base URL cho Roo-Code</button>
               </div>
 
               <div class="integration-card">
@@ -1344,11 +1375,11 @@ Model ID:     gemini-4-neon-high</pre>
                     <span class="badge badge-violet">Shell Env</span>
                   </div>
                   <p class="card-desc">Xuất biến môi trường để định tuyến công cụ dòng lệnh qua Switch Google:</p>
-                  <pre class="code-block">export OPENAI_BASE_URL="http://localhost:1909/v1"
+                  <pre class="code-block" id="integ-cli-code">export OPENAI_BASE_URL="http://localhost:1909/v1"
 export OPENAI_API_KEY="sk-switch-local"
 coding-agent --model gemini-3-flash</pre>
                 </div>
-                <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet('export OPENAI_BASE_URL=&quot;http://localhost:1909/v1&quot; &amp;&amp; export OPENAI_API_KEY=&quot;sk-switch-local&quot;')">Copy lệnh Shell</button>
+                <button class="btn btn-sm" style="width: 100%;" onclick="copyIntegrationCliCommand()">Copy lệnh Shell</button>
               </div>
 
               <div class="integration-card">
@@ -1357,12 +1388,16 @@ coding-agent --model gemini-3-flash</pre>
                     <strong style="font-size: 0.92rem;">cURL Quick Test</strong>
                     <span class="badge badge-warning">HTTP Test</span>
                   </div>
-                  <p class="card-desc">Kiểm tra nhanh kết nối Gateway trực tiếp từ Terminal:</p>
-                  <pre class="code-block">curl http://localhost:1909/v1/chat/completions \
+                  <p class="card-desc">Kiểm tra nhanh kết nối Gateway trực tiếp từ Terminal hoặc bấm Test ngay:</p>
+                  <pre class="code-block" id="integ-curl-code">curl http://localhost:1909/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-switch-local" \
   -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"Hello"}]}'</pre>
                 </div>
-                <button class="btn btn-sm" style="width: 100%;" onclick="copySnippet('curl http://localhost:1909/v1/chat/completions -H &quot;Content-Type: application/json&quot; -d \'{\&quot;model\&quot;:\&quot;gemini-3-flash\&quot;,\&quot;messages\&quot;:[{\&quot;role\&quot;:\&quot;user\&quot;,\&quot;content\&quot;:\&quot;Hello\&quot;}]}\'')">Copy lệnh cURL</button>
+                <div style="display: flex; gap: 8px; width: 100%;">
+                  <button class="btn btn-sm" style="flex: 1;" onclick="copyIntegrationCurlCommand()">Copy lệnh cURL</button>
+                  <button class="btn btn-primary btn-sm" id="btn-test-integ-gateway" onclick="testIntegrationGateway()">⚡ Test Gateway</button>
+                </div>
               </div>
             </div>
           </div>

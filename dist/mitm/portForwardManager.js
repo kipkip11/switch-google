@@ -48,24 +48,35 @@ class PortForwardManager {
         const platform = platformOverride || os.platform();
         if (platform === 'darwin') {
             // macOS Packet Filter (PF):
-            // Bắt buộc dùng anchor com.apple/* (được khai báo sẵn trong /etc/pf.conf)
-            // và bật IP Forwarding để gói tin loopback được chuyển hướng chính xác.
+            // Bắt buộc nạp /etc/pf.conf để rdr-anchor "com.apple/*" hoạt động,
+            // bật IPv4 + IPv6 forwarding và chuyển hướng cả 127.0.0.1 lẫn ::1 (tránh bỏ lọt lưu lượng IPv6 của Antigravity/Go).
+            const pfRules = [
+                `rdr pass on lo0 inet proto tcp from any to 127.0.0.1 port ${srcPort} -> 127.0.0.1 port ${targetPort}`,
+                `rdr pass on lo0 inet6 proto tcp from any to ::1 port ${srcPort} -> ::1 port ${targetPort}`
+            ].join('\\n');
             return [
                 'sudo sysctl -w net.inet.ip.forwarding=1',
-                '(sudo pfctl -e 2>/dev/null || true)',
-                `echo "rdr pass on lo0 inet proto tcp from any to 127.0.0.1 port ${srcPort} -> 127.0.0.1 port ${targetPort}" | sudo pfctl -a com.apple/switchgoogle -f -`
+                '(sudo sysctl -w net.inet6.ip6.forwarding=1 2>/dev/null || true)',
+                '(sudo pfctl -ef /etc/pf.conf 2>/dev/null || sudo pfctl -e 2>/dev/null || true)',
+                `printf '${pfRules}\\n' | sudo pfctl -a com.apple/switchgoogle -f -`
             ].join(' && ');
         }
         if (platform === 'win32') {
-            // Windows: Xóa rule cũ (nếu có) trước khi thêm netsh interface portproxy (PowerShell Administrator)
-            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile', '-Command', 'netsh interface portproxy delete v4tov4 listenport=${srcPort} listenaddress=127.0.0.1; netsh interface portproxy add v4tov4 listenport=${srcPort} listenaddress=127.0.0.1 connectport=${targetPort} connectaddress=127.0.0.1'"`;
+            // Windows: Đảm bảo dịch vụ iphlpsvc đang chạy, xóa rule cũ rồi thêm netsh interface portproxy cho cả IPv4 và IPv6 trong 1 lần UAC
+            const inner = `Start-Service iphlpsvc -ErrorAction SilentlyContinue; netsh interface portproxy delete v4tov4 listenport=${srcPort} listenaddress=127.0.0.1; netsh interface portproxy add v4tov4 listenport=${srcPort} listenaddress=127.0.0.1 connectport=${targetPort} connectaddress=127.0.0.1; netsh interface portproxy delete v6tov6 listenport=${srcPort} listenaddress=::1; netsh interface portproxy add v6tov6 listenport=${srcPort} listenaddress=::1 connectport=${targetPort} connectaddress=::1`;
+            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile', '-Command', '${inner}'"`;
         }
-        // Linux: Sử dụng iptables NAT redirect cho loopback (PREROUTING + OUTPUT)
+        // Linux: Sử dụng iptables + ip6tables NAT redirect cho loopback (PREROUTING + OUTPUT)
         return [
             'sudo sysctl -w net.ipv4.ip_forward=1',
             `sudo iptables -t nat -A PREROUTING -p tcp -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort}`,
-            `sudo iptables -t nat -A OUTPUT -p tcp -o lo -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort}`
+            `sudo iptables -t nat -A OUTPUT -p tcp -o lo -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort}`,
+            `(sudo ip6tables -t nat -A PREROUTING -p tcp -d ::1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true)`,
+            `(sudo ip6tables -t nat -A OUTPUT -p tcp -o lo -d ::1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true)`
         ].join(' && ');
+    }
+    static getWindowsDisableScript(srcPort = 443) {
+        return `netsh interface portproxy delete v4tov4 listenport=${srcPort} listenaddress=127.0.0.1; netsh interface portproxy delete v6tov6 listenport=${srcPort} listenaddress=::1`;
     }
     /**
      * Sinh lệnh hủy cấu hình (Rollback) port forwarding.
@@ -81,12 +92,15 @@ class PortForwardManager {
             return 'sudo pfctl -a com.apple/switchgoogle -F all';
         }
         if (platform === 'win32') {
-            return `powershell -Command "Start-Process netsh -ArgumentList 'interface portproxy delete v4tov4 listenport=${srcPort} listenaddress=127.0.0.1' -Verb RunAs"`;
+            // Windows: Gộp xóa cả v4tov4 và v6tov6 trong 1 lần nâng quyền UAC duy nhất
+            return `powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile', '-Command', '${this.getWindowsDisableScript(srcPort)}'"`;
         }
         // Linux: Xóa các rule redirect tương ứng
         return [
             `sudo iptables -t nat -D PREROUTING -p tcp -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true`,
-            `sudo iptables -t nat -D OUTPUT -p tcp -o lo -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true`
+            `sudo iptables -t nat -D OUTPUT -p tcp -o lo -d 127.0.0.1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true`,
+            `sudo ip6tables -t nat -D PREROUTING -p tcp -d ::1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true`,
+            `sudo ip6tables -t nat -D OUTPUT -p tcp -o lo -d ::1 --dport ${srcPort} -j REDIRECT --to-ports ${targetPort} 2>/dev/null || true`
         ].join('; ');
     }
 }

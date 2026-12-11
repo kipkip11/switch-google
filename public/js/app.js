@@ -79,21 +79,36 @@
     },
 
     copyText(text, successMsg = 'Đã sao chép vào Clipboard') {
+      const fallbackCopy = () => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          const ok = document.execCommand('copy');
+          ta.remove();
+          if (ok) {
+            window.SG.toast(successMsg);
+          } else {
+            window.SG.toast('Không thể truy cập Clipboard', 'error');
+          }
+        } catch (_) {
+          window.SG.toast('Không thể truy cập Clipboard', 'error');
+        }
+      };
+
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard
           .writeText(text)
           .then(() => window.SG.toast(successMsg))
-          .catch(() => window.SG.toast('Không thể truy cập Clipboard', 'error'));
+          .catch(() => fallbackCopy());
       } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-        window.SG.toast(successMsg);
+        fallbackCopy();
       }
     },
 

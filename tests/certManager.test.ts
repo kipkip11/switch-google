@@ -54,6 +54,19 @@ describe('CertManager X509v3 & Go Compatibility', () => {
     const winCmd = CertManager.getTrustCommand('win32');
     expect(winCmd).toContain('certutil -user -addstore -f "ROOT"');
     expect(winCmd).toContain('certutil -addstore -f "ROOT"');
+
+    // Kiểm tra lệnh gỡ Root CA đa nền tảng cho tính năng Khôi phục về ban đầu
+    const rmMac = CertManager.getRemoveRootCACommand('darwin');
+    expect(rmMac).toContain('delete-certificate');
+    expect(rmMac).toContain('System.keychain');
+    expect(rmMac).toContain('/etc/ssl/cert.pem');
+
+    const rmWin = CertManager.getRemoveRootCACommand('win32');
+    expect(rmWin).toContain('certutil -delstore "ROOT" "Switch Google Root CA"');
+    expect(rmWin).toContain('certutil -user -delstore "ROOT" "Switch Google Root CA"');
+
+    const rmLinux = CertManager.getRemoveRootCACommand('linux');
+    expect(rmLinux).toContain('update-ca-certificates');
   });
 
   test('MAC-08: should build combined-ca-bundle.pem on win32 with tls.rootCertificates (>50 certs) and compute fingerprints without openssl', () => {

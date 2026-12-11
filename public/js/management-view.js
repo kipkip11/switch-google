@@ -766,9 +766,14 @@
       }
 
       if (badge && btn) {
-        if (info.running) {
+        if (info.running && info.directLinkReady) {
           badge.textContent = 'ĐANG BẬT · SWITCH GOOGLE';
           badge.className = 'badge badge-success';
+          btn.textContent = 'Dừng Direct Link';
+          btn.className = 'btn btn-danger';
+        } else if (info.running) {
+          badge.textContent = 'ĐANG CHẠY · THIẾU CẤU HÌNH HỆ THỐNG';
+          badge.className = 'badge badge-warning';
           btn.textContent = 'Dừng Direct Link';
           btn.className = 'btn btn-danger';
         } else if (staleDetected) {
@@ -787,11 +792,43 @@
       if (portBadge) {
         if (info.running && info.port) {
           portBadge.style.display = 'inline-block';
-          portBadge.textContent = info.port === 443 ? 'Port 443 (Direct Root)' : `Port ${info.port} (Cần Forward 443)`;
-          portBadge.className = info.port === 443 ? 'badge badge-success' : 'badge badge-warning';
+          const stackLabel = info.ipv6Listening ? 'IPv4+IPv6' : 'IPv4';
+          if (info.port === 443) {
+            portBadge.textContent = `Port 443 (${stackLabel})`;
+            portBadge.className = 'badge badge-success';
+          } else if (info.portForwardActive) {
+            portBadge.textContent = `Port ${info.port} (${stackLabel} · 443 Đã Forward)`;
+            portBadge.className = 'badge badge-success';
+          } else {
+            portBadge.textContent = `Port ${info.port} (${stackLabel} · Cần Forward 443)`;
+            portBadge.className = 'badge badge-warning';
+          }
         } else {
           portBadge.style.display = 'none';
         }
+      }
+
+      // Cập nhật Checklist 4 điều kiện sẵn sàng Direct Link
+      const readinessPillsEl = document.getElementById('mitm-readiness-pills');
+      if (readinessPillsEl) {
+        const makePill = (ok, label, warn) => {
+          const cls = ok ? 'badge-success' : warn ? 'badge-warning' : 'badge-neutral';
+          const icon = ok ? '✓' : warn ? '!' : '○';
+          return `<span class="badge ${cls}" style="font-size: 0.72rem;">${icon} ${label}</span>`;
+        };
+        const hostsOk = Boolean(info.dnsEnabled && info.ipv6DnsEnabled);
+        const hostsPartial = Boolean(info.dnsEnabled && !info.ipv6DnsEnabled);
+        const pfOk = Boolean(info.portForwardActive || (info.running && info.port === 443));
+        readinessPillsEl.innerHTML = [
+          makePill(Boolean(info.running), info.running ? `MITM :${info.port}${info.ipv6Listening ? ' (v4+v6)' : ''}` : 'MITM Đang Tắt', false),
+          makePill(Boolean(info.certSynced), info.certSynced ? 'Root CA Tin Cậy' : 'Root CA Chưa Đồng Bộ', Boolean(info.running)),
+          makePill(
+            hostsOk,
+            hostsOk ? 'Hosts (IPv4+IPv6)' : hostsPartial ? 'Hosts Thiếu IPv6 (::1)' : 'Hosts Chưa Bật',
+            Boolean(info.running)
+          ),
+          makePill(pfOk, pfOk ? 'Cổng 443 Sẵn Sàng' : 'Chưa Forward 443→8443', Boolean(info.running))
+        ].join('');
       }
 
       // Cập nhật Model Badge
@@ -906,7 +943,170 @@
       if (winRow) {
         winRow.style.display = info.platform === 'win32' ? 'flex' : 'none';
       }
+      const unixRow = document.getElementById('unix-oneclick-row');
+      if (unixRow) {
+        unixRow.style.display = info.platform !== 'win32' && info.unixOneClickAdminCmd ? 'flex' : 'none';
+      }
+      const restoreOsLabel = document.getElementById('mitm-restore-os-label');
+      if (restoreOsLabel) {
+        restoreOsLabel.textContent = info.platform === 'win32' ? 'Windows · Run as Admin (1 lần UAC)' : 'macOS / Linux · sudo';
+      }
+      if (!window.SG.integrationOsUserPicked) {
+        window.SG.integrationOsMode = info.platform === 'win32' ? 'win32' : 'unix';
+      }
+      updateIntegrationOsButtons();
+      syncIntegrationSnippets();
     } catch (_) { }
+  };
+
+  function getIntegrationOsMode() {
+    if (window.SG?.integrationOsMode) return window.SG.integrationOsMode;
+    return window.SG?.mitmInfo?.platform === 'win32' ? 'win32' : 'unix';
+  }
+
+  function updateIntegrationOsButtons() {
+    const mode = getIntegrationOsMode();
+    const unixBtn = document.getElementById('integ-os-unix');
+    const winBtn = document.getElementById('integ-os-win');
+    if (unixBtn) {
+      unixBtn.className = mode === 'unix' ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost';
+    }
+    if (winBtn) {
+      winBtn.className = mode === 'win32' ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost';
+    }
+  }
+
+  window.setIntegrationOsMode = function (mode) {
+    window.SG.integrationOsMode = mode === 'win32' ? 'win32' : 'unix';
+    window.SG.integrationOsUserPicked = true;
+    updateIntegrationOsButtons();
+    syncIntegrationSnippets();
+  };
+
+  function getIntegrationGatewayInfo() {
+    const baseUrl = window.SG?.gatewayBaseUrl || 'http://localhost:1909/v1';
+    const apiKey = 'sk-switch-local';
+    return { baseUrl, apiKey };
+  }
+
+  function syncIntegrationSnippets() {
+    const { baseUrl, apiKey } = getIntegrationGatewayInfo();
+    const isWin = getIntegrationOsMode() === 'win32';
+    const agEl = document.getElementById('integ-antigravity-code');
+    if (agEl) {
+      agEl.textContent =
+        `Provider:  OpenAI Compatible\n` +
+        `Base URL:  ${baseUrl}\n` +
+        `API Key:   ${apiKey}\n` +
+        `Models:    gemini-3-flash, gemini-4-neon-high, claude-sonnet-5-5-high`;
+    }
+    const cursorEl = document.getElementById('integ-cursor-code');
+    if (cursorEl) {
+      cursorEl.textContent =
+        `Base URL:  ${baseUrl}\n` +
+        `API Key:   ${apiKey}\n` +
+        `Models:    gemini-3-flash, claude-sonnet-5-5-high`;
+    }
+    const rooEl = document.getElementById('integ-roocode-code');
+    if (rooEl) {
+      rooEl.textContent =
+        `API Base URL: ${baseUrl}\n` +
+        `API Key:      ${apiKey}\n` +
+        `Model ID:     gemini-4-neon-high`;
+    }
+    const cliEl = document.getElementById('integ-cli-code');
+    if (cliEl) {
+      if (isWin) {
+        cliEl.textContent =
+          `$env:OPENAI_BASE_URL="${baseUrl}"\n` +
+          `$env:OPENAI_API_KEY="${apiKey}"\n` +
+          `coding-agent --model gemini-3-flash`;
+      } else {
+        cliEl.textContent =
+          `export OPENAI_BASE_URL="${baseUrl}"\n` +
+          `export OPENAI_API_KEY="${apiKey}"\n` +
+          `coding-agent --model gemini-3-flash`;
+      }
+    }
+    const curlEl = document.getElementById('integ-curl-code');
+    if (curlEl) {
+      if (isWin) {
+        curlEl.textContent =
+          `curl.exe -s ${baseUrl}/chat/completions \`\n` +
+          `  -H "Content-Type: application/json" \`\n` +
+          `  -H "Authorization: Bearer ${apiKey}" \`\n` +
+          `  -d '{\"model\":\"gemini-3-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'`;
+      } else {
+        curlEl.textContent =
+          `curl ${baseUrl}/chat/completions \\\n` +
+          `  -H "Content-Type: application/json" \\\n` +
+          `  -H "Authorization: Bearer ${apiKey}" \\\n` +
+          `  -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"Hello"}]}'`;
+      }
+    }
+  }
+
+  window.copyRooCodeSnippet = function () {
+    const { baseUrl } = getIntegrationGatewayInfo();
+    window.SG.copyText(baseUrl, `Đã sao chép Base URL cho Roo-Code: ${baseUrl}`);
+  };
+
+  window.copyIntegrationCliCommand = function () {
+    const { baseUrl, apiKey } = getIntegrationGatewayInfo();
+    const isWin = getIntegrationOsMode() === 'win32';
+    const cmd = isWin
+      ? `$env:OPENAI_BASE_URL="${baseUrl}"; $env:OPENAI_API_KEY="${apiKey}"`
+      : `export OPENAI_BASE_URL="${baseUrl}" && export OPENAI_API_KEY="${apiKey}"`;
+    window.SG.copyText(cmd, isWin ? 'Đã sao chép lệnh PowerShell Env (Windows)' : 'Đã sao chép lệnh cấu hình Shell Env');
+  };
+
+  window.copyIntegrationCurlCommand = function () {
+    const { baseUrl, apiKey } = getIntegrationGatewayInfo();
+    const isWin = getIntegrationOsMode() === 'win32';
+    const cmd = isWin
+      ? `curl.exe -s ${baseUrl}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${apiKey}" -d "{\\"model\\":\\"gemini-3-flash\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Hello\\"}]}"`
+      : `curl ${baseUrl}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${apiKey}" -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"Hello"}]}'`;
+    window.SG.copyText(cmd, isWin ? 'Đã sao chép lệnh curl.exe cho Windows PowerShell' : 'Đã sao chép lệnh cURL Quick Test (kèm API Key)');
+  };
+
+  window.testIntegrationGateway = async function () {
+    const btn = document.getElementById('btn-test-integ-gateway');
+    const origText = btn ? btn.textContent : '⚡ Test Gateway';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Đang kiểm tra...';
+    }
+    try {
+      const { apiKey } = getIntegrationGatewayInfo();
+      const start = performance.now();
+      const res = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          model: 'gemini-3-flash',
+          messages: [{ role: 'user', content: 'Reply OK' }]
+        })
+      });
+      const elapsed = Math.round(performance.now() - start);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const usedModel = res.headers.get('X-Model-Used') || data.model || 'gemini-3-flash';
+        window.SG.toast(`✓ Gateway hoạt động tốt (${elapsed}ms · ${usedModel})`);
+      } else {
+        const msg = data?.error?.message || `HTTP ${res.status}`;
+        window.SG.toast(`✗ Lỗi Gateway (${res.status}): ${msg}`, 'error', 5000);
+      }
+    } catch (err) {
+      window.SG.toast('✗ Không thể kết nối Gateway: ' + (err.message || err), 'error', 5000);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
   };
 
   window.toggleMitmDirectLink = async function () {
@@ -920,14 +1120,22 @@
       });
       const data = await res.json();
       if (data.success) {
+        await window.checkMitmStatus();
         if (willEnable) {
-          window.SG.toast('Đã kích hoạt Antigravity Direct Link');
+          if (window.SG.mitmInfo && window.SG.mitmInfo.directLinkReady) {
+            window.SG.toast('Đã kích hoạt và sẵn sàng Antigravity Direct Link');
+          } else {
+            window.SG.toast(
+              'Đã bật MITM Server! Hãy chạy lệnh 1-Click trong Terminal để bật Hosts (IPv4+IPv6) & Forward cổng 443.',
+              'warning',
+              5200
+            );
+          }
         } else if (data.restore && data.restore.needsSudo) {
           window.SG.toast('Đã dừng Direct Link. Cần chạy lệnh sudo để gỡ hoàn toàn /etc/hosts.', 'warning');
         } else {
           window.SG.toast('Đã dừng Direct Link và khôi phục Antigravity IDE về mặc định');
         }
-        await window.checkMitmStatus();
       } else {
         window.SG.toast(data.error || 'Không thể đổi trạng thái Direct Link', 'error');
       }
@@ -936,18 +1144,34 @@
     }
   };
 
-  window.restoreNativeAntigravity = async function () {
-    window.SG.toast('Đang khôi phục Antigravity IDE về trạng thái nguyên bản...');
+  window.restoreNativeAntigravity = async function (opts = {}) {
+    const removeRootCA = Boolean(opts.removeRootCA);
+    const resetModel = opts.resetModel !== false;
+    window.SG.toast('Đang khôi phục Antigravity IDE & cấu hình Direct Link về ban đầu...');
     try {
-      const res = await fetch('/api/mitm/restore', { method: 'POST' });
+      const res = await fetch('/api/mitm/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resetModel, removeRootCA })
+      });
       const data = await res.json();
       if (data.fullyRestored) {
         window.SG.toast(data.message || 'Đã khôi phục Antigravity IDE về mặc định 100%!');
       } else if (data.needsSudo && data.restoreCommand) {
-        window.SG.toast(data.message || 'Cần chạy lệnh sudo trong Terminal để hoàn tất khôi phục', 'warning');
-        window.SG.copyText(data.restoreCommand, 'Đã sao chép lệnh sudo khôi phục vào Clipboard');
+        const isWin = data.platform === 'win32' || window.SG?.mitmInfo?.platform === 'win32';
+        window.SG.toast(
+          data.message || (isWin ? 'Cần chạy lệnh PowerShell Admin để hoàn tất khôi phục' : 'Cần chạy lệnh sudo trong Terminal để hoàn tất khôi phục'),
+          'warning',
+          5500
+        );
+        window.SG.copyText(
+          data.restoreCommand,
+          isWin
+            ? 'Đã sao chép lệnh Windows 1-Click Khôi phục (dán vào PowerShell)'
+            : 'Đã sao chép lệnh sudo 1-Click Khôi phục (dán vào Terminal)'
+        );
       } else {
-        window.SG.toast(data.message || data.error || 'Chưa thể khôi phục hoàn toàn', 'warning');
+        window.SG.toast(data.message || data.error || 'Chưa thể khôi phục hoàn toàn', 'warning', 4500);
       }
       await window.checkMitmStatus();
     } catch (err) {
@@ -955,13 +1179,47 @@
     }
   };
 
-  window.copyRestoreAntigravityCommand = function () {
+  window.confirmRestoreDirectLinkFactory = async function () {
+    const removeCaCheckbox = document.getElementById('mitm-restore-remove-ca');
+    const removeRootCA = Boolean(removeCaCheckbox && removeCaCheckbox.checked);
+    const extraNote = removeRootCA
+      ? '\n- Gỡ luôn chứng chỉ Switch Google Root CA khỏi máy'
+      : '\n- Giữ lại Root CA đã tin cậy (tích ô bên dưới nếu muốn gỡ luôn)';
+    const confirmed = window.confirm(
+      'Khôi phục Direct Link & Antigravity IDE về trạng thái ban đầu?\n\n' +
+        'Hành động này sẽ:\n' +
+        '- Dừng Direct Link MITM Server\n' +
+        '- Đặt lại Model Direct Link về mặc định (Theo Antigravity IDE)\n' +
+        '- Khôi phục settings.json và Keychain / Windows Credential về nguyên bản\n' +
+        '- Gỡ chuyển hướng Hosts & Port Forward 443 (sẽ copy lệnh Admin/sudo nếu cần)' +
+        extraNote
+    );
+    if (!confirmed) return;
+    await window.restoreNativeAntigravity({ resetModel: true, removeRootCA });
+  };
+
+  window.copyFullRestoreCommand = function () {
     const info = window.SG.mitmInfo || {};
-    const cmd =
-      info.restoreCommand ||
-      info.disableDnsCommand ||
-      "sudo sed -i '' '/# BEGIN SWITCH-GOOGLE MITM/,/# END SWITCH-GOOGLE MITM/d' /etc/hosts";
-    window.SG.copyText(cmd, 'Đã sao chép lệnh khôi phục Antigravity về mặc định');
+    const removeCaCheckbox = document.getElementById('mitm-restore-remove-ca');
+    const removeRootCA = Boolean(removeCaCheckbox && removeCaCheckbox.checked);
+    const isWin = info.platform === 'win32';
+    const cmd = removeRootCA
+      ? (info.factoryRestoreCommand || (isWin ? info.winFactoryRestoreAdminCmd : info.unixFactoryRestoreAdminCmd) || info.restoreCommand || info.disableDnsCommand)
+      : (info.restoreCommand || (isWin ? info.winRestoreAdminCmd : info.unixRestoreAdminCmd) || info.disableDnsCommand);
+    if (!cmd) {
+      window.SG.toast('Đang tải lệnh khôi phục, vui lòng thử lại', 'warning');
+      return;
+    }
+    window.SG.copyText(
+      cmd,
+      isWin
+        ? 'Đã sao chép lệnh Windows 1-Click Khôi Phục (Run as Admin)'
+        : 'Đã sao chép lệnh macOS/Linux 1-Click Khôi Phục (sudo)'
+    );
+  };
+
+  window.copyRestoreAntigravityCommand = function () {
+    window.copyFullRestoreCommand();
   };
 
   window.changeMitmDirectLinkModel = async function (selectedModel) {
@@ -1025,6 +1283,15 @@
     const defaultCmd = 'sudo pfctl -a com.apple/switchgoogle -F all';
     const cmd = window.SG.mitmInfo.disablePortForwardCommand || defaultCmd;
     window.SG.copyText(cmd, 'Đã sao chép lệnh hủy Port Forwarding');
+  };
+
+  window.copyUnixOneClickCommand = function () {
+    const cmd = (window.SG.mitmInfo && window.SG.mitmInfo.unixOneClickAdminCmd) || '';
+    if (cmd) {
+      window.SG.copyText(cmd, 'Đã sao chép lệnh 1-Click (SSL + Hosts IPv4/IPv6 + Port Forward)');
+    } else {
+      window.SG.toast('Đang tải thông số Direct Link, vui lòng thử lại', 'warning');
+    }
   };
 
   window.copyWinOneClickCommand = function () {
