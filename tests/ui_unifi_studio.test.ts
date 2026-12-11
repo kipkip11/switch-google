@@ -112,4 +112,21 @@ describe('UniFi OS Studio UI & Providers Interactive Inspector (MAC-16 -> MAC-19
     expect(modalSection).toContain('border: 1px solid var(--border-default)');
     expect(modalSection).toContain('color: var(--text-primary)');
   });
+
+  test('MAC-20: Model Combos Bulk Add/Remove, Multi-Select Picker & Reorder controls', () => {
+    const indexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+    const mgmtJs = fs.readFileSync(managementViewPath, 'utf8');
+
+    expect(indexHtml).toContain('id="modal-model-picker"');
+    expect(indexHtml).toContain('id="model-picker-search"');
+    expect(indexHtml).toContain('id="model-picker-paste"');
+    expect(indexHtml).toContain('openModelPickerForEditModal()');
+    expect(indexHtml).toContain('clearAllModelsInEditModal()');
+
+    expect(mgmtJs).toContain('window.toggleComboBulkMode');
+    expect(mgmtJs).toContain('window.bulkRemoveComboModels');
+    expect(mgmtJs).toContain('window.openModelPicker');
+    expect(mgmtJs).toContain('window.moveModelInEditModal');
+    expect(mgmtJs).toContain('parsePastedModelList');
+  });
 });

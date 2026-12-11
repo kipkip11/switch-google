@@ -1560,6 +1560,211 @@
   color: var(--status-err);
 }
 
+/* Nút × trên dòng model: đủ kích thước bấm tối thiểu (HIG accessibility.md › Mobility) */
+.combo-model-row .model-chip-remove {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: var(--radius-sm);
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.combo-model-row .model-chip-remove:hover,
+.combo-model-row .model-chip-remove:focus-visible {
+  background: var(--bg-subtle);
+}
+
+/* Chế độ Chọn nhiều trên thẻ Combo */
+.combo-bulk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.combo-model-row.bulk-mode {
+  justify-content: flex-start;
+}
+
+.combo-model-row.bulk-mode.bulk-checked {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.combo-bulk-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+/* Danh sách model trong hộp thoại Sửa Combo (có sắp xếp ↑ ↓) */
+.combo-chips-box.edit-combo-model-list {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.edit-combo-model-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.edit-combo-model-index {
+  min-width: 18px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.edit-combo-model-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edit-combo-model-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.edit-combo-icon-btn {
+  min-width: 26px;
+  min-height: 26px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.edit-combo-icon-btn:hover:not(:disabled),
+.edit-combo-icon-btn:focus-visible {
+  border-color: var(--brand);
+  color: var(--text-primary);
+}
+
+.edit-combo-icon-btn.danger:hover:not(:disabled) {
+  border-color: var(--status-err-border);
+  color: var(--status-err);
+}
+
+.edit-combo-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Bộ chọn nhiều model */
+.model-picker-list {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 6px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.model-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-picker-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  position: sticky;
+  top: -6px;
+  background: var(--bg-subtle);
+  z-index: 1;
+}
+
+.model-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.model-picker-item:hover {
+  background: var(--bg-surface);
+}
+
+.model-picker-item input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand);
+  flex-shrink: 0;
+}
+
+.model-picker-item.is-existing {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.model-picker-label {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+/* Thông báo có nút Hoàn tác */
+.toast-item.toast-with-action {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.toast-action-btn {
+  margin-left: auto;
+  border: 1px solid var(--brand-border);
+  background: transparent;
+  color: var(--brand);
+  font-weight: 700;
+  font-size: 0.78rem;
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  min-height: 26px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.toast-action-btn:hover:not(:disabled),
+.toast-action-btn:focus-visible {
+  background: var(--brand-soft);
+}
+
 /* Integration & System */
 .mitm-banner {
   background: var(--bg-surface);

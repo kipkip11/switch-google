@@ -1791,24 +1791,52 @@ coding-agent --model gemini-3-flash</pre>
           <span class="field-label">Danh sách model hiện tại</span>
           <span class="badge badge-primary" id="edit-combo-count">0 model</span>
         </div>
-        <div class="combo-chips-box" id="edit-combo-chips-container"></div>
+        <div class="combo-chips-box edit-combo-model-list" id="edit-combo-chips-container"></div>
+        <span style="font-size: 0.72rem; color: var(--text-muted);">Thứ tự từ trên xuống là thứ tự ưu tiên khi dự phòng. Dùng ↑ ↓ để sắp xếp.</span>
       </div>
 
-      <div class="field-group">
-        <label class="field-label" for="edit-combo-model-picker">Thêm model vào Combo</label>
-        <div style="display: flex; gap: 8px;">
-          <select id="edit-combo-model-picker" class="input-control" style="flex: 1;" onchange="handleEditModalSelectChange(this)"></select>
-          <button class="btn btn-primary" onclick="submitAddModelInEditModal()">Thêm</button>
-        </div>
-        <div id="edit-combo-custom-row" style="display: none; gap: 8px; margin-top: 6px;">
-          <input type="text" id="edit-combo-custom-input" class="input-control" placeholder="Nhập tên model tùy chỉnh..." style="flex: 1;" onkeydown="if(event.key==='Enter') submitAddCustomModelInEditModal()" />
-          <button class="btn" onclick="submitAddCustomModelInEditModal()">Xác nhận</button>
-        </div>
+      <div class="field-group" style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button type="button" class="btn btn-primary" style="flex: 1;" onclick="openModelPickerForEditModal()">＋ Thêm nhiều model…</button>
+        <button type="button" class="btn btn-danger" onclick="clearAllModelsInEditModal()">Xóa tất cả</button>
       </div>
 
       <div class="modal-footer">
         <button class="btn" onclick="closeEditComboModal()">Hủy</button>
         <button class="btn btn-primary" onclick="saveEditComboModal()">Lưu Thay Đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================== -->
+  <!-- MODAL: BỘ CHỌN NHIỀU MODEL (Thêm hàng loạt vào Model Combo)         -->
+  <!-- ================================================================== -->
+  <div class="modal-backdrop" id="modal-model-picker" role="dialog" aria-modal="true" aria-labelledby="modal-model-picker-title">
+    <div class="modal-dialog" style="max-width: 600px;">
+      <div class="modal-header">
+        <h2 class="modal-title" id="modal-model-picker-title">Thêm model vào Combo</h2>
+        <button class="modal-close" onclick="closeModelPicker()" aria-label="Đóng hộp thoại">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="model-picker-search">Tìm model</label>
+        <input type="search" id="model-picker-search" class="input-control" placeholder="Gõ để lọc, ví dụ: claude, flash, deepseek…" autocomplete="off" />
+      </div>
+
+      <div class="model-picker-list" id="model-picker-list" aria-label="Danh sách model có thể thêm"></div>
+
+      <div class="field-group">
+        <label class="field-label" for="model-picker-paste">Hoặc dán danh sách model (mỗi dòng một model, hoặc cách nhau bằng dấu phẩy)</label>
+        <textarea id="model-picker-paste" class="input-control input-mono" rows="3" placeholder="agy::gemini-4-neon-high&#10;deepseek::deepseek-chat, openrouter::anthropic/claude-sonnet-4"></textarea>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModelPicker()">Hủy</button>
+        <button class="btn btn-primary" id="model-picker-submit" onclick="submitModelPicker()" disabled>Thêm (<span id="model-picker-count">0</span>) model</button>
       </div>
     </div>
   </div>

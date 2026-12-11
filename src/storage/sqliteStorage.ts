@@ -1096,6 +1096,9 @@ export class SqliteStorage {
     const combo = this.getCombo(comboId);
     if (!combo) return null;
     combo.models = combo.models.filter((m) => m !== model && m !== model.trim());
+    if (combo.activeModel && !combo.models.includes(combo.activeModel)) {
+      combo.activeModel = combo.models.length > 0 ? combo.models[0] : undefined;
+    }
     this.saveCombo(combo);
     return combo;
   }

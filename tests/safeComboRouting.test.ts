@@ -345,4 +345,64 @@ describe('Model Combo Safe Routing (Strict Official Mode, Sticky Pinning, Provid
     expect(r2.status).toBe(200);
     expect(calledModels[1]).toBe('anthropic/claude-sonnet-4');
   });
+
+  test('Combo khóa cứng danh sách model & port: không nhảy sang External Provider ngoài Combo và tự dọn activeModel khi xóa', async () => {
+    const sqlite = manager.getStorage().getSqlite();
+    ExternalProviderManager.saveProviders(sqlite, [
+      {
+        id: 'prov_a',
+        name: 'Provider A',
+        baseUrl: 'https://prov-a.example.com/v1',
+        apiKey: 'sk-a',
+        models: ['model-a'],
+        enabled: true,
+        priority: 1,
+        isFree: false
+      },
+      {
+        id: 'prov_b',
+        name: 'Provider B (Out of Combo)',
+        baseUrl: 'https://prov-b.example.com/v1',
+        apiKey: 'sk-b',
+        models: ['model-b'],
+        enabled: true,
+        priority: 2,
+        isFree: false
+      }
+    ]);
+
+    const created = manager.createCombo(
+      'IsolatedCombo',
+      'fallback',
+      ['prov_b::model-b', 'prov_a::model-a'],
+      { strictOfficialOnly: false, stickyPinning: false } // strictOfficialOnly = false -> vẫn KHÔNG được rò rỉ sang provider ngoài Combo
+    );
+    manager.setActiveModelInCombo(created.id, 'prov_b::model-b');
+
+    // Xóa prov_b::model-b (đang là activeModel) -> activeModel phải tự cập nhật sang prov_a::model-a
+    const updated = manager.removeModelFromCombo(created.id, 'prov_b::model-b');
+    expect(updated?.models).toEqual(['prov_a::model-a']);
+    expect(updated?.activeModel).toBe('prov_a::model-a');
+
+    const calledUrls: string[] = [];
+    global.fetch = jest.fn(async (url: any) => {
+      calledUrls.push(String(url));
+      return {
+        ok: false,
+        status: 503,
+        text: async () => '{"error":{"message":"No available channel for model-a"}}'
+      } as any;
+    }) as any;
+
+    const res = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'IsolatedCombo',
+      messages: [{ role: 'user', content: 'Hello' }]
+    });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    // Chỉ gọi đúng prov-a (model trong combo), tuyệt đối không nhảy sang prov-b dù prov-b đang enabled
+    expect(calledUrls.length).toBe(1);
+    expect(calledUrls[0]).toContain('prov-a.example.com');
+    expect(calledUrls.some((u) => u.includes('prov-b.example.com'))).toBe(false);
+  });
 });

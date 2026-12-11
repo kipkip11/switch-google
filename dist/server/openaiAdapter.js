@@ -1050,8 +1050,8 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     }
                 }
                 else {
-                    // Fallback strategy: Luôn ưu tiên model được chọn trong combo trước, sau đó là các model dự phòng còn lại
-                    const chosen = combo.activeModel || combo.models[0];
+                    // Fallback strategy: Luôn ưu tiên model được chọn trong combo (nếu còn nằm trong danh sách), sau đó là các model dự phòng còn lại
+                    const chosen = combo.activeModel && combo.models.includes(combo.activeModel) ? combo.activeModel : combo.models[0];
                     const remaining = combo.models.filter((m) => m !== chosen);
                     modelCandidates = [chosen, ...remaining];
                 }
@@ -1534,7 +1534,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                 }
                 // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)
                 let extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, targetModel);
-                if (!extResolved && !strictOfficialOnly && activeProfileName && activeProfileName.startsWith('ext:')) {
+                if (!extResolved && !combo && !strictOfficialOnly && activeProfileName && activeProfileName.startsWith('ext:')) {
                     const provId = activeProfileName.replace('ext:', '');
                     const allActive = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
                     const fallbackActiveProv = allActive.find((p) => p.id === provId);
@@ -2067,9 +2067,9 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                 }
             }
             // Multi-Provider Cascading Fallback & Execution:
-            // - Khi combo KHÔNG bật Strict Safe Mode (hoặc không có combo), cho phép fallback sang các External Providers đang bật khác (bỏ qua những provider đã thử hoặc đang cooldown).
-            // - Khi combo BẬT Strict Safe Mode: chỉ chạy đúng danh sách model trong Combo (vẫn thử các External Provider đã bật chưa thử nếu người dùng muốn cứu request? KHÔNG — Strict Combo chỉ chạy các model đã khai báo trong Combo để không tự ý đổi sang model ngoài dự kiến; nếu người dùng muốn thêm dự phòng chỉ cần thêm model vào Combo).
-            const fallbackProviders = strictOfficialOnly ? [] : externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
+            // - Khi request đi qua Model Combo: TUYỆT ĐỐI chỉ chạy đúng danh sách model & port đã thêm vào Combo, KHÔNG tự ý nhảy sang External Provider ngoài Combo.
+            // - Khi gọi trực tiếp (không có Combo) và không bật Strict Safe Mode: cho phép fallback sang các External Providers đang bật khác.
+            const fallbackProviders = (combo || strictOfficialOnly) ? [] : externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
             if (fallbackProviders.length > 0) {
                 for (const fallbackProvider of fallbackProviders) {
                     const providerKey = `ext:${fallbackProvider.id}`;

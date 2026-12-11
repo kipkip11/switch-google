@@ -197,6 +197,9 @@
     return 'var(--brand)';
   }
 
+  // Trạng thái chế độ "Chọn nhiều" theo từng combo: comboId -> Set(model đã chọn)
+  const comboBulkState = new Map();
+
   function renderCombosDeck(combos) {
     const deck = document.getElementById('combos-grid-deck');
     if (!deck) return;
@@ -214,6 +217,8 @@
         const isStickyPinning = c.stickyPinning !== false;
         const activeModelName = c.activeModel || (c.models && c.models.length > 0 ? c.models[0] : null);
         const diagMap = new Map((c.modelDiagnostics || []).map((d) => [d.model, d]));
+        const bulkSelection = comboBulkState.get(c.id) || null;
+        const isBulkMode = Boolean(bulkSelection);
 
         const modelsHtml = (c.models || [])
           .map((m) => {
@@ -238,6 +243,20 @@
               } else {
                 routeBadge = `<span class="badge badge-neutral" style="font-size: 0.62rem; padding: 1px 5px;" title="${esc(diag.providerName)}">Google</span>`;
               }
+            }
+
+            if (isBulkMode) {
+              const isChecked = bulkSelection.has(m);
+              return `
+              <label class="combo-model-row bulk-mode ${isChecked ? 'bulk-checked' : ''}">
+                <div class="combo-model-meta" style="flex-wrap: wrap; gap: 5px;">
+                  <input type="checkbox" class="combo-bulk-checkbox" data-bulk-combo="${esc(c.id)}" data-model="${esc(m)}" ${isChecked ? 'checked' : ''} onchange="toggleComboBulkItem(decodeURIComponent('${safeId}'), decodeURIComponent('${safeM}'), this.checked)" />
+                  <span class="combo-model-name" style="color: ${isSelected ? mColor : 'var(--text-primary)'}; font-weight: ${isSelected ? '700' : '500'};">${esc(m)}</span>
+                  ${routeBadge}
+                  ${isSelected ? `<span class="badge badge-success" style="font-size: 0.65rem; padding: 2px 6px;">✓ ĐANG DÙNG</span>` : ''}
+                </div>
+              </label>
+            `;
             }
 
             return `
@@ -274,25 +293,26 @@
             </div>
 
             <div class="combo-models-section">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 6px;">
                 <span style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary);">Model Trong Combo (${(c.models || []).length}):</span>
-                <span style="font-size: 0.7rem; color: var(--text-muted);">Bấm model để chọn dùng</span>
+                ${(c.models || []).length > 1
+                  ? `<button type="button" class="btn btn-xs ${isBulkMode ? 'btn-primary' : ''}" aria-pressed="${isBulkMode}" onclick="toggleComboBulkMode(decodeURIComponent('${safeId}'))">${isBulkMode ? 'Xong' : '☑ Chọn nhiều'}</button>`
+                  : `<span style="font-size: 0.7rem; color: var(--text-muted);">Bấm model để chọn dùng</span>`}
               </div>
+              ${isBulkMode ? `
+              <div class="combo-bulk-toolbar" role="toolbar" aria-label="Thao tác hàng loạt cho ${esc(c.name)}">
+                <button type="button" class="btn btn-xs" onclick="comboBulkSelectAll(decodeURIComponent('${safeId}'), true)">Chọn tất cả</button>
+                <button type="button" class="btn btn-xs" onclick="comboBulkSelectAll(decodeURIComponent('${safeId}'), false)">Bỏ chọn</button>
+                <button type="button" class="btn btn-xs" onclick="bulkRemoveComboModels(decodeURIComponent('${safeId}'), 'keep-active')" title="Xóa tất cả, chỉ giữ lại model đang dùng">Chỉ giữ model đang dùng</button>
+                <button type="button" class="btn btn-danger btn-xs" id="combo-bulk-delete-${esc(c.id)}" ${bulkSelection.size === 0 ? 'disabled' : ''} onclick="bulkRemoveComboModels(decodeURIComponent('${safeId}'), 'selected')">Xóa đã chọn (<span id="combo-bulk-count-${esc(c.id)}">${bulkSelection.size}</span>)</button>
+              </div>` : ''}
               <div class="combo-model-list">
                 ${modelsHtml || '<div style="padding: 10px; text-align: center; color: var(--text-muted); font-size: 0.75rem;">Chưa có model nào. Thêm model bên dưới.</div>'}
               </div>
             </div>
 
             <div style="display: flex; gap: 6px; align-items: center;">
-              <select id="select-add-model-${esc(c.id)}" class="input-control input-sm" style="flex: 1;" onchange="handleComboModelSelectChange(decodeURIComponent('${safeId}'), this)">
-                ${getModelPickerOptionsHtml()}
-              </select>
-              <button class="btn btn-primary btn-sm" onclick="submitAddModelFromSelect(decodeURIComponent('${safeId}'))">Thêm</button>
-            </div>
-
-            <div id="custom-model-row-${esc(c.id)}" style="display: none; gap: 6px; align-items: center;">
-              <input type="text" id="input-custom-model-${esc(c.id)}" class="input-control input-sm" placeholder="Nhập tên model tùy chỉnh..." style="flex: 1;" onkeydown="if(event.key==='Enter') submitCustomModel(decodeURIComponent('${safeId}'))" />
-              <button class="btn btn-sm" onclick="submitCustomModel(decodeURIComponent('${safeId}'))">Lưu</button>
+              <button type="button" class="btn btn-primary btn-sm" style="flex: 1;" onclick="openModelPicker(decodeURIComponent('${safeId}'))">＋ Thêm model (chọn nhiều / dán danh sách)</button>
             </div>
 
             <div style="display: flex; gap: 8px; padding-top: 10px; margin-top: auto; border-top: 1px solid var(--border-subtle); align-items: center;">
@@ -495,19 +515,363 @@
     }
   }
 
+  // Xóa nhanh 1 model: không hỏi confirm(), thay bằng nút "Hoàn tác" (HIG: alerts.md › Best practices)
   window.removeModelFromCombo = async function (comboId, model) {
-    if (!confirm(`Xóa model [${model}] khỏi combo này?`)) return;
-    try {
-      const res = await fetch(
-        `/api/combos/${encodeURIComponent(comboId)}/models/${encodeURIComponent(model)}`,
-        { method: 'DELETE' }
+    const combo = getCachedCombo(comboId);
+    if (!combo) return;
+    const prevModels = [...(combo.models || [])];
+    const prevActive = combo.activeModel;
+    const next = prevModels.filter((m) => m !== model);
+    if (next.length === 0) {
+      window.SG.toast('Combo phải còn ít nhất 1 model. Dùng nút "Xóa" của Combo nếu muốn xóa cả Combo.', 'error');
+      return;
+    }
+    const ok = await persistComboModels(comboId, next);
+    if (ok) {
+      showUndoToast(`Đã xóa [${model}] khỏi [${combo.name}]`, () =>
+        persistComboModels(comboId, prevModels, { restoreActiveModel: prevActive, silent: true })
       );
-      if (res.ok) {
-        window.SG.toast(`Đã xóa model [${model}]`);
-        window.fetchCombos();
-      }
-    } catch (_) { }
+    }
   };
+
+  /* ========================================================================
+     BULK EDIT: Chọn nhiều, xóa hàng loạt, thêm nhiều model, hoàn tác
+     ======================================================================== */
+  function getCachedCombo(comboId) {
+    return (window.SG.cachedCombosList || []).find((c) => c.id === comboId) || null;
+  }
+
+  function normalizeModelList(list) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of list || []) {
+      const m = String(raw || '').trim();
+      if (m && !seen.has(m)) {
+        seen.add(m);
+        out.push(m);
+      }
+    }
+    return out;
+  }
+
+  // Tách danh sách model dán vào (phân cách bằng xuống dòng, dấu phẩy hoặc chấm phẩy), tự bỏ trùng
+  function parsePastedModelList(text) {
+    return normalizeModelList(String(text || '').split(/[\n,;]+/));
+  }
+  if (window.SG) window.SG.parsePastedModelList = parsePastedModelList;
+
+  function showUndoToast(message, onUndo, duration = 6000) {
+    const container = document.getElementById('toast-container');
+    if (!container) {
+      window.SG.toast(message);
+      return;
+    }
+    const item = document.createElement('div');
+    item.className = 'toast-item toast-with-action';
+    item.setAttribute('role', 'status');
+    const text = document.createElement('span');
+    text.textContent = message;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = 'Hoàn tác';
+    let used = false;
+    const dismiss = () => {
+      if (!item.isConnected) return;
+      item.style.opacity = '0';
+      item.style.transition = 'opacity 0.2s ease';
+      setTimeout(() => item.remove(), 220);
+    };
+    btn.addEventListener('click', async () => {
+      if (used) return;
+      used = true;
+      btn.disabled = true;
+      dismiss();
+      const ok = await onUndo();
+      if (ok) window.SG.toast('Đã hoàn tác thay đổi');
+    });
+    item.append(text, btn);
+    container.appendChild(item);
+    setTimeout(dismiss, duration);
+  }
+
+  // Lưu toàn bộ danh sách model của combo trong 1 request PUT duy nhất
+  async function persistComboModels(comboId, models, opts = {}) {
+    const combo = getCachedCombo(comboId);
+    if (!combo) {
+      window.SG.toast('Không tìm thấy Model Combo', 'error');
+      return false;
+    }
+    const clean = normalizeModelList(models);
+    if (clean.length === 0) {
+      window.SG.toast('Combo phải có ít nhất 1 model', 'error');
+      return false;
+    }
+    try {
+      const res = await fetch(`/api/combos/${encodeURIComponent(comboId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: combo.name,
+          strategy: combo.strategy,
+          models: clean,
+          strictOfficialOnly: Boolean(combo.strictOfficialOnly),
+          stickyPinning: combo.stickyPinning !== false
+        })
+      });
+      if (!res.ok) {
+        let msg = 'Không thể lưu danh sách model';
+        try {
+          msg = (await res.json()).error || msg;
+        } catch (_) {}
+        window.SG.toast(msg, 'error');
+        return false;
+      }
+      if (opts.restoreActiveModel && clean.includes(opts.restoreActiveModel)) {
+        await fetch(`/api/combos/${encodeURIComponent(comboId)}/select-model`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: opts.restoreActiveModel })
+        }).catch(() => {});
+      }
+      await window.fetchCombos();
+      return true;
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+      return false;
+    }
+  }
+
+  function updateComboBulkToolbar(comboId) {
+    const sel = comboBulkState.get(comboId);
+    const countEl = document.getElementById(`combo-bulk-count-${comboId}`);
+    const delBtn = document.getElementById(`combo-bulk-delete-${comboId}`);
+    if (countEl) countEl.textContent = String(sel ? sel.size : 0);
+    if (delBtn) delBtn.disabled = !sel || sel.size === 0;
+  }
+
+  window.toggleComboBulkMode = function (comboId, on) {
+    const enable = on === undefined ? !comboBulkState.has(comboId) : Boolean(on);
+    if (enable) comboBulkState.set(comboId, new Set());
+    else comboBulkState.delete(comboId);
+    renderCombosDeck(window.SG.cachedCombosList || []);
+  };
+
+  window.toggleComboBulkItem = function (comboId, model, checked) {
+    const sel = comboBulkState.get(comboId);
+    if (!sel) return;
+    if (checked) sel.add(model);
+    else sel.delete(model);
+    document.querySelectorAll(`.combo-bulk-checkbox[data-bulk-combo="${comboId}"]`).forEach((cb) => {
+      if (cb.dataset.model === model) cb.closest('.combo-model-row')?.classList.toggle('bulk-checked', checked);
+    });
+    updateComboBulkToolbar(comboId);
+  };
+
+  window.comboBulkSelectAll = function (comboId, selectAll) {
+    const sel = comboBulkState.get(comboId);
+    const combo = getCachedCombo(comboId);
+    if (!sel || !combo) return;
+    sel.clear();
+    if (selectAll) (combo.models || []).forEach((m) => sel.add(m));
+    document.querySelectorAll(`.combo-bulk-checkbox[data-bulk-combo="${comboId}"]`).forEach((cb) => {
+      cb.checked = Boolean(selectAll);
+      cb.closest('.combo-model-row')?.classList.toggle('bulk-checked', Boolean(selectAll));
+    });
+    updateComboBulkToolbar(comboId);
+  };
+
+  window.bulkRemoveComboModels = async function (comboId, mode = 'selected') {
+    const combo = getCachedCombo(comboId);
+    if (!combo) return;
+    const prevModels = [...(combo.models || [])];
+    const prevActive = combo.activeModel;
+    const keepModel = combo.activeModel || prevModels[0];
+    const toRemove =
+      mode === 'keep-active'
+        ? prevModels.filter((m) => m !== keepModel)
+        : [...(comboBulkState.get(comboId) || [])];
+    if (toRemove.length === 0) {
+      window.SG.toast(mode === 'keep-active' ? 'Combo chỉ còn model đang dùng' : 'Chưa chọn model nào', 'error');
+      return;
+    }
+    const next = prevModels.filter((m) => !toRemove.includes(m));
+    if (next.length === 0) {
+      window.SG.toast('Phải giữ lại ít nhất 1 model trong Combo', 'error');
+      return;
+    }
+    comboBulkState.delete(comboId);
+    const ok = await persistComboModels(comboId, next);
+    if (ok) {
+      showUndoToast(`Đã xóa ${toRemove.length} model khỏi [${combo.name}]`, () =>
+        persistComboModels(comboId, prevModels, { restoreActiveModel: prevActive, silent: true })
+      );
+    } else {
+      comboBulkState.set(comboId, new Set(toRemove));
+    }
+  };
+
+  /* Bộ chọn nhiều model (dùng chung cho thẻ Combo và hộp thoại Sửa) */
+  let modelPickerCtx = null;
+
+  function renderModelPickerList() {
+    const listEl = document.getElementById('model-picker-list');
+    if (!listEl || !modelPickerCtx) return;
+    const esc = window.SG.escapeHtml;
+    listEl.innerHTML = AVAILABLE_MODELS.map((grp, gi) => {
+      const items = grp.models
+        .map((m) => {
+          const exists = modelPickerCtx.existing.has(m.id);
+          const checked = exists || modelPickerCtx.selected.has(m.id);
+          return `
+            <label class="model-picker-item ${exists ? 'is-existing' : ''}" data-search="${esc((m.id + ' ' + m.label).toLowerCase())}">
+              <input type="checkbox" data-model="${esc(m.id)}" ${checked ? 'checked' : ''} ${exists ? 'disabled' : ''} />
+              <span class="model-picker-label">${esc(m.label)}</span>
+              ${exists ? '<span class="badge badge-neutral" style="font-size: 0.62rem;">Đã có</span>' : ''}
+            </label>`;
+        })
+        .join('');
+      return `
+        <div class="model-picker-group" data-group-idx="${gi}">
+          <div class="model-picker-group-header">
+            <span>${esc(grp.group)}</span>
+            <button type="button" class="btn btn-xs" data-select-group="${gi}">Chọn cả nhóm</button>
+          </div>
+          ${items}
+        </div>`;
+    }).join('');
+    applyModelPickerFilter();
+    updateModelPickerCount();
+  }
+
+  function applyModelPickerFilter() {
+    const q = (document.getElementById('model-picker-search')?.value || '').trim().toLowerCase();
+    document.querySelectorAll('#model-picker-list .model-picker-group').forEach((groupEl) => {
+      let visible = 0;
+      groupEl.querySelectorAll('.model-picker-item').forEach((itemEl) => {
+        const match = !q || (itemEl.dataset.search || '').includes(q);
+        itemEl.style.display = match ? '' : 'none';
+        if (match) visible += 1;
+      });
+      groupEl.style.display = visible > 0 ? '' : 'none';
+    });
+  }
+
+  function getModelPickerPendingList() {
+    if (!modelPickerCtx) return [];
+    const pasted = parsePastedModelList(document.getElementById('model-picker-paste')?.value || '');
+    return normalizeModelList([...modelPickerCtx.selected, ...pasted]).filter((m) => !modelPickerCtx.existing.has(m));
+  }
+
+  function updateModelPickerCount() {
+    const n = getModelPickerPendingList().length;
+    const btn = document.getElementById('model-picker-submit');
+    const countEl = document.getElementById('model-picker-count');
+    if (countEl) countEl.textContent = String(n);
+    if (btn) btn.disabled = n === 0;
+  }
+
+  function openModelPickerWith(ctx, title) {
+    modelPickerCtx = ctx;
+    const titleEl = document.getElementById('modal-model-picker-title');
+    if (titleEl) titleEl.textContent = title;
+    const searchEl = document.getElementById('model-picker-search');
+    const pasteEl = document.getElementById('model-picker-paste');
+    if (searchEl) searchEl.value = '';
+    if (pasteEl) pasteEl.value = '';
+    renderModelPickerList();
+    window.openModalById('modal-model-picker');
+  }
+
+  window.openModelPicker = async function (comboId) {
+    const combo = getCachedCombo(comboId);
+    if (!combo) return;
+    await loadAvailableExternalModels();
+    openModelPickerWith(
+      { mode: 'combo', comboId, selected: new Set(), existing: new Set(combo.models || []) },
+      `Thêm model vào [${combo.name}]`
+    );
+  };
+
+  window.openModelPickerForEditModal = function () {
+    const combo = window.SG.currentEditingCombo;
+    if (!combo) return;
+    openModelPickerWith(
+      { mode: 'edit', comboId: combo.id, selected: new Set(), existing: new Set(combo.models || []) },
+      `Thêm model vào [${combo.name}]`
+    );
+  };
+
+  window.closeModelPicker = function () {
+    window.closeModalById('modal-model-picker');
+    modelPickerCtx = null;
+  };
+
+  window.submitModelPicker = async function () {
+    if (!modelPickerCtx) return;
+    const picked = getModelPickerPendingList();
+    if (picked.length === 0) return window.SG.toast('Chưa chọn model nào', 'error');
+    const ctx = modelPickerCtx;
+
+    if (ctx.mode === 'edit') {
+      const combo = window.SG.currentEditingCombo;
+      if (!combo) return window.closeModelPicker();
+      combo.models = normalizeModelList([...combo.models, ...picked]);
+      renderEditComboModalChips();
+      window.closeModelPicker();
+      window.SG.toast(`Đã thêm ${picked.length} model (bấm "Lưu Thay Đổi" để lưu)`);
+      return;
+    }
+
+    const combo = getCachedCombo(ctx.comboId);
+    if (!combo) return window.closeModelPicker();
+    const prevModels = [...(combo.models || [])];
+    const prevActive = combo.activeModel;
+    const btn = document.getElementById('model-picker-submit');
+    if (btn) btn.disabled = true;
+    const ok = await persistComboModels(ctx.comboId, [...prevModels, ...picked]);
+    if (ok) {
+      window.closeModelPicker();
+      showUndoToast(`Đã thêm ${picked.length} model vào [${combo.name}]`, () =>
+        persistComboModels(ctx.comboId, prevModels, { restoreActiveModel: prevActive, silent: true })
+      );
+    } else if (btn) {
+      btn.disabled = false;
+    }
+  };
+
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!modelPickerCtx || !(t instanceof HTMLInputElement) || !t.closest('#model-picker-list')) return;
+    const model = t.dataset.model;
+    if (!model) return;
+    if (t.checked) modelPickerCtx.selected.add(model);
+    else modelPickerCtx.selected.delete(model);
+    updateModelPickerCount();
+  });
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('[data-select-group]') : null;
+    if (!btn || !modelPickerCtx) return;
+    const groupEl = btn.closest('.model-picker-group');
+    if (!groupEl) return;
+    const boxes = [...groupEl.querySelectorAll('.model-picker-item input[type="checkbox"]:not(:disabled)')].filter(
+      (cb) => cb.closest('.model-picker-item').style.display !== 'none'
+    );
+    const allChecked = boxes.length > 0 && boxes.every((cb) => cb.checked);
+    boxes.forEach((cb) => {
+      cb.checked = !allChecked;
+      if (cb.checked) modelPickerCtx.selected.add(cb.dataset.model);
+      else modelPickerCtx.selected.delete(cb.dataset.model);
+    });
+    updateModelPickerCount();
+  });
+
+  document.addEventListener('input', (e) => {
+    if (!modelPickerCtx || !(e.target instanceof Element)) return;
+    if (e.target.id === 'model-picker-search') applyModelPickerFilter();
+    if (e.target.id === 'model-picker-paste') updateModelPickerCount();
+  });
 
   window.removeCombo = async function (id) {
     if (!confirm('Xóa toàn bộ Model Combo này?')) return;
@@ -566,18 +930,49 @@
     }
 
     const esc = window.SG.escapeHtml;
+    const total = combo.models.length;
     container.innerHTML = combo.models
-      .map((m) => {
+      .map((m, idx) => {
         const safeM = encodeURIComponent(m);
         return `
-          <span class="model-chip-tag">
-            <span>${esc(m)}</span>
-            <button class="model-chip-remove" onclick="removeModelInEditModal(decodeURIComponent('${safeM}'))" aria-label="Xóa ${esc(m)}">×</button>
-          </span>
+          <div class="edit-combo-model-row">
+            <span class="edit-combo-model-index" aria-hidden="true">${idx + 1}</span>
+            <span class="edit-combo-model-name" title="${esc(m)}">${esc(m)}</span>
+            <div class="edit-combo-model-actions">
+              <button type="button" class="edit-combo-icon-btn" ${idx === 0 ? 'disabled' : ''} onclick="moveModelInEditModal(decodeURIComponent('${safeM}'), -1)" aria-label="Đưa ${esc(m)} lên trước" title="Đưa lên (ưu tiên cao hơn)">↑</button>
+              <button type="button" class="edit-combo-icon-btn" ${idx === total - 1 ? 'disabled' : ''} onclick="moveModelInEditModal(decodeURIComponent('${safeM}'), 1)" aria-label="Đưa ${esc(m)} xuống sau" title="Đưa xuống (ưu tiên thấp hơn)">↓</button>
+              <button type="button" class="edit-combo-icon-btn danger" onclick="removeModelInEditModal(decodeURIComponent('${safeM}'))" aria-label="Xóa ${esc(m)}" title="Xóa khỏi combo">×</button>
+            </div>
+          </div>
         `;
       })
       .join('');
   }
+
+  window.moveModelInEditModal = function (model, delta) {
+    const combo = window.SG.currentEditingCombo;
+    if (!combo) return;
+    const idx = combo.models.indexOf(model);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= combo.models.length) return;
+    const list = [...combo.models];
+    [list[idx], list[target]] = [list[target], list[idx]];
+    combo.models = list;
+    renderEditComboModalChips();
+    // Giữ tiêu điểm bàn phím trên đúng nút vừa bấm sau khi render lại
+    const rows = document.querySelectorAll('#edit-combo-chips-container .edit-combo-model-row');
+    const btn = rows[target]?.querySelectorAll('.edit-combo-icon-btn')[delta < 0 ? 0 : 1];
+    if (btn && !btn.disabled) btn.focus();
+    else rows[target]?.querySelector('.edit-combo-icon-btn:not(:disabled)')?.focus();
+  };
+
+  window.clearAllModelsInEditModal = function () {
+    const combo = window.SG.currentEditingCombo;
+    if (!combo || combo.models.length === 0) return;
+    combo.models = [];
+    renderEditComboModalChips();
+    window.SG.toast('Đã xóa toàn bộ model trong bản nháp. Thêm model mới hoặc bấm "Hủy" để khôi phục.');
+  };
 
   window.removeModelInEditModal = function (model) {
     if (!window.SG.currentEditingCombo) return;
