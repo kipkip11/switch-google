@@ -16,6 +16,11 @@ Tất cả các thay đổi đáng chú ý của dự án **Switch-Google** sẽ
   - UI: thông điệp trạng thái nêu rõ cửa sổ chờ tối đa 3 phút.
 - **Daemon phục vụ UI bị "chết" trên cổng 1909 sau khi cập nhật CI/CD**: LaunchAgent `com.switchgoogle.daemon` rơi vào trạng thái crash-loop vì cổng bị tiến trình cũ giữ; nay dịch vụ được `launchctl kickstart -k` để nạp lại bản build mới (API DeepSeek Web hết 404).
 
+### 🐛 Sửa Lỗi Phát Hiện Khi Test Lại (DeepSeek Web Streaming)
+- **Token usage luôn bị ước lượng sai (`estimated: true`)**: DeepSeek gửi event usage với `p="accumulated_token_usage"` / `p="prompt_token_usage"` (path tương đối) nên giá trị được ghi vào gốc `state.data` thay vì `state.data.response`; parser chỉ đọc `response/*` nên mất token usage. Nay đọc cả hai vị trí.
+- **Mất usage khi `status: FINISHED` đến trước event usage**: vòng đọc SSE thoát ngay khi thấy finished nên bỏ luôn các event cuối. Nay đọc nốt phần đuôi với grace 2.5 giây (cả nhánh `getReader` lẫn nhánh async-iterator) để không treo stream.
+- Thêm test hồi quy: SSE có `FINISHED` trước usage vẫn phải trả `promptTokens=9, completionTokens=5, estimated=false`.
+
 ### ✅ Kiểm Thử
 - `npx tsc -p tsconfig.json --noEmit`: sạch.
 - `npm test`: **177/177** test PASS (cập nhật ca kiểm thử `unwrapDeepSeekUserToken` theo ngữ nghĩa "token khách = rỗng").

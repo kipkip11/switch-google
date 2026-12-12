@@ -612,9 +612,17 @@ export function parseDeepSeekSseChunk(state: DeepSeekSseState, chunk: string): D
     const status = state.data?.response?.status;
     if (typeof status === 'string' && status.toUpperCase() === 'FINISHED') state.finished = true;
 
-    const accumulated = state.data?.response?.accumulated_token_usage;
+    // DeepSeek có thể gửi usage với path đầy đủ (response/...) hoặc path tương đối
+    // (p="accumulated_token_usage" => ghi vào gốc data) -> phải đọc cả hai, nếu không token usage bị mất.
+    const responseNode = state.data?.response;
+    const accumulated =
+      responseNode?.accumulated_token_usage ?? state.data?.accumulated_token_usage;
     if (typeof accumulated === 'number' && accumulated >= 0) state.usage.completionTokens = accumulated;
-    const promptTokens = state.data?.response?.prompt_token_usage ?? state.data?.response?.accumulated_prompt_token_usage;
+    const promptTokens =
+      responseNode?.prompt_token_usage ??
+      responseNode?.accumulated_prompt_token_usage ??
+      state.data?.prompt_token_usage ??
+      state.data?.accumulated_prompt_token_usage;
     if (typeof promptTokens === 'number' && promptTokens >= 0) state.usage.promptTokens = promptTokens;
   }
 
@@ -984,26 +992,69 @@ async function consumeDeepSeekStream(
   if (body && typeof body.getReader === 'function') {
     const reader = body.getReader();
     const decoder = new TextDecoder('utf-8');
-    while (!state.finished) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      handleText(decoder.decode(value, { stream: true }));
-    }
-    handleText(decoder.decode());
+    // DeepSeek gửi `status: FINISHED` TRƯỚC các event usage cuối cùng.
+    // Nếu thoát ngay khi finished=true thì mất accumulated_token_usage / prompt_token_usage
+    // => phải đọc nốt phần đuôi (tối đa FINISH_GRACE_MS) rồi mới kết thúc, tránh treo stream.
+    const FINISH_GRACE_MS = 2500;
     try {
-      reader.releaseLock();
-    } catch {
-      /* ignore */
+      while (true) {
+        const readPromise = reader.read();
+        const next = state.finished
+          ? await Promise.race([
+              readPromise,
+              new Promise<{ done: true; value: undefined }>((resolve) =>
+                setTimeout(() => resolve({ done: true, value: undefined }), FINISH_GRACE_MS)
+              ),
+            ])
+          : await readPromise;
+        if (next.done) break;
+        if (!next.value) continue;
+        handleText(decoder.decode(next.value, { stream: true }));
+      }
+      handleText(decoder.decode());
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        /* ignore */
+      }
     }
     return;
   }
 
   if (body && typeof body[Symbol.asyncIterator] === 'function') {
-    for await (const chunk of body) {
-      if (state.finished) break;
-      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
-      handleText(text);
+    const iterator = (body as any)[Symbol.asyncIterator]();
+    // Như nhánh getReader: không thoát ngay khi finished để còn nhận event usage cuối,
+    // nhưng chốt bằng grace timer để không treo stream.
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      while (true) {
+        const { done, value }: any = await iterator.next();
+        if (done) break;
+        const text = typeof value === 'string' ? value : Buffer.from(value).toString('utf8');
+        handleText(text);
+        if (state.finished && !graceTimer) {
+          graceTimer = setTimeout(() => {
+            try {
+              iterator.return?.();
+            } catch {
+              /* ignore */
+            }
+          }, 2500);
+        }
+      }
+    } finally {
+      if (graceTimer) clearTimeout(graceTimer);
+      try {
+        iterator.return?.();
+      } catch {
+        /* ignore */
+      }
     }
     return;
   }

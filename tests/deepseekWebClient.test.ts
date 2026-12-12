@@ -5,6 +5,7 @@ import {
   clearDeepSeekProbeCache,
   createDeepSeekSseState,
   deepSeekProbeCacheKey,
+  generateContentDeepSeekWeb,
   getCachedDeepSeekProbe,
   isDeepSeekWebModel,
   keccak256,
@@ -321,3 +322,93 @@ describe('deepseekWebClient probe cache', () => {
   });
 });
 
+describe('deepseekWebClient.generateContentDeepSeekWeb — usage gửi SAU khi FINISHED', () => {
+  const SALT = 'salt-test';
+  const EXPIRE_AT = 1_700_000_600;
+  const ANSWER = 5;
+  const CHALLENGE = keccak256(`${SALT}_${EXPIRE_AT}_${ANSWER}`);
+  const originalFetch = (global as any).fetch;
+
+  const jsonResponse = (payload: any): any => ({
+    ok: true,
+    status: 200,
+    headers: new Map(),
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+  });
+
+  const sseResponse = (chunks: string[], gapMs = 25): any => {
+    const enc = new TextEncoder();
+    let i = 0;
+    const stream = new ReadableStream({
+      start(controller) {
+        const push = () => {
+          if (i >= chunks.length) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(enc.encode(chunks[i++]));
+          setTimeout(push, gapMs);
+        };
+        push();
+      },
+    });
+    return { ok: true, status: 200, body: stream, headers: new Map(), text: async () => '' };
+  };
+
+  afterEach(() => {
+    (global as any).fetch = originalFetch;
+  });
+
+  it('gom đủ content + token usage dù status FINISHED đến TRƯỚC event usage', async () => {
+    (global as any).fetch = jest.fn(async (url: any) => {
+      const u = String(url);
+      if (u.includes('chat_session/create')) {
+        return jsonResponse({ code: 0, data: { biz_data: { chat_session: { id: 'sess-1' } } } });
+      }
+      if (u.includes('create_pow_challenge')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            biz_data: {
+              challenge: {
+                algorithm: 'DeepSeekHashV1',
+                challenge: CHALLENGE,
+                salt: SALT,
+                expire_at: EXPIRE_AT,
+                difficulty: ANSWER,
+                signature: 'sig',
+                target_path: '/api/v0/chat/completion',
+              },
+            },
+          },
+        });
+      }
+      if (u.includes('/api/v0/chat/completion')) {
+        return sseResponse([
+          'data: {"v":{"response":{"status":"WIP","fragments":[{"type":"RESPONSE","content":""}]}}}\n\n',
+          'data: {"v":"Chào "}\n\n',
+          'data: {"v":"bạn"}\n\n',
+          'data: {"p":"response/status","o":"SET","v":"FINISHED"}\n\n',
+          'data: {"p":"accumulated_token_usage","o":"SET","v":5}\n\n',
+          'data: {"p":"prompt_token_usage","o":"SET","v":9}\n\n',
+        ]);
+      }
+      throw new Error('URL không mong đợi: ' + u);
+    });
+
+    const res = await generateContentDeepSeekWeb({
+      credential: { userToken: 'tok-real-shape', cookies: 'ds_session_id=abc', baseUrl: 'http://stub.local' } as any,
+      model: 'deepseek_web::default',
+      prompt: 'Xin chào',
+      timeoutMs: 10000,
+    });
+
+    expect(res.content).toBe('Chào bạn');
+    expect(res.finished).toBe(true);
+    // Điểm mấu chốt: usage phải lấy từ server, không được rơi về ước lượng
+    expect(res.usage.promptTokens).toBe(9);
+    expect(res.usage.completionTokens).toBe(5);
+    expect(res.usage.estimated).toBe(false);
+  });
+});
