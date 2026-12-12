@@ -216,8 +216,11 @@ export function unwrapDeepSeekUserToken(raw: string | null | undefined): string 
     try {
       const parsed = JSON.parse(trimmed);
       if (typeof parsed === 'string') return parsed.trim();
-      const candidate = parsed?.value ?? parsed?.token ?? parsed?.access_token ?? parsed?.userToken;
-      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      if (parsed && typeof parsed === 'object') {
+        const candidate = parsed?.value ?? parsed?.token ?? parsed?.access_token ?? parsed?.userToken;
+        // Wrapper JSON nhưng "value": null => khách chưa đăng nhập, KHÔNG được coi là token
+        return typeof candidate === 'string' ? candidate.trim() : '';
+      }
     } catch {
       /* không phải JSON -> coi là token trần */
     }

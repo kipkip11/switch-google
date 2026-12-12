@@ -1156,7 +1156,22 @@ function buildDeepSeekTokenExtractionScript() {
         const m = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
         if (m) email = m[0];
       } catch (_) {}
-      return JSON.stringify({ token, email, url: window.location.href });
+      // DeepSeek lưu userToken dạng wrapper JSON: {"value":"<jwt>"|null,"__version":"0"}
+      // value = null nghĩa là KHÁCH chưa đăng nhập -> phải trả rỗng, tránh lọt cổng kiểm tra.
+      let rawToken = token;
+      try {
+        if (rawToken && (rawToken.charAt(0) === '{' || rawToken.charAt(0) === '"')) {
+          const parsedTk = JSON.parse(rawToken);
+          if (typeof parsedTk === 'string') rawToken = parsedTk;
+          else if (parsedTk && typeof parsedTk === 'object') {
+            const v = parsedTk.value || parsedTk.token || parsedTk.access_token || '';
+            rawToken = typeof v === 'string' ? v : '';
+          }
+        }
+      } catch (_) {}
+      rawToken = (rawToken || '').trim();
+      if (rawToken.indexOf('{') === 0) rawToken = '';
+      return JSON.stringify({ token: rawToken, email, url: window.location.href });
     } catch (e) {
       return JSON.stringify({ token: '', email: '', error: String(e && e.message) });
     }
@@ -1288,6 +1303,9 @@ async function autoCaptureDeepSeekWebSession(timeoutMs = 180000, accountKey, opt
         const detectedCookies = {};
         let detectedEmail = '';
         let detectedToken = '';
+        let lastVerifiedToken = '';
+        let lastVerifyAt = 0;
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         while (Date.now() - startTime < timeoutMs) {
             if (session.aborted)
                 throw new Error(session.abortReason || 'Phiên đăng nhập đã bị hủy.');
@@ -1373,9 +1391,27 @@ async function autoCaptureDeepSeekWebSession(timeoutMs = 180000, accountKey, opt
                 }
             }
             catch (_) { }
-            // 3. Cổng hoàn tất: có ds_session_id + userToken
+            // 3. Cổng hoàn tất: có ds_session_id + userToken ĐÃ ĐĂNG NHẬP THẬT (không phải token khách)
             const sessionCookie = detectedCookies[deepseekWebClient_2.DEEPSEEK_SESSION_COOKIE_NAME];
-            if (sessionCookie && detectedToken) {
+            const realToken = (0, deepseekWebClient_2.unwrapDeepSeekUserToken)(detectedToken);
+            // Token khách của DeepSeek là wrapper {"value":null,...} -> unwrap ra rỗng.
+            // Token thật là JWT dài, nên chặn thêm ngưỡng độ dài để tránh mọi biến thể guest.
+            if (sessionCookie && realToken && realToken.length >= 40) {
+                const now = Date.now();
+                const tokenChanged = realToken !== lastVerifiedToken;
+                if (tokenChanged || now - lastVerifyAt >= 15000) {
+                    lastVerifiedToken = realToken;
+                    lastVerifyAt = now;
+                    const verify = await (0, deepseekWebClient_2.probeDeepSeekWebSession)({ userToken: realToken, cookies: Object.entries(detectedCookies).map(([k, v]) => `${k}=${v}`).join('; ') }, { timeoutMs: 15000 });
+                    if (!verify.alive) {
+                        await sleep(1000);
+                        continue;
+                    }
+                }
+                else {
+                    await sleep(1000);
+                    continue;
+                }
                 const cookieString = Object.entries(detectedCookies)
                     .map(([k, v]) => `${k}=${v}`)
                     .join('; ');

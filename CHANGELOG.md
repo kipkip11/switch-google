@@ -5,6 +5,24 @@ Tất cả các thay đổi đáng chú ý của dự án **Switch-Google** sẽ
 
 ---
 
+## [1.5.1] - 2026-12-12
+
+### 🐛 Sửa Lỗi (Bug Fixes)
+- **DeepSeek Web: đăng nhập Web Mode luôn báo lỗi `auth` ngay lập tức (không dùng được)**:
+  - Nguyên nhân gốc: khi mở `chat.deepseek.com` cho khách, DeepSeek tự tạo `ds_session_id` + `userToken` dạng wrapper `{"value":null,"__version":"0"}` sau ~2-3 giây. Cổng kiểm tra cũ chỉ cần "có cookie + có token" nên tưởng đã đăng nhập xong, lấy token `null` đó đi xác thực và nhận `INVALID_TOKEN` → API trả 400 ngay, không chờ người dùng đăng nhập.
+  - `unwrapDeepSeekUserToken()`: wrapper JSON không có `value` dùng được nay trả chuỗi rỗng thay vì trả nguyên chuỗi JSON (chặn mọi biến thể token khách).
+  - Script trích xuất token trong Chrome: tự unwrap `{"value": ...}` ngay tại trang, token khách trả về rỗng.
+  - Cổng hoàn tất trong `autoCaptureDeepSeekWebSession()`: yêu cầu token thật (độ dài ≥ 40) **và** xác thực online với DeepSeek (tối đa mỗi 15 giây/lần) trước khi kết thúc; nếu chưa đăng nhập thì tiếp tục chờ hết cửa sổ 180 giây và trả thông điệp "Hết thời gian chờ đăng nhập" thay vì lỗi xác thực mơ hồ.
+  - UI: thông điệp trạng thái nêu rõ cửa sổ chờ tối đa 3 phút.
+- **Daemon phục vụ UI bị "chết" trên cổng 1909 sau khi cập nhật CI/CD**: LaunchAgent `com.switchgoogle.daemon` rơi vào trạng thái crash-loop vì cổng bị tiến trình cũ giữ; nay dịch vụ được `launchctl kickstart -k` để nạp lại bản build mới (API DeepSeek Web hết 404).
+
+### ✅ Kiểm Thử
+- `npx tsc -p tsconfig.json --noEmit`: sạch.
+- `npm test`: **177/177** test PASS (cập nhật ca kiểm thử `unwrapDeepSeekUserToken` theo ngữ nghĩa "token khách = rỗng").
+- Kiểm chứng thực tế: capture mới chờ đúng 14/14 giây rồi báo `Hết thời gian chờ đăng nhập DeepSeek Web` (trước khi sửa: chết sau 2-4 giây với `INVALID_TOKEN`).
+
+---
+
 ## [1.5.0] - 2026-12-12
 
 ### 🚀 Tính Năng Mới (Features)

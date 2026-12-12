@@ -75,7 +75,10 @@ describe('deepseekWebClient token & header', () => {
     expect(unwrapDeepSeekUserToken('  raw-token  ')).toBe('raw-token');
     expect(unwrapDeepSeekUserToken('')).toBe('');
     expect(unwrapDeepSeekUserToken(undefined)).toBe('');
-    expect(unwrapDeepSeekUserToken('{"__version":"0"}')).toBe('{"__version":"0"}'.trim());
+    // Wrapper JSON nhưng không có value dùng được = token khách chưa đăng nhập -> phải rỗng
+    expect(unwrapDeepSeekUserToken('{"__version":"0"}')).toBe('');
+    expect(unwrapDeepSeekUserToken('{"value":null,"__version":"0"}')).toBe('');
+    expect(unwrapDeepSeekUserToken('{"value":""}')).toBe('');
   });
 
   it('chuẩn hoá cookie từ string / object / mảng CDP', () => {

@@ -1028,7 +1028,7 @@
     if (btn) btn.disabled = true;
     if (statusDiv) {
       statusDiv.style.display = 'block';
-      statusDiv.textContent = 'Đang mở Chrome... Hãy đăng nhập chat.deepseek.com trên cửa sổ vừa mở.';
+      statusDiv.textContent = 'Đang mở Chrome... Hãy đăng nhập chat.deepseek.com trên cửa sổ vừa mở (tối đa 3 phút).';
     }
     window.SG.toast('Đang khởi chạy đăng nhập DeepSeek Web...');
     try {
