@@ -1555,7 +1555,7 @@ export async function autoCaptureDeepSeekWebSession(
           email: detectedEmail || (accountKey || '').trim() || `deepseek-web-${Date.now().toString(36)}`,
           cookies: cookieString,
           snlm0e: '',
-          userToken: detectedToken,
+          userToken: realToken,
         };
       }
 

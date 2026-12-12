@@ -1419,7 +1419,7 @@ async function autoCaptureDeepSeekWebSession(timeoutMs = 180000, accountKey, opt
                     email: detectedEmail || (accountKey || '').trim() || `deepseek-web-${Date.now().toString(36)}`,
                     cookies: cookieString,
                     snlm0e: '',
-                    userToken: detectedToken,
+                    userToken: realToken,
                 };
             }
             await new Promise((r) => setTimeout(r, 1000));
