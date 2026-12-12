@@ -12,7 +12,7 @@ export interface TokenData {
   expiry_date?: number | null;
 }
 
-export type ProfileType = 'oauth' | 'api_key' | 'token' | 'web_session' | 'agy_acp';
+export type ProfileType = 'oauth' | 'api_key' | 'token' | 'web_session' | 'deepseek_web_session' | 'agy_acp';
 
 export interface GoogleProfile {
   name: string;

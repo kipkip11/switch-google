@@ -5,6 +5,30 @@ Tất cả các thay đổi đáng chú ý của dự án **Switch-Google** sẽ
 
 ---
 
+## [1.5.0] - 2026-12-12
+
+### 🚀 Tính Năng Mới (Features)
+- **DeepSeek Web Provider (Đăng nhập Web, Không Cần API Key)**:
+  - Thêm loại profile `deepseek_web_session`: đăng nhập trực tiếp `chat.deepseek.com` qua Chrome CDP Bridge, tự động thu `userToken` + cookie phiên và mã hóa AES-256-GCM như các profile khác.
+  - **Tab "DeepSeek Web" mới** trong modal Add Provider của Dashboard: nhập tên cổng tùy chọn → bấm *Đăng Nhập DeepSeek Web* → cửa sổ Chrome mở ra để đăng nhập; API **tuyệt đối không nhận/không trả mật khẩu**.
+  - Danh sách tài khoản hiển thị **masked** (`alive` / hết phiên), có nút kiểm tra phiên, đăng nhập bổ sung và xóa tài khoản.
+  - Model id mới: `deepseek_web::default` (chat nhanh) và `deepseek_web::expert` (suy luận sâu, trả cả `reasoning_content`).
+  - `/v1/models` chỉ expose `deepseek_web::*` khi đã có ít nhất 1 tài khoản web đăng nhập.
+- **Không fallback chéo provider khi phiên hết hạn**: trả lỗi rõ ràng `401` *"DeepSeek Web session expired, re-login required"* (hoặc `503` khi bị WAF challenge) thay vì âm thầm rơi xuống OpenRouter/Meta/Google.
+- **Tool Calling qua cầu ACP**: khi client gửi `tools`, prompt được dựng qua `buildAcpPromptBlocksFromOpenAIMessages` và bóc `tool_calls` chuẩn OpenAI (`finish_reason: "tool_calls"`); stream delta thô bị chặn để không lộ marker nội bộ ra client.
+- **Usage Tracking theo tài khoản web**: ghi nhận prompt/completion token, latency, trạng thái vào Usage Tracker như các provider khác.
+
+### 🛡️ Sửa Lỗi & Gia Cố (Fixes & Hardening)
+- **Định tuyến model chặt**: `isDeepSeekWebModel()` bắt buộc tiền tố `deepseek_web::` — trước đó alias trần như `deepseek-chat` có thể bị DeepSeek Web "chiếm" mất của provider khác (lỗi do test phát hiện).
+- **Dọn preset legacy**: `getProviders()` tự lọc bỏ preset API-key `deepseek_web` còn sót trong `settings` JSON cũ, tránh xung đột giữa 2 cơ chế.
+- **Không rò rỉ bí mật**: cache key probe là hash (không chứa token/tên tài khoản); API chỉ trả descriptor masked.
+
+### 🧪 Kiểm Thử
+- Thêm `tests/deepseekWebClient.test.ts` (client + Keccak-256 thuần TS, không thêm dependency) và `tests/deepseekWebRouting.test.ts` (registry/model id/ánh xạ lỗi/không rò token).
+- Toàn bộ suite: **20/20 test suites, 177/177 tests PASS**; `tsc --noEmit` và `npm run build` sạch.
+
+---
+
 ## [1.3.1] - 2026-11-19
 
 ### 🚀 Tính Năng Mới (Features)

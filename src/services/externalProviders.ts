@@ -201,7 +201,9 @@ export class ExternalProviderManager {
         }
       }
       const merged = Array.from(existingMap.values()).sort((a, b) => a.priority - b.priority);
-      return merged;
+      // Phòng vệ: preset API-key `deepseek_web` (nếu còn sót trong settings JSON cũ) không bao giờ được expose lại.
+      // DeepSeek Web giờ là provider đăng nhập web riêng (deepseek_web::<model>), không phải external provider.
+      return merged.filter((p) => p && p.id !== 'deepseek_web');
     } catch {
       return DEFAULT_PROVIDERS;
     }

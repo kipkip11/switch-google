@@ -36,6 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.countAliveDeepSeekWebAccounts = countAliveDeepSeekWebAccounts;
 exports.diagnoseComboModel = diagnoseComboModel;
 exports.startApiServer = startApiServer;
 const express_1 = __importDefault(require("express"));
@@ -47,6 +48,7 @@ const openaiAdapter_1 = require("./openaiAdapter");
 const tracker_1 = require("../usage/tracker");
 const daemon_1 = require("../services/daemon");
 const webAuthAutomator_1 = require("../services/webAuthAutomator");
+const deepseekWebClient_1 = require("../services/deepseekWebClient");
 const mitmServer_1 = require("../mitm/mitmServer");
 const certManager_1 = require("../mitm/certManager");
 const dnsManager_1 = require("../mitm/dnsManager");
@@ -95,8 +97,45 @@ function setupUpstreamDirectDns() {
         console.warn('[DirectDNS] Warning: Could not set global undici dispatcher:', e.message);
     }
 }
+/**
+ * Đếm số tài khoản DeepSeek Web còn dùng được, CHỈ dựa vào probe cache (không gọi mạng).
+ * - Có cache & alive -> sống.
+ * - Chưa từng probe -> coi là khả dụng (optimistic) để model hiện ngay sau khi đăng nhập.
+ * - Cache báo lỗi auth/waf -> chết.
+ */
+function countAliveDeepSeekWebAccounts(accounts) {
+    let alive = 0;
+    for (const acc of accounts) {
+        if (!acc?.userToken)
+            continue;
+        const cached = (0, deepseekWebClient_1.getCachedDeepSeekProbe)((0, deepseekWebClient_1.deepSeekProbeCacheKey)(acc.name, acc.userToken));
+        if (!cached)
+            alive += 1;
+        else if (cached.alive)
+            alive += 1;
+        else if (cached.reason === 'error')
+            alive += 1;
+    }
+    return alive;
+}
 function diagnoseComboModel(modelSpec, ctx) {
-    // 0. Nhận diện Antigravity ACP chính chủ (agy::*, agy_acp::*, agy_cli::*, antigravity_cli::*)
+    // 0. DeepSeek Web (deepseek_web::*) — chỉ nhận diện đúng prefix, không chiếm alias của provider khác
+    const deepseekWebSpec = modelSpec.startsWith('deepseek_web::') ? (0, deepseekWebClient_1.parseDeepSeekWebModelSpec)(modelSpec) : null;
+    if (deepseekWebSpec) {
+        const alive = ctx.deepseekWebAccountsAlive ?? 0;
+        return {
+            model: modelSpec,
+            route: 'deepseek_web',
+            providerId: 'deepseek_web',
+            providerName: alive > 0
+                ? `DeepSeek Web (${alive} tài khoản web còn sống)`
+                : 'Chưa đăng nhập tài khoản DeepSeek Web',
+            resolvedModel: deepseekWebSpec.modelType,
+            safeOfficial: true,
+            ready: alive > 0
+        };
+    }
+    // 1. Nhận diện Antigravity ACP chính chủ (agy::*, agy_acp::*, agy_cli::*, antigravity_cli::*)
     const agySpec = (0, agyCliProvider_1.parseAgyModelSpec)(modelSpec);
     if (agySpec.isAgy) {
         const acpModelId = (0, agyCliProvider_1.toAcpModelId)(agySpec);
@@ -1643,10 +1682,14 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         const hasOfficialApiKey = profiles.some((p) => p.type === 'api_key');
         const hasAgyCli = Boolean((0, agyCliProvider_1.resolveAgyBinaryPath)());
         const hasAgyAcpAccounts = profiles.some((p) => p.type === 'agy_acp');
+        const deepseekWebAccounts = countAliveDeepSeekWebAccounts(manager.listDeepSeekWebProfilesForProbe());
         res.json({
             hasOfficialApiKey,
             hasAgyCli,
             hasAgyAcpAccounts,
+            deepseekWebAccounts,
+            // Chỉ expose model DeepSeek Web khi có ít nhất 1 tài khoản còn sống (dựa trên probe cache, không gọi mạng)
+            deepseekWeb: deepseekWebAccounts > 0 ? [...deepseekWebClient_1.DEEPSEEK_WEB_MODELS] : [],
             agy: hasAgyCli ? agyCliProvider_1.DEFAULT_AGY_MODELS.map((m) => `agy::${m}`) : [],
             officialGoogle: [
                 'google_official::gemini-2.5-pro',
@@ -1734,11 +1777,6 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         catch (err) {
             res.status(500).json({ error: err.message });
         }
-    });
-    app.post('/api/providers/:id', (req, res) => {
-        const sqlite = manager.getStorage().getSqlite();
-        const updated = externalProviders_1.ExternalProviderManager.updateProvider(sqlite, req.params.id, req.body);
-        res.json({ success: true, providers: updated });
     });
     // Test live connection to an External Provider
     app.post('/api/providers/test', async (req, res) => {
@@ -1836,6 +1874,11 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
                 error: err.name === 'TimeoutError' ? 'Hết thời gian chờ phản hồi (Timeout > 10s)' : (err.message || 'Lỗi kết nối')
             });
         }
+    });
+    app.post('/api/providers/:id', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const updated = externalProviders_1.ExternalProviderManager.updateProvider(sqlite, req.params.id, req.body);
+        res.json({ success: true, providers: updated });
     });
     app.delete('/api/providers/:id', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
@@ -2053,6 +2096,127 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             cancelled,
             message: cancelled ? 'Đã hủy và dọn dẹp phiên đăng nhập cũ thành công.' : 'Không có phiên đăng nhập nào đang chạy.'
         });
+    });
+    /* ================= DeepSeek Web — đăng nhập tài khoản web (không API key) ================= */
+    /** Danh sách tài khoản DeepSeek Web + trạng thái sống (theo probe cache, không gọi mạng). */
+    function collectDeepSeekWebAccounts() {
+        const probeList = manager.listDeepSeekWebProfilesForProbe();
+        const aliveMap = new Map();
+        for (const acc of probeList) {
+            const cached = (0, deepseekWebClient_1.getCachedDeepSeekProbe)((0, deepseekWebClient_1.deepSeekProbeCacheKey)(acc.name, acc.userToken));
+            // Chưa probe -> optimistic; lỗi mạng tạm thời -> vẫn coi là sống; chỉ auth/waf mới là chết
+            const alive = !cached ? true : cached.alive || cached.reason === 'error';
+            aliveMap.set(acc.name, alive);
+        }
+        return manager.listDeepSeekWebDescriptors().map((acc) => ({
+            ...acc,
+            alive: aliveMap.get(acc.name) ?? false
+        }));
+    }
+    app.get('/api/providers/deepseek-web/accounts', (_req, res) => {
+        res.json({ accounts: collectDeepSeekWebAccounts(), models: [...deepseekWebClient_1.DEEPSEEK_WEB_MODELS] });
+    });
+    app.get('/api/providers/deepseek-web/status', (_req, res) => {
+        const accounts = collectDeepSeekWebAccounts();
+        const aliveCount = accounts.filter((a) => a.alive).length;
+        res.json({
+            provider: 'deepseek_web',
+            models: [...deepseekWebClient_1.DEEPSEEK_WEB_MODELS],
+            activeCapture: (0, webAuthAutomator_1.getActiveWebCaptureStatus)(),
+            accounts,
+            aliveCount,
+            ready: aliveCount > 0
+        });
+    });
+    // Mở Chrome cô lập để user tự đăng nhập chat.deepseek.com, rồi bắt cookie + userToken.
+    // BẢO MẬT: tuyệt đối không nhận/không trả mật khẩu.
+    app.post('/api/providers/deepseek-web/login', async (req, res) => {
+        const forceRestart = !!req.body?.forceRestart;
+        const active = (0, webAuthAutomator_1.getActiveWebCaptureStatus)();
+        if (active.active && !forceRestart) {
+            return res.status(409).json({
+                error: 'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc bấm "Hủy & Mở Lại".',
+                activeSession: active
+            });
+        }
+        if (req.body && (typeof req.body.password !== 'undefined' || typeof req.body.token !== 'undefined')) {
+            return res.status(400).json({
+                error: 'Endpoint này không nhận mật khẩu/token: hãy đăng nhập trực tiếp trong cửa sổ Chrome vừa mở.'
+            });
+        }
+        const requestedName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+        try {
+            const captured = await (0, webAuthAutomator_1.autoCaptureDeepSeekWebSession)(180000, requestedName || undefined, { forceRestart });
+            const userToken = String(captured.userToken || '').trim();
+            if (!userToken) {
+                return res.status(400).json({ error: 'Không đọc được userToken DeepSeek Web. Hãy chắc chắn bạn đã đăng nhập xong.' });
+            }
+            // Xác thực phiên thật trước khi lưu — tránh lưu token chết vào profile
+            const accountName = requestedName || `deepseek-web-${Date.now().toString(36)}`;
+            const cacheKey = (0, deepseekWebClient_1.deepSeekProbeCacheKey)(accountName, userToken);
+            const probe = await (0, deepseekWebClient_1.probeDeepSeekWebSession)({ userToken, cookies: captured.cookies }, { cacheKey, timeoutMs: 25000 });
+            if (!probe.alive) {
+                return res.status(400).json({
+                    error: `Không xác thực được phiên DeepSeek Web (${probe.reason}). Hãy đăng nhập lại rồi thử lại.`,
+                    probe
+                });
+            }
+            const saved = manager.addDeepSeekWebSessionProfile(accountName, {
+                userToken,
+                cookies: captured.cookies,
+                email: captured.email
+            });
+            res.json({
+                success: true,
+                account: { name: saved.name, email: saved.email, planTier: saved.planTier, hasUserToken: true },
+                probe,
+                models: [...deepseekWebClient_1.DEEPSEEK_WEB_MODELS]
+            });
+        }
+        catch (err) {
+            res.status(500).json({ error: err?.message || 'Lỗi đăng nhập DeepSeek Web.' });
+        }
+    });
+    app.post('/api/providers/deepseek-web/cancel', (_req, res) => {
+        const cancelled = (0, webAuthAutomator_1.cancelActiveWebCapture)('Người dùng chủ động hủy phiên đăng nhập DeepSeek Web.');
+        res.json({
+            success: true,
+            cancelled,
+            message: cancelled ? 'Đã hủy phiên đăng nhập DeepSeek Web.' : 'Không có phiên đăng nhập nào đang chạy.'
+        });
+    });
+    // Probe (gọi mạng) để kiểm tra tài khoản còn sống hay cần đăng nhập lại
+    app.post('/api/providers/deepseek-web/test', async (req, res) => {
+        const targetName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+        try {
+            const all = manager.listDeepSeekWebProfilesForProbe();
+            const targets = targetName ? all.filter((a) => a.name === targetName) : all;
+            if (targets.length === 0) {
+                return res.status(404).json({ error: targetName ? `Không có tài khoản DeepSeek Web [${targetName}].` : 'Chưa có tài khoản DeepSeek Web nào.' });
+            }
+            const results = [];
+            for (const acc of targets) {
+                const cacheKey = (0, deepseekWebClient_1.deepSeekProbeCacheKey)(acc.name, acc.userToken);
+                const outcome = await (0, deepseekWebClient_1.probeDeepSeekWebSession)({ userToken: acc.userToken, cookies: acc.cookies }, { cacheKey, timeoutMs: 25000 });
+                results.push({ name: acc.name, alive: outcome.alive, reason: outcome.reason, error: outcome.error || '' });
+            }
+            res.json({ success: true, results, aliveCount: results.filter((r) => r.alive).length });
+        }
+        catch (err) {
+            res.status(500).json({ error: err?.message || 'Lỗi kiểm tra tài khoản DeepSeek Web.' });
+        }
+    });
+    app.delete('/api/providers/deepseek-web/accounts/:name', (req, res) => {
+        const name = decodeURIComponent(req.params.name || '');
+        const raw = manager.listDeepSeekWebProfilesForProbe().find((a) => a.name === name);
+        if (raw) {
+            (0, deepseekWebClient_1.clearDeepSeekProbeCache)((0, deepseekWebClient_1.deepSeekProbeCacheKey)(raw.name, raw.userToken));
+        }
+        const removed = manager.deleteProfile(name);
+        if (!removed) {
+            return res.status(404).json({ error: `Không tìm thấy tài khoản [${name}].` });
+        }
+        res.json({ success: true, message: `Đã xoá tài khoản DeepSeek Web [${name}].` });
     });
     // Tự động mở Google Login và bắt Cookie Gemini Web Mode (1-Click OAuth Web Mode)
     app.post('/api/login/web', async (req, res) => {

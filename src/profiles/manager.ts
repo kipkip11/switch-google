@@ -10,6 +10,35 @@ import {
   AgyPoolAccountDescriptor,
   resolveIsolatedAgyProfileDirs
 } from '../services/agyAcpPool';
+import { unwrapDeepSeekUserToken, DEEPSEEK_SESSION_COOKIE_NAME } from '../services/deepseekWebClient';
+
+/** Tài khoản DeepSeek Web đã che bí mật — dùng cho UI/API. */
+export interface DeepSeekWebAccountDescriptor {
+  name: string;
+  email: string;
+  planTier: string;
+  hasUserToken: boolean;
+  maskedUserToken: string;
+  cookieCount: number;
+  hasSessionCookie: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function maskDeepSeekSecret(value: string): string {
+  const raw = String(value || '');
+  if (!raw) return '';
+  if (raw.length <= 8) return '••••';
+  return `••••${raw.slice(-4)}`;
+}
+
+function countCookiePairs(cookieHeader: string): number {
+  if (!cookieHeader) return 0;
+  return cookieHeader
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean).length;
+}
 
 export interface KeychainBackupData {
   existed: boolean;
@@ -151,6 +180,9 @@ export class ProfileManager {
 
       if (type === 'api_key') {
         expiresAt = 'API Key Vĩnh Viễn';
+      } else if (type === 'deepseek_web_session') {
+        // Session web DeepSeek: không có expiry_date, chỉ mất hiệu lực khi user đăng xuất/đổi mật khẩu
+        expiresAt = 'Session Web (không hết hạn)';
       } else if (prof.tokens.expiry_date) {
         isExpired = prof.tokens.expiry_date <= Date.now();
         expiresAt = new Date(prof.tokens.expiry_date).toLocaleString();
@@ -567,6 +599,100 @@ export class ProfileManager {
     this.storage.save(data);
     try { this.storage.createLocalSnapshot('auto-add-cookie'); } catch (_) {}
     return profile;
+  }
+
+  /**
+   * Thêm/cập nhật tài khoản DeepSeek Web (đăng nhập chat.deepseek.com, KHÔNG phải API key).
+   * - `tokens.access_token` giữ `userToken` (Bearer của API web) đã unwrap.
+   * - `cookies` giữ cookie domain deepseek.com (có `ds_session_id`).
+   */
+  public addDeepSeekWebSessionProfile(
+    name: string,
+    input: { userToken: string; cookies?: string; email?: string }
+  ): GoogleProfile {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      throw new Error('Tên tài khoản DeepSeek Web không được để trống.');
+    }
+    const userToken = unwrapDeepSeekUserToken(input?.userToken);
+    if (!userToken) {
+      throw new Error('Không có userToken DeepSeek Web để lưu (hãy đăng nhập lại).');
+    }
+
+    const data = this.storage.load();
+    const existing = data.profiles[cleanName];
+    const resolvedEmail =
+      String(input?.email || '').trim() || existing?.email || `${cleanName}@deepseek-web.local`;
+
+    const profile: GoogleProfile = {
+      name: cleanName,
+      email: resolvedEmail,
+      type: 'deepseek_web_session',
+      cookies: String(input?.cookies || ''),
+      planTier: 'DeepSeek Web',
+      tokens: {
+        access_token: userToken,
+        token_type: 'Bearer',
+        expiry_date: null
+      },
+      deviceProfile: existing?.deviceProfile,
+      createdAt: existing?.createdAt || Date.now(),
+      updatedAt: Date.now()
+    };
+
+    data.profiles[cleanName] = profile;
+    if (!data.activeProfile) {
+      data.activeProfile = cleanName;
+    }
+
+    this.storage.save(data);
+    try { this.storage.createLocalSnapshot('auto-add-deepseek-web'); } catch (_) {}
+    this.tokenCache.delete(cleanName);
+    return profile;
+  }
+
+  /** Danh sách tài khoản DeepSeek Web (token/cookie đã che — an toàn để trả ra API/UI). */
+  public listDeepSeekWebDescriptors(): DeepSeekWebAccountDescriptor[] {
+    const data = this.storage.load();
+    const result: DeepSeekWebAccountDescriptor[] = [];
+    for (const [name, prof] of Object.entries(data.profiles)) {
+      if (prof.type !== 'deepseek_web_session') continue;
+      const token = unwrapDeepSeekUserToken(prof.tokens?.access_token || '');
+      const cookies = prof.cookies || '';
+      result.push({
+        name,
+        email: prof.email || '',
+        planTier: prof.planTier || 'DeepSeek Web',
+        hasUserToken: Boolean(token),
+        maskedUserToken: maskDeepSeekSecret(token),
+        cookieCount: countCookiePairs(cookies),
+        hasSessionCookie: new RegExp(`(?:^|;\\s*)${DEEPSEEK_SESSION_COOKIE_NAME}=`).test(cookies),
+        createdAt: prof.createdAt || 0,
+        updatedAt: prof.updatedAt || prof.createdAt || 0
+      });
+    }
+    return result.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** Alias ngắn gọn cho API/UI. */
+  public getDeepSeekWebAccounts(): DeepSeekWebAccountDescriptor[] {
+    return this.listDeepSeekWebDescriptors();
+  }
+
+  /**
+   * Dữ liệu thô (có token) CHỈ dùng nội bộ server để probe/gọi upstream.
+   * Tuyệt đối không trả trực tiếp ra HTTP response.
+   */
+  public listDeepSeekWebProfilesForProbe(): Array<{ name: string; email: string; userToken: string; cookies: string }> {
+    const data = this.storage.load();
+    const result: Array<{ name: string; email: string; userToken: string; cookies: string }> = [];
+    for (const [name, prof] of Object.entries(data.profiles)) {
+      if (prof.type !== 'deepseek_web_session') continue;
+      const userToken = unwrapDeepSeekUserToken(prof.tokens?.access_token || '');
+      if (!userToken) continue;
+      result.push({ name, email: (prof as any).email || '', userToken, cookies: prof.cookies || '' });
+    }
+    return result;
   }
 
   /**
@@ -1106,6 +1232,23 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
         access_token: prof.apiKey || '',
         expiry_date: null
       };
+      this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
+      return result;
+    }
+
+    // DeepSeek Web PHẢI đứng trước nhánh `web_session`/`prof.cookies`,
+    // nếu không userToken sẽ bị trả về như cookie Google.
+    if (prof.type === 'deepseek_web_session') {
+      const result = {
+        profile: name,
+        email: prof.email,
+        type: 'deepseek_web_session' as ProfileType,
+        cookies: prof.cookies || '',
+        deviceProfile: prof.deviceProfile,
+        access_token: unwrapDeepSeekUserToken(prof.tokens?.access_token || ''),
+        userToken: unwrapDeepSeekUserToken(prof.tokens?.access_token || ''),
+        expiry_date: null
+      } as any;
       this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
       return result;
     }

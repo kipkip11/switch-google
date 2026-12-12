@@ -1596,6 +1596,7 @@ coding-agent --model gemini-3-flash</pre>
         <button class="modal-tab-btn" id="tab-modal-oauth" onclick="switchModalTab('oauth')">Google OAuth</button>
         <button class="modal-tab-btn" id="tab-modal-web" onclick="switchModalTab('web')">Web Tự Động</button>
         <button class="modal-tab-btn" id="tab-modal-key" onclick="switchModalTab('key')">API Key</button>
+        <button class="modal-tab-btn" id="tab-modal-dsweb" onclick="switchModalTab('dsweb')">DeepSeek Web</button>
         <button class="modal-tab-btn" id="tab-modal-cookie" onclick="switchModalTab('cookie')">Cookie</button>
         <button class="modal-tab-btn" id="tab-modal-token" onclick="switchModalTab('token')">Token</button>
       </div>
@@ -1653,6 +1654,24 @@ coding-agent --model gemini-3-flash</pre>
           <button type="submit" class="btn btn-primary">Lưu Cổng API Key</button>
         </div>
       </form>
+
+      <div id="m-pane-dsweb" style="display: none; flex-direction: column; gap: 12px;">
+        <div class="info-callout">
+          <strong>DeepSeek Web không cần API Key:</strong> Hệ thống mở Chrome để bạn đăng nhập <code>chat.deepseek.com</code>, sau đó tự thu nhận <code>userToken</code> + cookie phiên. Model dùng qua cổng nội bộ: <code>deepseek_web::default</code> (chat nhanh) và <code>deepseek_web::expert</code> (suy luận sâu).
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="m-dsweb-name">Tên cổng (tùy chọn)</label>
+          <input type="text" id="m-dsweb-name" class="input-control" placeholder="vd: deepseek-1" autocomplete="off" />
+        </div>
+        <button class="btn btn-primary" id="btn-dsweb-login" style="width: 100%;" onclick="executeAddDeepSeekWeb()">Đăng Nhập DeepSeek Web</button>
+        <div id="dsweb-login-status" style="display: none; font-size: 0.8rem; color: var(--brand-text); text-align: center;"></div>
+        <div class="field-group">
+          <label class="field-label">Tài khoản DeepSeek Web đã lưu</label>
+          <div id="dsweb-accounts-box" style="font-size: 0.78rem; padding: 8px 10px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-secondary);">
+            Đang tải danh sách tài khoản...
+          </div>
+        </div>
+      </div>
 
       <div id="m-pane-cookie" style="display: none; flex-direction: column; gap: 12px;">
         <div class="info-callout">

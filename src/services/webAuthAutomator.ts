@@ -11,6 +11,8 @@ export interface WebAuthResult {
   email: string;
   cookies: string;
   snlm0e: string;
+  /** Chỉ có với DeepSeek Web: giá trị `localStorage.userToken` (dùng làm Bearer). */
+  userToken?: string;
 }
 
 export interface CdpClient {
@@ -116,6 +118,20 @@ export function getIsolatedAuthProfileDir(targetEmail?: string, baseHomeDir?: st
     ? crypto.createHash('sha256').update(normalizedEmail).digest('hex').slice(0, 12)
     : 'default';
   return path.join(profilesRoot, bucket);
+}
+
+/**
+ * Bucket profile Chrome riêng cho DeepSeek Web: ~/.switch-google/deepseek_auth_profiles/<sha12(accountKey)>.
+ * Tách khỏi bucket Google để cookie/quota không nhiễm chéo giữa 2 nhà cung cấp.
+ */
+export function getDeepSeekAuthProfileDir(accountKey?: string, baseHomeDir?: string): string {
+  const home = baseHomeDir || os.homedir();
+  const root = path.join(home, '.switch-google', 'deepseek_auth_profiles');
+  const normalized = (accountKey || '').trim().toLowerCase();
+  const bucket = normalized
+    ? crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 12)
+    : 'default';
+  return path.join(root, bucket);
 }
 
 /**
@@ -1191,6 +1207,363 @@ export async function autoCaptureGeminiWebSession(
       }
     } catch (_) {}
     // MAC-26 Race Guard: Chỉ dọn tiến trình bám vào profileDir nếu chưa có phiên mới chạy trên cùng profileDir
+    if (canCleanupProfileDir) {
+      cleanupOrphanAuthChrome(profileDir);
+    }
+  }
+}
+
+/* ========================================================================== */
+/* DeepSeek Web — đăng nhập bằng tài khoản web (không dùng API key)            */
+/* ========================================================================== */
+
+export const DEEPSEEK_WEB_START_URL = 'https://chat.deepseek.com/';
+export { DEEPSEEK_SESSION_COOKIE_NAME } from './deepseekWebClient';
+import { DEEPSEEK_SESSION_COOKIE_NAME as DEEPSEEK_SESSION_COOKIE } from './deepseekWebClient';
+
+/** Cookie thuộc DeepSeek (chat.deepseek.com / .deepseek.com). */
+export function isDeepSeekCookieDomain(domain?: string): boolean {
+  if (!domain) return false;
+  return domain === 'deepseek.com' || domain.endsWith('.deepseek.com');
+}
+
+function httpGetJson(url: string, timeoutMs = 900): Promise<any> {
+  return new Promise((resolve) => {
+    const req = http.get(url, (res) => {
+      let data = '';
+      res.on('data', (d) => (data += d));
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(data));
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    });
+    req.on('error', () => resolve(null));
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+/** Script đọc `localStorage.userToken` (Bearer web) + email hiển thị trên trang. */
+export function buildDeepSeekTokenExtractionScript(): string {
+  return `(() => {
+    try {
+      let token = '';
+      try { token = localStorage.getItem('userToken') || ''; } catch (_) {}
+      if (!token) {
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i) || '';
+            if (/usertoken|user_token|access_token/i.test(k)) {
+              const v = localStorage.getItem(k) || '';
+              if (v) { token = v; break; }
+            }
+          }
+        } catch (_) {}
+      }
+      let email = '';
+      try {
+        const text = document.body ? document.body.innerText || '' : '';
+        const m = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
+        if (m) email = m[0];
+      } catch (_) {}
+      return JSON.stringify({ token, email, url: window.location.href });
+    } catch (e) {
+      return JSON.stringify({ token: '', email: '', error: String(e && e.message) });
+    }
+  })()`;
+}
+
+/**
+ * Mở Chrome CDP cô lập, chờ user đăng nhập chat.deepseek.com, rồi bắt:
+ *   - cookie domain deepseek.com (bắt buộc có `ds_session_id`)
+ *   - `localStorage.userToken` (Bearer cho API web)
+ *
+ * Không sửa đổi hành vi `autoCaptureGeminiWebSession`; dùng chung
+ * activeCaptureSession (nên Huỷ/Mở Lại áp dụng cho cả 2 provider).
+ */
+export async function autoCaptureDeepSeekWebSession(
+  timeoutMs = 180000,
+  accountKey?: string,
+  options?: { forceRestart?: boolean }
+): Promise<WebAuthResult> {
+  const chromePath = findChromiumExecutable();
+  if (!chromePath) {
+    throw new Error('Không tìm thấy Google Chrome hoặc trình duyệt Chromium trên máy để tự động đăng nhập.');
+  }
+
+  if (activeCaptureSession) {
+    const elapsed = Date.now() - activeCaptureSession.startedAt;
+    const isStale =
+      elapsed > 185000 || !activeCaptureSession.browserProcess || activeCaptureSession.browserProcess.killed;
+    if (options?.forceRestart || isStale) {
+      cancelActiveWebCapture('Phiên đăng nhập trước đã được dọn dẹp để mở phiên mới.');
+      await new Promise((r) => setTimeout(r, 350));
+    } else {
+      throw new Error(
+        'Đang có một tiến trình đăng nhập Web Mode khác đang mở. Vui lòng hoàn tất hoặc bấm "Hủy & Mở Lại".'
+      );
+    }
+  }
+
+  const desktopUser = resolveDesktopUserExec();
+  const switchGoogleRoot = path.join(desktopUser.homedir, '.switch-google');
+  const profileDir = getDeepSeekAuthProfileDir(accountKey, desktopUser.homedir);
+  ensureOwnedDirectoryHierarchy(profileDir, switchGoogleRoot, desktopUser.uid, desktopUser.gid);
+  cleanupOrphanAuthChrome(profileDir);
+
+  const session: ActiveCaptureSession = {
+    id: `dscap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    targetEmail: accountKey,
+    profileDir,
+    startedAt: Date.now(),
+    browserProcess: null,
+    cdpClient: null,
+    aborted: false,
+  };
+  activeCaptureSession = session;
+
+  let browserProcess: ChildProcess | null = null;
+  let cdpClient: CdpClient | null = null;
+  let cdpPort = 0;
+
+  try {
+    const runningAsRootWithoutDrop =
+      process.platform === 'linux' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() === 0 &&
+      !desktopUser.uid;
+
+    const launchArgs = buildChromeLaunchArgs(profileDir, DEEPSEEK_WEB_START_URL, {
+      platform: process.platform,
+      isRootWithoutDrop: runningAsRootWithoutDrop,
+    });
+
+    const isDarwinRoot =
+      process.platform === 'darwin' &&
+      typeof process.getuid === 'function' &&
+      process.getuid() === 0 &&
+      !!desktopUser.uid &&
+      !!desktopUser.username;
+
+    let spawnError: any = null;
+
+    if (isDarwinRoot) {
+      browserProcess = spawn(
+        'launchctl',
+        ['asuser', String(desktopUser.uid), 'sudo', '-n', '-H', '-u', desktopUser.username!, chromePath, ...launchArgs],
+        {
+          detached: true,
+          stdio: 'ignore',
+          env: { ...process.env, HOME: desktopUser.homedir, USER: desktopUser.username },
+        }
+      );
+    } else {
+      const spawnOpts: any = {
+        detached: process.platform !== 'win32',
+        stdio: 'ignore',
+        env: { ...process.env, HOME: desktopUser.homedir },
+      };
+      if (desktopUser.uid && desktopUser.gid) {
+        spawnOpts.uid = desktopUser.uid;
+        spawnOpts.gid = desktopUser.gid;
+      }
+      browserProcess = spawn(chromePath, launchArgs, spawnOpts);
+    }
+    session.browserProcess = browserProcess;
+    browserProcess.on('error', (err) => {
+      spawnError = err;
+    });
+
+    if (os.platform() === 'darwin') {
+      try {
+        execFile('osascript', ['-e', 'tell application "Google Chrome" to activate'], () => {});
+      } catch (_) {}
+    }
+
+    let wsUrl: string | null = null;
+    const activePortFile = path.join(profileDir, 'DevToolsActivePort');
+    const startWait = Date.now();
+
+    while (Date.now() - startWait < 18000) {
+      if (session.aborted) throw new Error(session.abortReason || 'Phiên đăng nhập đã bị hủy.');
+      if (spawnError) throw new Error(`Không thể khởi động trình duyệt: ${spawnError?.message || spawnError}`);
+
+      if (fs.existsSync(activePortFile)) {
+        try {
+          const content = fs.readFileSync(activePortFile, 'utf8').trim().split('\n');
+          const portNum = parseInt(content[0], 10);
+          const wsPath = (content[1] || '').trim();
+          if (portNum > 0 && wsPath) {
+            cdpPort = portNum;
+            wsUrl = `ws://127.0.0.1:${portNum}${wsPath}`;
+            break;
+          }
+        } catch (_) {}
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    if (!wsUrl || cdpPort === 0) {
+      throw new Error('Không thể kết nối Chrome DevTools Protocol (quá thời gian chờ 15s).');
+    }
+
+    cdpClient = await connectCdp(wsUrl);
+    session.cdpClient = cdpClient;
+
+    try {
+      await cdpClient.send('Storage.enable');
+    } catch (_) {}
+    try {
+      await cdpClient.send('Network.enable');
+    } catch (_) {}
+
+    const startTime = Date.now();
+    const detectedCookies: { [k: string]: string } = {};
+    let detectedEmail = '';
+    let detectedToken = '';
+
+    while (Date.now() - startTime < timeoutMs) {
+      if (session.aborted) throw new Error(session.abortReason || 'Phiên đăng nhập đã bị hủy.');
+      if (browserProcess.killed) {
+        throw new Error('Người dùng đã đóng cửa sổ trình duyệt trước khi hoàn tất đăng nhập.');
+      }
+      if (browserProcess.exitCode !== null) {
+        const cdpStillAlive = await isCdpAlive(cdpPort);
+        if (!cdpStillAlive) {
+          throw new Error('Người dùng đã đóng cửa sổ trình duyệt trước khi hoàn tất đăng nhập.');
+        }
+      }
+
+      // 1. Cookie qua Storage/Network domain-level
+      try {
+        const storageRes = await cdpClient.send('Storage.getCookies');
+        if (storageRes && Array.isArray(storageRes.cookies)) {
+          for (const c of storageRes.cookies) {
+            if (isDeepSeekCookieDomain(c.domain)) detectedCookies[c.name] = c.value;
+          }
+        }
+      } catch (_) {
+        try {
+          const cookiesRes = await cdpClient.send('Network.getAllCookies');
+          if (cookiesRes && Array.isArray(cookiesRes.cookies)) {
+            for (const c of cookiesRes.cookies) {
+              if (isDeepSeekCookieDomain(c.domain)) detectedCookies[c.name] = c.value;
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 2. Đọc userToken trong tab chat.deepseek.com
+      try {
+        const pageTargets: any[] = (await httpGetJson(`http://127.0.0.1:${cdpPort}/json/list`)) || [];
+        const dsTab = pageTargets.find(
+          (t: any) => t.type === 'page' && t.url && t.url.includes('deepseek.com')
+        );
+
+        if (dsTab && dsTab.webSocketDebuggerUrl) {
+          let pageCdp: CdpClient | null = null;
+          try {
+            pageCdp = await connectCdp(dsTab.webSocketDebuggerUrl);
+            try {
+              const pageCookies = await pageCdp.send('Network.getCookies', {
+                urls: ['https://chat.deepseek.com', 'https://deepseek.com'],
+              });
+              if (pageCookies && Array.isArray(pageCookies.cookies)) {
+                for (const c of pageCookies.cookies) {
+                  if (isDeepSeekCookieDomain(c.domain)) detectedCookies[c.name] = c.value;
+                }
+              }
+            } catch (_) {}
+
+            const evalRes = await pageCdp.send('Runtime.evaluate', {
+              expression: buildDeepSeekTokenExtractionScript(),
+              returnByValue: true,
+            });
+            const rawValue = evalRes && evalRes.result ? evalRes.result.value : '';
+            if (typeof rawValue === 'string' && rawValue) {
+              try {
+                const info = JSON.parse(rawValue);
+                if (info && typeof info.token === 'string' && info.token.trim()) {
+                  detectedToken = info.token.trim();
+                }
+                if (info && info.email && !detectedEmail) {
+                  detectedEmail = sanitizeExtractedEmail(info.email) || String(info.email).trim();
+                }
+              } catch (_) {}
+            }
+          } catch (_) {
+          } finally {
+            if (pageCdp) {
+              try {
+                pageCdp.close();
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {}
+
+      // 3. Cổng hoàn tất: có ds_session_id + userToken
+      const sessionCookie = detectedCookies[DEEPSEEK_SESSION_COOKIE];
+      if (sessionCookie && detectedToken) {
+        const cookieString = Object.entries(detectedCookies)
+          .map(([k, v]) => `${k}=${v}`)
+          .join('; ');
+        return {
+          email: detectedEmail || (accountKey || '').trim() || `deepseek-web-${Date.now().toString(36)}`,
+          cookies: cookieString,
+          snlm0e: '',
+          userToken: detectedToken,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+
+    throw new Error(
+      'Hết thời gian chờ đăng nhập DeepSeek Web. Hãy đăng nhập tại chat.deepseek.com trong cửa sổ Chrome vừa mở rồi thử lại.'
+    );
+  } finally {
+    const canCleanupProfileDir = shouldCleanupProfileDirInFinally(session.id, profileDir);
+
+    if (activeCaptureSession && activeCaptureSession.id === session.id) {
+      activeCaptureSession = null;
+    }
+
+    try {
+      if (cdpClient) {
+        try {
+          await Promise.race([cdpClient.send('Browser.close'), new Promise((r) => setTimeout(r, 800))]);
+        } catch (_) {}
+        cdpClient.close();
+      }
+    } catch (_) {}
+
+    try {
+      if (browserProcess && !browserProcess.killed) {
+        if (process.platform === 'win32' && browserProcess.pid) {
+          try {
+            execFileSync('taskkill', ['/F', '/T', '/PID', String(browserProcess.pid)], {
+              windowsHide: true,
+              stdio: 'ignore',
+            });
+          } catch (_) {}
+        } else if (browserProcess.pid) {
+          try {
+            process.kill(-browserProcess.pid, 'SIGTERM');
+          } catch (_) {
+            try {
+              browserProcess.kill('SIGTERM');
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+
     if (canCleanupProfileDir) {
       cleanupOrphanAuthChrome(profileDir);
     }

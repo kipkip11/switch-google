@@ -42,6 +42,23 @@ const storage_1 = require("../auth/storage");
 const oauth_1 = require("../auth/oauth");
 const freeProxyPool_1 = require("../services/freeProxyPool");
 const agyAcpPool_1 = require("../services/agyAcpPool");
+const deepseekWebClient_1 = require("../services/deepseekWebClient");
+function maskDeepSeekSecret(value) {
+    const raw = String(value || '');
+    if (!raw)
+        return '';
+    if (raw.length <= 8)
+        return '••••';
+    return `••••${raw.slice(-4)}`;
+}
+function countCookiePairs(cookieHeader) {
+    if (!cookieHeader)
+        return 0;
+    return cookieHeader
+        .split(';')
+        .map((p) => p.trim())
+        .filter(Boolean).length;
+}
 class ProfileManager {
     storage;
     oauthHandler;
@@ -118,6 +135,10 @@ class ProfileManager {
             let expiresAt = 'Không hết hạn';
             if (type === 'api_key') {
                 expiresAt = 'API Key Vĩnh Viễn';
+            }
+            else if (type === 'deepseek_web_session') {
+                // Session web DeepSeek: không có expiry_date, chỉ mất hiệu lực khi user đăng xuất/đổi mật khẩu
+                expiresAt = 'Session Web (không hết hạn)';
             }
             else if (prof.tokens.expiry_date) {
                 isExpired = prof.tokens.expiry_date <= Date.now();
@@ -505,6 +526,94 @@ class ProfileManager {
         }
         catch (_) { }
         return profile;
+    }
+    /**
+     * Thêm/cập nhật tài khoản DeepSeek Web (đăng nhập chat.deepseek.com, KHÔNG phải API key).
+     * - `tokens.access_token` giữ `userToken` (Bearer của API web) đã unwrap.
+     * - `cookies` giữ cookie domain deepseek.com (có `ds_session_id`).
+     */
+    addDeepSeekWebSessionProfile(name, input) {
+        const cleanName = String(name || '').trim();
+        if (!cleanName) {
+            throw new Error('Tên tài khoản DeepSeek Web không được để trống.');
+        }
+        const userToken = (0, deepseekWebClient_1.unwrapDeepSeekUserToken)(input?.userToken);
+        if (!userToken) {
+            throw new Error('Không có userToken DeepSeek Web để lưu (hãy đăng nhập lại).');
+        }
+        const data = this.storage.load();
+        const existing = data.profiles[cleanName];
+        const resolvedEmail = String(input?.email || '').trim() || existing?.email || `${cleanName}@deepseek-web.local`;
+        const profile = {
+            name: cleanName,
+            email: resolvedEmail,
+            type: 'deepseek_web_session',
+            cookies: String(input?.cookies || ''),
+            planTier: 'DeepSeek Web',
+            tokens: {
+                access_token: userToken,
+                token_type: 'Bearer',
+                expiry_date: null
+            },
+            deviceProfile: existing?.deviceProfile,
+            createdAt: existing?.createdAt || Date.now(),
+            updatedAt: Date.now()
+        };
+        data.profiles[cleanName] = profile;
+        if (!data.activeProfile) {
+            data.activeProfile = cleanName;
+        }
+        this.storage.save(data);
+        try {
+            this.storage.createLocalSnapshot('auto-add-deepseek-web');
+        }
+        catch (_) { }
+        this.tokenCache.delete(cleanName);
+        return profile;
+    }
+    /** Danh sách tài khoản DeepSeek Web (token/cookie đã che — an toàn để trả ra API/UI). */
+    listDeepSeekWebDescriptors() {
+        const data = this.storage.load();
+        const result = [];
+        for (const [name, prof] of Object.entries(data.profiles)) {
+            if (prof.type !== 'deepseek_web_session')
+                continue;
+            const token = (0, deepseekWebClient_1.unwrapDeepSeekUserToken)(prof.tokens?.access_token || '');
+            const cookies = prof.cookies || '';
+            result.push({
+                name,
+                email: prof.email || '',
+                planTier: prof.planTier || 'DeepSeek Web',
+                hasUserToken: Boolean(token),
+                maskedUserToken: maskDeepSeekSecret(token),
+                cookieCount: countCookiePairs(cookies),
+                hasSessionCookie: new RegExp(`(?:^|;\\s*)${deepseekWebClient_1.DEEPSEEK_SESSION_COOKIE_NAME}=`).test(cookies),
+                createdAt: prof.createdAt || 0,
+                updatedAt: prof.updatedAt || prof.createdAt || 0
+            });
+        }
+        return result.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+    /** Alias ngắn gọn cho API/UI. */
+    getDeepSeekWebAccounts() {
+        return this.listDeepSeekWebDescriptors();
+    }
+    /**
+     * Dữ liệu thô (có token) CHỈ dùng nội bộ server để probe/gọi upstream.
+     * Tuyệt đối không trả trực tiếp ra HTTP response.
+     */
+    listDeepSeekWebProfilesForProbe() {
+        const data = this.storage.load();
+        const result = [];
+        for (const [name, prof] of Object.entries(data.profiles)) {
+            if (prof.type !== 'deepseek_web_session')
+                continue;
+            const userToken = (0, deepseekWebClient_1.unwrapDeepSeekUserToken)(prof.tokens?.access_token || '');
+            if (!userToken)
+                continue;
+            result.push({ name, email: prof.email || '', userToken, cookies: prof.cookies || '' });
+        }
+        return result;
     }
     /**
      * Thêm hoặc cập nhật tài khoản Antigravity ACP chính chủ (kiểu T3 Code).
@@ -985,6 +1094,22 @@ Write-Output ([WinCredReader]::ReadGeneric('${safeTarget}'))
                 apiKey: prof.apiKey,
                 deviceProfile: prof.deviceProfile,
                 access_token: prof.apiKey || '',
+                expiry_date: null
+            };
+            this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });
+            return result;
+        }
+        // DeepSeek Web PHẢI đứng trước nhánh `web_session`/`prof.cookies`,
+        // nếu không userToken sẽ bị trả về như cookie Google.
+        if (prof.type === 'deepseek_web_session') {
+            const result = {
+                profile: name,
+                email: prof.email,
+                type: 'deepseek_web_session',
+                cookies: prof.cookies || '',
+                deviceProfile: prof.deviceProfile,
+                access_token: (0, deepseekWebClient_1.unwrapDeepSeekUserToken)(prof.tokens?.access_token || ''),
+                userToken: (0, deepseekWebClient_1.unwrapDeepSeekUserToken)(prof.tokens?.access_token || ''),
                 expiry_date: null
             };
             this.tokenCache.set(name, { data: result, cacheUntil: Date.now() + 60_000 });

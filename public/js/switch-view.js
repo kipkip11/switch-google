@@ -977,7 +977,7 @@
   };
 
   window.switchModalTab = function (tabId) {
-    ['acp', 'oauth', 'web', 'key', 'cookie', 'token'].forEach((t) => {
+    ['acp', 'oauth', 'web', 'dsweb', 'key', 'cookie', 'token'].forEach((t) => {
       const pane = document.getElementById(`m-pane-${t}`);
       const btn = document.getElementById(`tab-modal-${t}`);
       if (pane) pane.style.display = t === tabId ? 'flex' : 'none';
@@ -985,6 +985,92 @@
     });
     if (tabId === 'acp') {
       window.refreshAgyAcpModalStatus();
+    }
+    if (tabId === 'dsweb') {
+      window.refreshDeepSeekWebAccounts();
+    }
+  };
+
+  /** Tải danh sách tài khoản DeepSeek Web (đã mask, không lộ token/cookie) */
+  window.refreshDeepSeekWebAccounts = async function () {
+    const box = document.getElementById('dsweb-accounts-box');
+    if (!box) return;
+    const esc = window.SG?.escapeHtml || ((v) => String(v || ''));
+    box.textContent = 'Đang tải danh sách tài khoản...';
+    try {
+      const res = await fetch('/api/providers/deepseek-web/accounts');
+      const data = await res.json();
+      const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      if (!accounts.length) {
+        box.innerHTML = 'Chưa có tài khoản DeepSeek Web nào. Bấm nút đăng nhập ở trên.';
+        return;
+      }
+      box.innerHTML = accounts
+        .map((a) => {
+          const alive = a.alive
+            ? '<span style="color: var(--status-up); font-weight: 600;">Đang hoạt động</span>'
+            : '<span style="color: var(--status-err); font-weight: 600;">Hết phiên</span>';
+          return `<div style="display:flex; justify-content:space-between; gap:8px; align-items:center; padding:4px 0; border-bottom:1px solid var(--border-default);">
+            <span><strong>${esc(a.name)}</strong>${a.email ? ' • ' + esc(a.email) : ''} • ${alive}</span>
+            <button class="btn btn-ghost" style="font-size:0.72rem; padding:2px 8px;" onclick="deleteDeepSeekWebAccount('${esc(a.name)}')">Xoá</button>
+          </div>`;
+        })
+        .join('');
+    } catch (_) {
+      box.textContent = 'Lỗi kết nối khi tải danh sách tài khoản DeepSeek Web.';
+    }
+  };
+
+  window.executeAddDeepSeekWeb = async function () {
+    const btn = document.getElementById('btn-dsweb-login');
+    const statusDiv = document.getElementById('dsweb-login-status');
+    const nameEl = document.getElementById('m-dsweb-name');
+    if (btn) btn.disabled = true;
+    if (statusDiv) {
+      statusDiv.style.display = 'block';
+      statusDiv.textContent = 'Đang mở Chrome... Hãy đăng nhập chat.deepseek.com trên cửa sổ vừa mở.';
+    }
+    window.SG.toast('Đang khởi chạy đăng nhập DeepSeek Web...');
+    try {
+      const res = await fetch('/api/providers/deepseek-web/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: nameEl?.value.trim() || undefined })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const acc = data.account || {};
+        const label = acc.email || acc.name || '';
+        window.SG.toast('Đăng nhập DeepSeek Web thành công' + (label ? ` (${label})` : ''));
+        if (statusDiv) statusDiv.textContent = 'Đăng nhập thành công: ' + label;
+        window.refreshDeepSeekWebAccounts();
+        window.fetchSwitchStatus?.();
+      } else {
+        const msg = data.error?.message || data.error || 'Đăng nhập DeepSeek Web thất bại';
+        window.SG.toast(msg, 'error');
+        if (statusDiv) statusDiv.textContent = msg;
+      }
+    } catch (_) {
+      window.SG.toast('Lỗi kết nối server khi đăng nhập DeepSeek Web', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  window.deleteDeepSeekWebAccount = async function (name) {
+    if (!name) return;
+    if (!confirm(`Xoá tài khoản DeepSeek Web [${name}]?`)) return;
+    try {
+      const res = await fetch(`/api/providers/deepseek-web/accounts/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok) {
+        window.SG.toast(`Đã xoá tài khoản [${name}]`);
+        window.refreshDeepSeekWebAccounts();
+      } else {
+        window.SG.toast(data.error?.message || data.error || 'Xoá thất bại', 'error');
+      }
+    } catch (_) {
+      window.SG.toast('Lỗi kết nối khi xoá tài khoản', 'error');
     }
   };
 

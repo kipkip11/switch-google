@@ -6,6 +6,15 @@ import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { ProfileManager } from '../profiles/manager';
 import { AccountRotator } from '../profiles/rotator';
 import { generateContentGeminiWeb } from '../services/geminiWebClient';
+import {
+  generateContentDeepSeekWeb,
+  isDeepSeekWebModel,
+  deepSeekProbeCacheKey,
+  clearDeepSeekProbeCache,
+  DEEPSEEK_WEB_MODELS,
+  DeepSeekWebAuthError,
+  DeepSeekWebWafError
+} from '../services/deepseekWebClient';
 import { cleanJSONSchemaForAntigravity } from './schemaCleaner';
 import { usageTracker } from '../usage/tracker';
 import { ModelFallbackManager } from '../services/modelFallback';
@@ -985,6 +994,24 @@ export function createOpenAiRouter(
       } as any);
     }
 
+    // Nạp model DeepSeek Web (deepseek_web::*) khi có ít nhất 1 tài khoản web đang đăng nhập
+    try {
+      if (manager.listDeepSeekWebProfilesForProbe().length > 0) {
+        for (const dm of DEEPSEEK_WEB_MODELS) {
+          if (!modelList.some((m) => (m as any).id === dm)) {
+            modelList.push({
+              id: dm,
+              object: 'model',
+              created: 1700000000,
+              owned_by: 'deepseek-web (account session)'
+            } as any);
+          }
+        }
+      }
+    } catch {
+      /* bỏ qua: lỗi đọc profile không được làm hỏng /v1/models */
+    }
+
     // Nạp các model Antigravity CLI chính chủ (agy::*) nếu máy có cài đặt `agy`
     try {
       if (resolveAgyBinaryPath()) {
@@ -1254,6 +1281,287 @@ export function createOpenAiRouter(
       const triedExternalProviderModels = new Set<string>();
 
       for (const targetModel of modelCandidates) {
+        /* ===== 0. DeepSeek Web — tài khoản web đăng nhập tay (deepseek_web::default | deepseek_web::expert) =====
+         * Bất biến (spec): KHÔNG rơi xuống OpenRouter/Meta/Google khi phiên web hết hạn.
+         * Hết phiên -> 401 "DeepSeek Web session expired, re-login required".
+         */
+        if (isDeepSeekWebModel(targetModel)) {
+          const dsAccounts = manager.listDeepSeekWebProfilesForProbe();
+          if (dsAccounts.length === 0) {
+            return res.status(401).json({
+              error: {
+                message:
+                  'DeepSeek Web: chưa có tài khoản web nào được đăng nhập. Vào Providers → DeepSeek Web → Đăng nhập.',
+                type: 'invalid_request_error',
+                code: 'deepseek_web_no_account'
+              }
+            });
+          }
+
+          // Chế độ tool-bridge: khi client gửi tools, KHÔNG stream delta thô (marker <sg_tool_calls> phải được bóc trước khi trả)
+          const dsToolsMode = Array.isArray(tools) && tools.length > 0 && tool_choice !== 'none';
+
+          const buildDsPrompt = (): string => {
+            // Tool-bridge: tái dùng đúng bộ dựng prompt của nhánh ACP để model web hiểu schema tools
+            if (dsToolsMode) {
+              try {
+                const blocks = buildAcpPromptBlocksFromOpenAIMessages(messages as any[], {
+                  tools,
+                  toolChoice: tool_choice
+                } as any);
+                const bridged = (Array.isArray(blocks) ? blocks : [])
+                  .map((b: any) => (typeof b?.text === 'string' ? b.text : ''))
+                  .filter((t: string) => t && t.trim())
+                  .join('\n\n')
+                  .trim();
+                if (bridged) return bridged;
+              } catch {
+                /* rơi xuống dựng prompt phẳng bên dưới */
+              }
+            }
+
+            const lines: string[] = [];
+            for (const m of Array.isArray(messages) ? messages : []) {
+              const raw = m?.content;
+              const text =
+                typeof raw === 'string'
+                  ? raw
+                  : Array.isArray(raw)
+                    ? raw.map((c: any) => (typeof c === 'string' ? c : c?.text || '')).join('\n')
+                    : '';
+              if (!text || !String(text).trim()) continue;
+              const role = m.role === 'assistant' ? 'ASSISTANT' : m.role === 'system' ? 'SYSTEM' : 'USER';
+              lines.push(`${role}: ${String(text).trim()}`);
+            }
+            return lines.join('\n\n').trim() || 'Xin chào!';
+          };
+
+          const dsPrompt = buildDsPrompt();
+          const dsCompletionId = `chatcmpl-dsweb-${Date.now()}`;
+          const dsCreated = Math.floor(Date.now() / 1000);
+          // Xoay vòng tài khoản để chia tải (lệch pha theo thời gian, không cần state)
+          const rotationStart = Date.now() % dsAccounts.length;
+          const orderedAccounts = [...dsAccounts.slice(rotationStart), ...dsAccounts.slice(0, rotationStart)];
+          const dsAbort = new AbortController();
+          let dsClientGone = false;
+          const onClientClose = () => {
+            dsClientGone = true;
+            if (!res.writableEnded) dsAbort.abort();
+          };
+          res.on('close', onClientClose);
+
+          /** Ghi lỗi khi đã trót gửi header SSE (không thể đổi status code nữa). */
+          const failMidStream = (message: string, code: string) => {
+            if (res.writableEnded) return;
+            if (res.headersSent) {
+              res.write(
+                `data: ${JSON.stringify({ error: { message, type: 'upstream_error', code } })}\n\n`
+              );
+              res.write('data: [DONE]\n\n');
+              res.end();
+              return;
+            }
+            res.status(502).json({ error: { message, type: 'upstream_error', code } });
+          };
+
+          let dsAuthFailure: any = null;
+
+          try {
+            for (const account of orderedAccounts) {
+              if (dsClientGone || dsAbort.signal.aborted) return;
+              const cacheKey = deepSeekProbeCacheKey(account.name, account.userToken);
+              let headersInitialized = false;
+              let firstChunkSent = false;
+
+              const ensureStreamStarted = () => {
+                if (res.writableEnded) return;
+                if (!headersInitialized) {
+                  headersInitialized = true;
+                  res.setHeader('Content-Type', 'text/event-stream');
+                  res.setHeader('Cache-Control', 'no-cache, no-transform');
+                  res.setHeader('Connection', 'keep-alive');
+                  res.setHeader('X-Accel-Buffering', 'no');
+                  res.setHeader('X-Account-Used', sanitizeHeaderValue(account.name));
+                  res.setHeader('X-Model-Used', sanitizeHeaderValue(targetModel));
+                  res.setHeader('X-Route-Mode', 'deepseek-web');
+                  if (typeof (res as any).flushHeaders === 'function') {
+                    (res as any).flushHeaders();
+                  }
+                }
+                if (!firstChunkSent) {
+                  firstChunkSent = true;
+                  res.write(`data: ${JSON.stringify({
+                    id: dsCompletionId,
+                    object: 'chat.completion.chunk',
+                    created: dsCreated,
+                    model: targetModel,
+                    choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]
+                  })}\n\n`);
+                }
+              };
+
+              try {
+                const dsResult = await generateContentDeepSeekWeb({
+                  credential: { userToken: account.userToken, cookies: account.cookies },
+                  model: targetModel,
+                  prompt: dsPrompt,
+                  cacheKey,
+                  signal: dsAbort.signal,
+                  onContentDelta: stream && !dsToolsMode
+                    ? (delta: string) => {
+                        if (!delta || res.writableEnded) return;
+                        ensureStreamStarted();
+                        res.write(`data: ${JSON.stringify({
+                          id: dsCompletionId,
+                          object: 'chat.completion.chunk',
+                          created: dsCreated,
+                          model: targetModel,
+                          choices: [{ index: 0, delta: { content: delta }, finish_reason: null }]
+                        })}\n\n`);
+                      }
+                    : undefined,
+                  onReasoningDelta: stream && !dsToolsMode
+                    ? (delta: string) => {
+                        if (!delta || res.writableEnded) return;
+                        ensureStreamStarted();
+                        res.write(`data: ${JSON.stringify({
+                          id: dsCompletionId,
+                          object: 'chat.completion.chunk',
+                          created: dsCreated,
+                          model: targetModel,
+                          choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }]
+                        })}\n\n`);
+                      }
+                    : undefined
+                });
+
+                if (dsClientGone || res.writableEnded) return;
+
+                const dsUsage = {
+                  prompt_tokens: dsResult.usage.promptTokens,
+                  completion_tokens: dsResult.usage.completionTokens,
+                  total_tokens: dsResult.usage.totalTokens
+                };
+
+                // Tool-bridge: model web trả text đánh dấu <sg_tool_calls> -> bóc thành tool_calls chuẩn OpenAI
+                const dsParsed = dsToolsMode
+                  ? parseAcpToolCallsFromText(dsResult.content || '', tools)
+                  : { content: dsResult.content || '', toolCalls: [] as any[] };
+                const dsToolCalls = dsParsed.toolCalls || [];
+                const dsFinishReason = dsToolCalls.length > 0 ? 'tool_calls' : 'stop';
+                const dsContent = dsToolCalls.length > 0 ? dsParsed.content || '' : dsResult.content || '';
+
+                if (stream) {
+                  ensureStreamStarted();
+                  const delta: any = {};
+                  if (dsContent) delta.content = dsContent;
+                  if (dsToolCalls.length > 0) {
+                    delta.tool_calls = dsToolCalls.map((tc: any, i: number) => ({
+                      index: i,
+                      id: tc.id,
+                      type: 'function',
+                      function: { name: tc.name, arguments: tc.arguments }
+                    }));
+                  }
+                  res.write(`data: ${JSON.stringify({
+                    id: dsCompletionId,
+                    object: 'chat.completion.chunk',
+                    created: dsCreated,
+                    model: targetModel,
+                    choices: [{ index: 0, delta, finish_reason: dsFinishReason }],
+                    usage: dsUsage
+                  })}\n\n`);
+                  res.write('data: [DONE]\n\n');
+                  res.end();
+                } else {
+                  res.json({
+                    id: dsCompletionId,
+                    object: 'chat.completion',
+                    created: dsCreated,
+                    model: targetModel,
+                    choices: [
+                      {
+                        index: 0,
+                        message: {
+                          role: 'assistant',
+                          content: dsToolCalls.length > 0 ? dsParsed.content || null : dsResult.content,
+                          ...(dsResult.thinking ? { reasoning_content: dsResult.thinking } : {}),
+                          ...(dsToolCalls.length > 0
+                            ? {
+                                tool_calls: dsToolCalls.map((tc: any) => ({
+                                  id: tc.id,
+                                  type: 'function',
+                                  function: { name: tc.name, arguments: tc.arguments }
+                                }))
+                              }
+                            : {})
+                        },
+                        finish_reason: dsFinishReason
+                      }
+                    ],
+                    usage: dsUsage
+                  });
+                }
+
+                // Thống kê sử dụng: ghi nhận theo tài khoản web đang phục vụ
+                try {
+                  usageTracker.record({
+                    profile: account.name,
+                    email: account.email || '',
+                    model: targetModel,
+                    virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                    promptTokens: dsUsage.prompt_tokens,
+                    completionTokens: dsUsage.completion_tokens,
+                    totalTokens: dsUsage.total_tokens,
+                    latencyMs: Date.now() - requestStartTime,
+                    statusCode: 200,
+                    stream
+                  });
+                } catch {
+                  /* lỗi thống kê không được làm hỏng response */
+                }
+                return;
+              } catch (err: any) {
+                if (dsClientGone || dsAbort.signal.aborted) return;
+
+                if (err instanceof DeepSeekWebAuthError) {
+                  // Tài khoản này hết phiên -> xoá cache sống, thử tài khoản kế tiếp
+                  clearDeepSeekProbeCache(cacheKey);
+                  dsAuthFailure = err;
+                  continue;
+                }
+                if (err instanceof DeepSeekWebWafError) {
+                  return res.status(503).json({
+                    error: {
+                      message: `DeepSeek Web tạm thời chặn truy cập (WAF): ${err.message}. Vui lòng thử lại sau.`,
+                      type: 'upstream_error',
+                      code: 'deepseek_web_waf'
+                    }
+                  });
+                }
+                failMidStream(
+                  `DeepSeek Web lỗi: ${err?.message || 'không xác định'}`,
+                  'deepseek_web_error'
+                );
+                return;
+              }
+            }
+
+            // Mọi tài khoản DeepSeek Web đều hết phiên -> 401 rõ ràng, KHÔNG fallback nhà cung cấp khác
+            return res.status(401).json({
+              error: {
+                message:
+                  'DeepSeek Web session expired, re-login required. Vào Providers → DeepSeek Web → Đăng nhập lại.',
+                type: 'invalid_request_error',
+                code: 'deepseek_web_session_expired',
+                detail: dsAuthFailure?.message
+              }
+            });
+          } finally {
+            res.off('close', onClientClose);
+          }
+        }
+
         // 0. Kiến trúc Hybrid kiểu T3 Code: Định tuyến qua Antigravity ACP persistent pool (`agy acp --stdio`)
         //    - Kích hoạt khi model có tiền tố `agy::*` (hoặc `agy_acp::*`), HOẶC khi profile active là loại `agy_acp`
         //      và model không thuộc External Provider / Google Official API Key.

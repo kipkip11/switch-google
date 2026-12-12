@@ -1,7 +1,7 @@
 # Switch Google - Multi-Account Profile, Session & Token Matrix Manager
 
 [![Switch-Google CI/CD Pipeline](https://github.com/kipkip11/switch-google/actions/workflows/ci.yml/badge.svg)](https://github.com/kipkip11/switch-google/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Phi%C3%AAn%20b%E1%BA%A3n-v1.1.0-blue.svg)](https://github.com/kipkip11/switch-google/releases)
+[![Version](https://img.shields.io/badge/Phi%C3%AAn%20b%E1%BA%A3n-v1.5.0-blue.svg)](https://github.com/kipkip11/switch-google/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js Version](https://img.shields.io/badge/Node.js-20.x%20%7C%2022.x-green.svg)](https://nodejs.org/)
 
@@ -17,6 +17,7 @@ Hệ thống điều phối và cân bằng tải đa tài khoản Google OAuth 
 5. **Giám sát Token Usage & Analytics:** Biểu đồ thời gian thực (Prompt Tokens, Completion Tokens, Latency) và lịch sử gọi API chi tiết.
 6. **Sao lưu & Phục hồi (Backup & Restore):** Hỗ trợ xuất và nhập toàn bộ profile, Virtual API Keys, và cấu hình dưới dạng tệp JSON mã hóa an toàn.
 7. **Tương thích hoàn toàn OpenAI/Gemini Format:** Cung cấp `/v1/chat/completions` và `/v1/models` giúp kết nối ngay lập tức với Cursor, Cline, Roo Code, Hermes, hoặc bất kỳ AI Agent nào.
+8. **DeepSeek Web Provider (Không cần API Key):** Đăng nhập `chat.deepseek.com` 1-Click qua Chrome CDP Bridge, dùng phiên web làm endpoint OpenAI với model `deepseek_web::default` / `deepseek_web::expert` (hỗ trợ tool calling, stream, reasoning content). Khi phiên hết hạn, hệ thống trả lỗi `401` rõ ràng thay vì fallback âm thầm sang provider khác.
 
 ---
 
