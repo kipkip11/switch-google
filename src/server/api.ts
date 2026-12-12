@@ -22,6 +22,7 @@ import {
   clearDeepSeekProbeCache
 } from '../services/deepseekWebClient';
 import { MitmServer, ALLOWED_DIRECT_LINK_MODELS } from '../mitm/mitmServer';
+import { mapDeepSeekWebLoginError } from './deepseekLoginErrors';
 import { CertManager } from '../mitm/certManager';
 import { DnsManager } from '../mitm/dnsManager';
 import { PortForwardManager } from '../mitm/portForwardManager';
@@ -2300,7 +2301,10 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         models: [...DEEPSEEK_WEB_MODELS]
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Lỗi đăng nhập DeepSeek Web.' });
+      // Hết thời gian chờ / người dùng hủy là tình huống phía người dùng, KHÔNG phải lỗi máy chủ.
+      // Trả 408/409 để UI báo đúng và client không coi là lỗi 5xx rồi tự retry.
+      const mapped = mapDeepSeekWebLoginError(err?.message);
+      res.status(mapped.status).json(mapped.body);
     }
   });
 

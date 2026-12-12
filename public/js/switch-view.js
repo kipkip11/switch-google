@@ -1021,39 +1021,97 @@
     }
   };
 
+  // Huỷ phiên đăng nhập DeepSeek Web đang chờ (Chrome sẽ được đóng ngay lập tức).
+  window.cancelDeepSeekWebLogin = async function () {
+    try {
+      const res = await fetch('/api/providers/deepseek-web/cancel', { method: 'POST' });
+      const data = await res.json();
+      window.SG.toast(data.message || 'Đã gửi yêu cầu hủy phiên đăng nhập', data.cancelled ? 'success' : 'info');
+      return !!data.cancelled;
+    } catch (_) {
+      window.SG.toast('Lỗi kết nối khi hủy phiên đăng nhập', 'error');
+      return false;
+    }
+  };
+
   window.executeAddDeepSeekWeb = async function () {
     const btn = document.getElementById('btn-dsweb-login');
     const statusDiv = document.getElementById('dsweb-login-status');
     const nameEl = document.getElementById('m-dsweb-name');
-    if (btn) btn.disabled = true;
-    if (statusDiv) {
+    const setStatus = (text) => {
+      if (!statusDiv) return;
       statusDiv.style.display = 'block';
-      statusDiv.textContent = 'Đang mở Chrome... Hãy đăng nhập chat.deepseek.com trên cửa sổ vừa mở (tối đa 3 phút).';
+      statusDiv.textContent = text;
+    };
+    const setMode = (busy, label) => {
+      if (!btn) return;
+      btn.dataset.busy = busy ? '1' : '0';
+      // Luôn bấm được: khi đang chờ thì bấm chính là HỦY.
+      btn.disabled = false;
+      btn.textContent = busy ? 'Hủy phiên đăng nhập' : (label || 'Đăng Nhập DeepSeek Web');
+    };
+
+    // Đang chờ đăng nhập → lần bấm này là hủy, không mở thêm Chrome thứ hai.
+    if (btn && btn.dataset.busy === '1') {
+      await window.cancelDeepSeekWebLogin();
+      return;
     }
+
+    const idleLabel = btn ? btn.textContent : 'Đăng Nhập DeepSeek Web';
+    const forceRestart = btn?.dataset.forceRestart === '1';
+    if (btn) btn.dataset.forceRestart = '0';
+    setMode(true);
+    const startedAt = Date.now();
+    const render = () => {
+      const secs = Math.floor((Date.now() - startedAt) / 1000);
+      setStatus(`Đang mở Chrome... Hãy đăng nhập chat.deepseek.com trên cửa sổ vừa mở (đã chờ ${secs}s / tối đa 180s).`);
+    };
+    render();
+    const tick = setInterval(render, 2000);
     window.SG.toast('Đang khởi chạy đăng nhập DeepSeek Web...');
     try {
       const res = await fetch('/api/providers/deepseek-web/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: nameEl?.value.trim() || undefined })
+        body: JSON.stringify({ name: nameEl?.value.trim() || undefined, forceRestart })
       });
-      const data = await res.json();
+      const raw = await res.text();
+      let data = {};
+      try { data = raw ? JSON.parse(raw) : {}; } catch (_) { data = { error: raw.slice(0, 200) }; }
       if (res.ok) {
         const acc = data.account || {};
         const label = acc.email || acc.name || '';
         window.SG.toast('Đăng nhập DeepSeek Web thành công' + (label ? ` (${label})` : ''));
-        if (statusDiv) statusDiv.textContent = 'Đăng nhập thành công: ' + label;
+        setStatus('Đăng nhập thành công: ' + label);
         window.refreshDeepSeekWebAccounts();
         window.fetchSwitchStatus?.();
-      } else {
-        const msg = data.error?.message || data.error || 'Đăng nhập DeepSeek Web thất bại';
-        window.SG.toast(msg, 'error');
-        if (statusDiv) statusDiv.textContent = msg;
+        return;
       }
+      const code = data.code || '';
+      const msg = data.error?.message || data.error || `Đăng nhập DeepSeek Web thất bại (HTTP ${res.status})`;
+      if (code === 'deepseek_web_login_cancelled') {
+        window.SG.toast('Đã hủy phiên đăng nhập DeepSeek Web');
+        setStatus('Đã hủy phiên đăng nhập. Bấm "Đăng Nhập DeepSeek Web" để thử lại.');
+      } else if (code === 'deepseek_web_login_timeout') {
+        window.SG.toast('Hết thời gian chờ đăng nhập (3 phút)', 'error');
+        setStatus('Hết thời gian chờ 180s. Bấm "Đăng Nhập DeepSeek Web" để mở lại Chrome.');
+      } else if (res.status === 409 && data.activeSession) {
+        // Phiên khác đang mở: lần bấm tới sẽ tự hủy phiên cũ và mở lại.
+        if (btn) btn.dataset.forceRestart = '1';
+        window.SG.toast(msg, 'error');
+        setStatus('Đang có phiên đăng nhập khác mở. Bấm nút để hủy phiên đó và mở lại.');
+      } else {
+        window.SG.toast(msg, 'error');
+        setStatus(msg);
+      }
+      window.refreshDeepSeekWebAccounts?.();
     } catch (_) {
-      window.SG.toast('Lỗi kết nối server khi đăng nhập DeepSeek Web', 'error');
+      const msg = 'Không kết nối được máy chủ switch-google (daemon cổng 1909). Kiểm tra daemon rồi thử lại.';
+      window.SG.toast(msg, 'error');
+      setStatus(msg);
     } finally {
-      if (btn) btn.disabled = false;
+      clearInterval(tick);
+      setMode(false, idleLabel);
     }
   };
 

@@ -50,6 +50,7 @@ const daemon_1 = require("../services/daemon");
 const webAuthAutomator_1 = require("../services/webAuthAutomator");
 const deepseekWebClient_1 = require("../services/deepseekWebClient");
 const mitmServer_1 = require("../mitm/mitmServer");
+const deepseekLoginErrors_1 = require("./deepseekLoginErrors");
 const certManager_1 = require("../mitm/certManager");
 const dnsManager_1 = require("../mitm/dnsManager");
 const portForwardManager_1 = require("../mitm/portForwardManager");
@@ -2174,7 +2175,10 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             });
         }
         catch (err) {
-            res.status(500).json({ error: err?.message || 'Lỗi đăng nhập DeepSeek Web.' });
+            // Hết thời gian chờ / người dùng hủy là tình huống phía người dùng, KHÔNG phải lỗi máy chủ.
+            // Trả 408/409 để UI báo đúng và client không coi là lỗi 5xx rồi tự retry.
+            const mapped = (0, deepseekLoginErrors_1.mapDeepSeekWebLoginError)(err?.message);
+            res.status(mapped.status).json(mapped.body);
         }
     });
     app.post('/api/providers/deepseek-web/cancel', (_req, res) => {
