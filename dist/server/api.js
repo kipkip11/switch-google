@@ -258,7 +258,8 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             app.use(express_1.default.static(p, {
                 setHeaders: (res, filePath) => {
                     if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
-                        res.setHeader('Cache-Control', 'no-cache');
+                        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+                        res.setHeader('Pragma', 'no-cache');
                     }
                 }
             }));

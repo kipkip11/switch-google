@@ -422,6 +422,8 @@
     }
   };
 
+  let currentAuthOverlayMode = 'login'; // 'login' | 'setup'
+
   window.checkAdminAuthGate = async function () {
     try {
       const res = await fetch('/api/auth/me');
@@ -431,6 +433,10 @@
       const portal = document.getElementById('client-portal-overlay');
       const userChip = document.getElementById('topbar-user-chip');
       const userNameEl = document.getElementById('topbar-user-name');
+      const titleEl = document.getElementById('admin-login-title');
+      const subEl = document.getElementById('admin-login-subtitle');
+      const btnEl = document.getElementById('admin-login-submit-btn');
+      const userInput = document.getElementById('admin-login-username');
 
       if (data.user && data.enabled) {
         if (userChip) userChip.style.display = 'inline-flex';
@@ -438,6 +444,27 @@
       } else if (userChip) {
         userChip.style.display = 'none';
       }
+
+      // Nếu truy cập từ tên miền ngoài (https://toke.hoangquoc.click) mà chưa có tài khoản Admin nào -> hiện màn hình khởi tạo Admin ngay!
+      if (!data.isLocalhost && !data.hasAdminUser) {
+        currentAuthOverlayMode = 'setup';
+        if (titleEl) titleEl.textContent = 'Khởi Tạo Tài Khoản Admin Đầu Tiên';
+        if (subEl) {
+          subEl.textContent =
+            'Bạn đang truy cập từ tên miền công khai và chưa có tài khoản Admin nào. Hãy tạo tài khoản Admin ngay để bảo vệ hệ thống.';
+        }
+        if (btnEl) btnEl.textContent = 'Tạo Tài Khoản Admin & Đăng Nhập';
+        if (userInput && !userInput.value) userInput.value = 'admin';
+        if (portal) portal.classList.remove('open');
+        if (overlay) overlay.classList.add('open');
+        setTimeout(() => document.getElementById('admin-login-password')?.focus(), 60);
+        return false;
+      }
+
+      currentAuthOverlayMode = 'login';
+      if (titleEl) titleEl.textContent = 'Đăng Nhập Switch Google';
+      if (subEl) subEl.textContent = 'Nhập tên đăng nhập và mật khẩu tài khoản của bạn để tiếp tục.';
+      if (btnEl) btnEl.textContent = 'Đăng Nhập';
 
       if (data.enabled && !data.authenticated) {
         if (portal) portal.classList.remove('open');
@@ -462,17 +489,21 @@
     const userInput = document.getElementById('admin-login-username');
     const pwInput = document.getElementById('admin-login-password');
     const errEl = document.getElementById('admin-login-error');
-    const username = userInput?.value.trim() || '';
+    const username = userInput?.value.trim() || (currentAuthOverlayMode === 'setup' ? 'admin' : '');
     const password = pwInput?.value || '';
-    if (!password) {
+    if (!password || (currentAuthOverlayMode === 'setup' && password.length < 4)) {
       if (errEl) {
-        errEl.textContent = 'Vui lòng nhập mật khẩu.';
+        errEl.textContent =
+          currentAuthOverlayMode === 'setup'
+            ? 'Mật khẩu Admin phải có ít nhất 4 ký tự.'
+            : 'Vui lòng nhập mật khẩu.';
         errEl.style.display = 'block';
       }
       return;
     }
+    const endpoint = currentAuthOverlayMode === 'setup' ? '/api/auth/setup-admin' : '/api/auth/login';
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password })
@@ -488,7 +519,11 @@
       if (errEl) errEl.style.display = 'none';
       if (pwInput) pwInput.value = '';
       document.getElementById('admin-login-overlay')?.classList.remove('open');
-      window.SG.toast(`Đăng nhập thành công (${data.user?.username || 'admin'})!`);
+      window.SG.toast(
+        currentAuthOverlayMode === 'setup'
+          ? `Đã tạo tài khoản Admin [${data.user?.username || username}] & đăng nhập thành công!`
+          : `Đăng nhập thành công (${data.user?.username || 'admin'})!`
+      );
       const isAdmin = await window.checkAdminAuthGate();
       if (isAdmin) {
         window.fetchSwitchStatus?.();
