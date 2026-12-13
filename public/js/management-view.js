@@ -1176,6 +1176,7 @@
       const remUrl = document.getElementById('hub-remote-url');
       const remKey = document.getElementById('hub-remote-key');
       const fwdCb = document.getElementById('hub-forward-openai');
+      const autoSyncCb = document.getElementById('hub-auto-sync-token');
 
       const mode = data.mode || 'standalone';
       if (modeSel) modeSel.value = mode;
@@ -1188,6 +1189,25 @@
       if (remUrl) remUrl.value = data.remoteServerUrl || '';
       if (remKey) remKey.value = data.remoteClientKey || '';
       if (fwdCb) fwdCb.checked = data.forwardOpenAiToServer !== false;
+      if (autoSyncCb) autoSyncCb.checked = Boolean(data.autoSyncToken);
+
+      const clientsBox = document.getElementById('hub-active-clients-list');
+      if (clientsBox) {
+        const list = data.activeClients || [];
+        if (list.length === 0) {
+          clientsBox.textContent = 'Chưa ghi nhận kết nối từ máy Client nào trong phiên này.';
+        } else {
+          const esc = window.SG.escapeHtml;
+          clientsBox.innerHTML = list
+            .map(
+              (c) =>
+                `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);margin-bottom:4px;background:var(--bg-subtle);">` +
+                `<span><strong>${esc(c.keyName)}</strong> · <code>${esc(c.lastIp)}</code> · <code>${esc(c.lastPath)}</code></span>` +
+                `<span>${c.requestCount} lượt · ${esc(new Date(c.lastUsedAt).toLocaleTimeString())}</span></div>`
+            )
+            .join('');
+        }
+      }
 
       const authBadge = document.getElementById('hub-admin-auth-badge');
       const bypassCb = document.getElementById('hub-admin-local-bypass');
@@ -1210,11 +1230,12 @@
     const remoteServerUrl = document.getElementById('hub-remote-url')?.value.trim() || '';
     const remoteClientKey = document.getElementById('hub-remote-key')?.value.trim() || '';
     const forwardOpenAiToServer = Boolean(document.getElementById('hub-forward-openai')?.checked);
+    const autoSyncToken = Boolean(document.getElementById('hub-auto-sync-token')?.checked);
     try {
       const res = await fetch('/api/hub/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, publicUrl, remoteServerUrl, remoteClientKey, forwardOpenAiToServer })
+        body: JSON.stringify({ mode, publicUrl, remoteServerUrl, remoteClientKey, forwardOpenAiToServer, autoSyncToken })
       });
       if (res.ok) {
         window.SG.toast(`Đã lưu cấu hình chế độ [${mode}]`);
@@ -1325,8 +1346,121 @@
   window.logoutHubAdmin = async function () {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
-      window.SG.toast('Đã đăng xuất phiên Admin');
+      window.SG.toast('Đã đăng xuất tài khoản');
       window.checkAdminAuthGate?.();
+    } catch (_) {}
+  };
+
+  window.copyHubClientCurlSnippet = function () {
+    const base = (document.getElementById('hub-remote-url')?.value.trim() || 'https://toke.hoangquoc.click').replace(/\/+$/, '');
+    const key = document.getElementById('hub-remote-key')?.value.trim() || 'sk-switch-YOUR-KEY';
+    const cmd = `curl -H "Authorization: Bearer ${key}" ${base}/api/client/token`;
+    window.copyPlain?.(cmd);
+  };
+
+  window.fetchHubUsers = async function () {
+    const tbody = document.getElementById('hub-users-tbody');
+    if (!tbody) return;
+    try {
+      const res = await fetch('/api/users');
+      if (!res.ok) return;
+      const data = await res.json();
+      const users = data.users || [];
+      if (users.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Chưa có tài khoản đăng nhập nào.</td></tr>';
+        return;
+      }
+      const esc = window.SG.escapeHtml;
+      tbody.innerHTML = users
+        .map((u) => {
+          const safeId = window.SG.encodeArg(u.id);
+          return `
+            <tr>
+              <td><strong>${esc(u.username)}</strong></td>
+              <td><span class="badge ${u.role === 'admin' ? 'badge-primary' : 'badge-neutral'}">${esc(u.role)}</span></td>
+              <td style="font-family: var(--font-mono); font-size: 0.75rem;">${esc(u.linkedKeyPreview || '—')}</td>
+              <td>
+                <input type="checkbox" ${u.allowTokenBroker ? 'checked' : ''} onchange="toggleHubUserField(decodeURIComponent('${safeId}'), { allowTokenBroker: this.checked })" aria-label="Quyền Token Broker cho ${esc(u.username)}" />
+              </td>
+              <td>
+                <span class="badge ${u.enabled ? 'badge-success' : 'badge-danger'}">${u.enabled ? 'Hoạt động' : 'Đã khóa'}</span>
+              </td>
+              <td style="display: flex; gap: 4px;">
+                <button type="button" class="btn btn-xs" onclick="toggleHubUserField(decodeURIComponent('${safeId}'), { enabled: ${!u.enabled} })">${u.enabled ? 'Khóa' : 'Mở'}</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="deleteHubUser(decodeURIComponent('${safeId}'))">Xóa</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+    } catch (_) {}
+  };
+
+  window.submitCreateHubUser = async function () {
+    const uEl = document.getElementById('new-hub-username');
+    const pEl = document.getElementById('new-hub-password');
+    const rEl = document.getElementById('new-hub-role');
+    const tEl = document.getElementById('new-hub-allow-token');
+    const username = uEl?.value.trim() || '';
+    const password = pEl?.value || '';
+    const role = rEl?.value || 'user';
+    const allowTokenBroker = Boolean(tEl?.checked);
+    if (!username || !password) {
+      return window.SG.toast('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu', 'error');
+    }
+    try {
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, role, allowTokenBroker, autoCreateKey: role === 'user' })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (uEl) uEl.value = '';
+        if (pEl) pEl.value = '';
+        window.SG.toast(`Đã tạo tài khoản [${username}]${data.createdKey ? ' kèm Client Key riêng' : ''}`);
+        window.fetchHubUsers();
+        window.fetchApiKeys();
+        window.fetchHubConfig();
+      } else {
+        window.SG.toast(data.error || 'Không thể tạo tài khoản', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  window.toggleHubUserField = async function (id, patch) {
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
+      const data = await res.json();
+      if (res.ok) {
+        window.SG.toast('Đã cập nhật tài khoản');
+        window.fetchHubUsers();
+        window.fetchApiKeys();
+      } else {
+        window.SG.toast(data.error || 'Không thể cập nhật tài khoản', 'error');
+      }
+    } catch (_) {}
+  };
+
+  window.deleteHubUser = async function (id) {
+    if (!confirm('Xóa tài khoản đăng nhập này (và Client Key gắn kèm nếu có)?')) return;
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok) {
+        window.SG.toast('Đã xóa tài khoản');
+        window.fetchHubUsers();
+        window.fetchApiKeys();
+        window.fetchHubConfig();
+      } else {
+        window.SG.toast(data.error || 'Không thể xóa tài khoản', 'error');
+      }
     } catch (_) {}
   };
 

@@ -221,4 +221,80 @@ describe('Server/Client Hub, Admin Auth, Strict /v1 Key & Token Broker', () => {
       await new Promise<void>((resolve) => mockRemote.close(() => resolve()));
     }
   });
+
+  test('5. Tài khoản đăng nhập (Admin / User), RBAC chặn User vào API Admin, Client Portal & /v1/health publicUrl', async () => {
+    const sqlite = storage.getSqlite();
+    ClientModeManager.saveConfig(sqlite, {
+      mode: 'server',
+      publicUrl: 'https://toke.hoangquoc.click'
+    });
+    sqlite.saveProfile({
+      name: 'acc-portal-1',
+      email: 'portal1@gmail.com',
+      type: 'token',
+      tokens: {
+        access_token: 'ya29.portal-token-abc',
+        refresh_token: '1//SECRET_DO_NOT_EXPOSE',
+        expiry_date: Date.now() + 3600_000,
+        token_type: 'Bearer'
+      },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    storage.invalidateCache();
+
+    // /v1/health phải trả đúng publicUrl khi mode=server
+    const health = await httpReq(server, 'GET', '/v1/health');
+    expect(health.status).toBe(200);
+    expect(health.json?.openAiProxyUrl).toBe('https://toke.hoangquoc.click/v1');
+    expect(health.json?.mode).toBe('server');
+
+    // Khởi tạo Admin đầu tiên
+    const setup = await httpReq(server, 'POST', '/api/auth/setup-admin', {
+      body: { username: 'rootadmin', password: 'admin-pass-999', allowLocalhostBypass: false }
+    });
+    expect(setup.status).toBe(200);
+    expect(setup.json?.user?.role).toBe('admin');
+    const adminToken = setup.json.token;
+
+    // Admin tạo tài khoản User riêng cho máy Client (tự tạo kèm Client Key)
+    const createU = await httpReq(server, 'POST', '/api/users', {
+      headers: { 'x-admin-token': adminToken },
+      body: { username: 'client-pc1', password: 'user-pass-123', role: 'user', allowTokenBroker: true }
+    });
+    expect(createU.status).toBe(200);
+    expect(createU.json?.user?.username).toBe('client-pc1');
+    expect(createU.json?.createdKey?.key).toMatch(/^sk-switch-/);
+
+    // User đăng nhập bằng username + password
+    const userLogin = await httpReq(server, 'POST', '/api/auth/login', {
+      headers: { 'cf-connecting-ip': '198.51.100.7' },
+      body: { username: 'client-pc1', password: 'user-pass-123' }
+    });
+    expect(userLogin.status).toBe(200);
+    expect(userLogin.json?.user?.role).toBe('user');
+    const userToken = userLogin.json.token;
+
+    // RBAC: User gọi vào API quản trị -> bị chặn 403 admin_role_required
+    const forbiddenAdmin = await httpReq(server, 'GET', '/api/secret-admin-probe', {
+      headers: { 'cf-connecting-ip': '198.51.100.7', 'x-admin-token': userToken }
+    });
+    expect(forbiddenAdmin.status).toBe(403);
+    expect(forbiddenAdmin.json?.code).toBe('admin_role_required');
+
+    // User truy cập Client Portal (/api/portal/me & /api/portal/pull-token) -> 200
+    const portalMe = await httpReq(server, 'GET', '/api/portal/me', {
+      headers: { 'cf-connecting-ip': '198.51.100.7', 'x-admin-token': userToken }
+    });
+    expect(portalMe.status).toBe(200);
+    expect(portalMe.json?.apiKey).toBe(createU.json.createdKey.key);
+    expect(portalMe.json?.openAiUrl).toBe('https://toke.hoangquoc.click/v1');
+
+    const portalTok = await httpReq(server, 'POST', '/api/portal/pull-token', {
+      headers: { 'cf-connecting-ip': '198.51.100.7', 'x-admin-token': userToken }
+    });
+    expect(portalTok.status).toBe(200);
+    expect(portalTok.json?.token?.access_token).toBe('ya29.portal-token-abc');
+    expect(portalTok.json?.token?.refresh_token).toBeUndefined();
+  });
 });

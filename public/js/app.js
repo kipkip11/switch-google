@@ -383,19 +383,75 @@
     }
   });
 
-  /* --- Admin Auth Guard cho Dashboard khi truy cập qua tên miền ngoài --- */
+  /* --- Account Auth Guard & Client Portal cho Dashboard --- */
+  window.openClientPortalView = async function () {
+    const portal = document.getElementById('client-portal-overlay');
+    if (!portal) return;
+    try {
+      const res = await fetch('/api/portal/me');
+      if (!res.ok) return;
+      const data = await res.json();
+      const userEl = document.getElementById('portal-username');
+      const urlEl = document.getElementById('portal-openai-url');
+      const keyEl = document.getElementById('portal-api-key');
+      const brokerSec = document.getElementById('portal-token-broker-section');
+      if (userEl) userEl.textContent = `${data.user?.username || 'user'} (${data.user?.role || 'user'})`;
+      if (urlEl) urlEl.value = data.openAiUrl || `${window.location.origin}/v1`;
+      if (keyEl) keyEl.value = data.apiKey || '(Chưa gắn Client Key — liên hệ Admin)';
+      if (brokerSec) brokerSec.style.display = data.allowTokenBroker ? 'block' : 'none';
+      portal.classList.add('open');
+    } catch (_) {}
+  };
+
+  window.portalPullTokenNow = async function () {
+    const out = document.getElementById('portal-token-output');
+    if (out) out.textContent = '⏳ Đang kéo access_token mới nhất từ Máy Chủ...';
+    try {
+      const res = await fetch('/api/portal/pull-token', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        if (out) {
+          out.innerHTML = `✅ Profile: <strong>${window.SG.escapeHtml(data.token.profile)}</strong> (${data.token.expiresInSeconds ?? '?'}s)<br/><code>${window.SG.escapeHtml(data.token.access_token || '')}</code>`;
+        }
+        window.SG.toast(`Đã lấy token từ [${data.token.profile}]`);
+      } else if (out) {
+        out.textContent = `❌ ${data.error || 'Không thể lấy token'}`;
+      }
+    } catch (err) {
+      if (out) out.textContent = `❌ Lỗi: ${err.message}`;
+    }
+  };
+
   window.checkAdminAuthGate = async function () {
     try {
-      const res = await fetch('/api/auth/status');
+      const res = await fetch('/api/auth/me');
       if (!res.ok) return true;
       const data = await res.json();
       const overlay = document.getElementById('admin-login-overlay');
+      const portal = document.getElementById('client-portal-overlay');
+      const userChip = document.getElementById('topbar-user-chip');
+      const userNameEl = document.getElementById('topbar-user-name');
+
+      if (data.user && data.enabled) {
+        if (userChip) userChip.style.display = 'inline-flex';
+        if (userNameEl) userNameEl.textContent = `${data.user.username} (${data.user.role})`;
+      } else if (userChip) {
+        userChip.style.display = 'none';
+      }
+
       if (data.enabled && !data.authenticated) {
+        if (portal) portal.classList.remove('open');
         if (overlay) overlay.classList.add('open');
-        setTimeout(() => document.getElementById('admin-login-password')?.focus(), 60);
+        setTimeout(() => document.getElementById('admin-login-username')?.focus(), 60);
         return false;
       }
+
       if (overlay) overlay.classList.remove('open');
+      if (data.user && data.user.role === 'user') {
+        await window.openClientPortalView();
+        return false;
+      }
+      if (portal) portal.classList.remove('open');
       return true;
     } catch (_) {
       return true;
@@ -403,12 +459,14 @@
   };
 
   window.submitAdminLogin = async function () {
-    const input = document.getElementById('admin-login-password');
+    const userInput = document.getElementById('admin-login-username');
+    const pwInput = document.getElementById('admin-login-password');
     const errEl = document.getElementById('admin-login-error');
-    const password = input?.value || '';
+    const username = userInput?.value.trim() || '';
+    const password = pwInput?.value || '';
     if (!password) {
       if (errEl) {
-        errEl.textContent = 'Vui lòng nhập mật khẩu Admin.';
+        errEl.textContent = 'Vui lòng nhập mật khẩu.';
         errEl.style.display = 'block';
       }
       return;
@@ -417,24 +475,28 @@
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password })
+        body: JSON.stringify({ username, password })
       });
       const data = await res.json();
       if (!res.ok) {
         if (errEl) {
-          errEl.textContent = data.error || 'Mật khẩu không chính xác.';
+          errEl.textContent = data.error || 'Tên đăng nhập hoặc mật khẩu không chính xác.';
           errEl.style.display = 'block';
         }
         return;
       }
       if (errEl) errEl.style.display = 'none';
-      if (input) input.value = '';
+      if (pwInput) pwInput.value = '';
       document.getElementById('admin-login-overlay')?.classList.remove('open');
-      window.SG.toast('Đăng nhập Admin thành công!');
-      window.fetchSwitchStatus?.();
-      window.fetchApiKeys?.();
-      window.fetchHubConfig?.();
-      window.checkSystemVersion?.();
+      window.SG.toast(`Đăng nhập thành công (${data.user?.username || 'admin'})!`);
+      const isAdmin = await window.checkAdminAuthGate();
+      if (isAdmin) {
+        window.fetchSwitchStatus?.();
+        window.fetchApiKeys?.();
+        window.fetchHubConfig?.();
+        window.fetchHubUsers?.();
+        window.checkSystemVersion?.();
+      }
     } catch (err) {
       if (errEl) {
         errEl.textContent = `Lỗi kết nối: ${err.message}`;
@@ -458,6 +520,7 @@
       window.fetchAuditLogs?.();
       window.fetchApiKeys?.();
       window.fetchHubConfig?.();
+      window.fetchHubUsers?.();
       window.checkSystemVersion?.();
     }
 

@@ -203,6 +203,11 @@
             </svg>
           </button>
 
+          <div id="topbar-user-chip" style="display: none; align-items: center; gap: 6px;">
+            <span class="badge badge-neutral" id="topbar-user-name">admin</span>
+            <button type="button" class="btn btn-xs" onclick="logoutHubAdmin()" title="Đăng xuất tài khoản">Đăng xuất</button>
+          </div>
+
           <span class="version-chip" id="app-version-badge">v1.4.4</span>
           <span class="ci-chip" id="app-cicd-badge">CI OK</span>
 
@@ -1543,9 +1548,14 @@ coding-agent --model gemini-3-flash</pre>
                     <input type="checkbox" id="hub-forward-openai" checked />
                     <span>Tự động chuyển tiếp <code>/v1/*</code> cục bộ (Hermes / Cursor / Cline) lên Máy Chủ</span>
                   </label>
+                  <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 0.8rem; cursor: pointer;">
+                    <input type="checkbox" id="hub-auto-sync-token" />
+                    <span>Tự động đồng bộ Token định kỳ từ Máy Chủ (mỗi 35 phút)</span>
+                  </label>
                   <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                     <button type="button" class="btn btn-sm" onclick="testHubRemoteConnection()">Kiểm tra kết nối</button>
                     <button type="button" class="btn btn-sm" onclick="pullHubTokenNow()">Lấy Token Mới Nhất</button>
+                    <button type="button" class="btn btn-sm" onclick="copyHubClientCurlSnippet()">Copy lệnh curl lấy Token</button>
                   </div>
                   <div id="hub-client-result" style="display: none; font-size: 0.76rem; font-family: var(--font-mono); padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-surface); border: 1px solid var(--border-default); word-break: break-all;"></div>
                 </div>
@@ -1553,6 +1563,56 @@ coding-agent --model gemini-3-flash</pre>
                 <div style="display: flex; justify-content: flex-end;">
                   <button type="button" class="btn btn-primary btn-sm" onclick="saveHubNodeConfig()">Lưu cấu hình Hub</button>
                 </div>
+              </div>
+
+              <!-- Quản lý Tài khoản Đăng nhập (Admin / User cho máy Client) -->
+              <div class="setting-row" style="flex-direction: column; align-items: stretch; gap: 10px;">
+                <div class="setting-info">
+                  <div class="setting-title">Tài khoản Đăng nhập (Admin &amp; Máy Client)</div>
+                  <div class="setting-desc">Tạo tài khoản <strong>Admin</strong> hoặc <strong>User</strong> riêng cho từng người/máy Client đăng nhập vào <code>https://toke.hoangquoc.click/</code>. Tài khoản User tự động có Client Key riêng và chỉ thấy Cổng kết nối của mình.</div>
+                </div>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                  <input type="text" id="new-hub-username" class="input-control input-sm" style="width: 150px;" placeholder="Tên đăng nhập..." aria-label="Tên đăng nhập tài khoản mới" />
+                  <input type="password" id="new-hub-password" class="input-control input-sm" style="width: 160px;" placeholder="Mật khẩu (≥4 ký tự)..." aria-label="Mật khẩu tài khoản mới" />
+                  <select id="new-hub-role" class="input-control input-sm" style="width: 140px;" aria-label="Vai trò tài khoản">
+                    <option value="user">User (Client)</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--text-secondary); cursor: pointer;">
+                    <input type="checkbox" id="new-hub-allow-token" checked />
+                    <span>Quyền lấy Token</span>
+                  </label>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="submitCreateHubUser()">+ Tạo Tài Khoản</button>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Tài Khoản</th>
+                        <th>Vai Trò</th>
+                        <th>Client Key Gắn Kèm</th>
+                        <th>Quyền Token</th>
+                        <th>Trạng Thái</th>
+                        <th>Thao Tác</th>
+                      </tr>
+                    </thead>
+                    <tbody id="hub-users-tbody">
+                      <tr><td colspan="6" class="table-empty">Chưa có tài khoản đăng nhập nào.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Theo dõi các Máy Client đang kết nối -->
+              <div class="setting-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <div class="setting-info">
+                    <div class="setting-title">Máy Client Đang Kết Nối (Live Telemetry)</div>
+                    <div class="setting-desc">Theo dõi IP, tổng lượt gọi và thời điểm truy cập gần nhất của từng Client Key.</div>
+                  </div>
+                  <button type="button" class="btn btn-xs" onclick="fetchHubConfig()">Làm mới</button>
+                </div>
+                <div id="hub-active-clients-list" style="font-size: 0.78rem; color: var(--text-muted);">Chưa ghi nhận kết nối từ máy Client nào trong phiên này.</div>
               </div>
             </div>
 
@@ -2005,22 +2065,60 @@ coding-agent --model gemini-3-flash</pre>
     </div>
   </div>
 
-  <!-- Admin Login Overlay (tự bật khi truy cập tên miền ngoài có bật mật khẩu Admin) -->
+  <!-- Account Login Overlay (hỗ trợ Username + Password & khởi tạo Admin lần đầu) -->
   <div class="modal-backdrop" id="admin-login-overlay" role="dialog" aria-modal="true" aria-labelledby="admin-login-title" style="z-index: 9999;">
-    <div class="modal-dialog" style="max-width: 400px;">
+    <div class="modal-dialog" style="max-width: 420px;">
       <div class="modal-header">
-        <h2 class="modal-title" id="admin-login-title">Đăng Nhập Quản Trị Switch Google</h2>
+        <h2 class="modal-title" id="admin-login-title">Đăng Nhập Switch Google</h2>
       </div>
-      <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 12px;">
-        Máy chủ đang bật khóa bảo mật Admin. Nhập mật khẩu quản trị để tiếp tục.
+      <p id="admin-login-subtitle" style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 12px;">
+        Nhập tên đăng nhập và mật khẩu tài khoản của bạn để tiếp tục.
       </p>
       <div class="field-group">
-        <label class="field-label" for="admin-login-password">Mật khẩu Admin</label>
-        <input type="password" id="admin-login-password" class="input-control" placeholder="Nhập mật khẩu Admin..." onkeydown="if(event.key==='Enter') submitAdminLogin()" />
+        <label class="field-label" for="admin-login-username">Tên đăng nhập</label>
+        <input type="text" id="admin-login-username" class="input-control" placeholder="admin hoặc tên user..." autocomplete="username" onkeydown="if(event.key==='Enter') document.getElementById('admin-login-password')?.focus()" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="admin-login-password">Mật khẩu</label>
+        <input type="password" id="admin-login-password" class="input-control" placeholder="Nhập mật khẩu..." autocomplete="current-password" onkeydown="if(event.key==='Enter') submitAdminLogin()" />
       </div>
       <div id="admin-login-error" style="display: none; color: var(--status-err); font-size: 0.78rem; margin-bottom: 10px;"></div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-primary" style="width: 100%;" onclick="submitAdminLogin()">Đăng Nhập</button>
+        <button type="button" class="btn btn-primary" id="admin-login-submit-btn" style="width: 100%;" onclick="submitAdminLogin()">Đăng Nhập</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Client Portal Overlay (dành riêng cho tài khoản role = 'user' đăng nhập vào hệ thống) -->
+  <div class="modal-backdrop" id="client-portal-overlay" role="dialog" aria-modal="true" aria-labelledby="client-portal-title" style="z-index: 9998;">
+    <div class="modal-dialog" style="max-width: 560px;">
+      <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center;">
+        <h2 class="modal-title" id="client-portal-title">Cổng Kết Nối Máy Client</h2>
+        <button type="button" class="btn btn-xs" onclick="logoutHubAdmin()">Đăng xuất</button>
+      </div>
+      <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px;">
+        Đăng nhập với tài khoản: <strong id="portal-username" style="color: var(--text-primary);">—</strong>
+      </p>
+      <div class="field-group">
+        <label class="field-label">OpenAI Gateway Base URL (dùng cho Hermes / Cursor / Cline)</label>
+        <div style="display: flex; gap: 6px;">
+          <input type="text" id="portal-openai-url" class="input-control input-sm input-mono" readonly style="flex: 1;" />
+          <button type="button" class="btn btn-sm" onclick="copyPlain(document.getElementById('portal-openai-url')?.value || '')">Copy</button>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">Client API Key Của Bạn</label>
+        <div style="display: flex; gap: 6px;">
+          <input type="text" id="portal-api-key" class="input-control input-sm input-mono" readonly style="flex: 1;" />
+          <button type="button" class="btn btn-sm" onclick="copyPlain(document.getElementById('portal-api-key')?.value || '')">Copy</button>
+        </div>
+      </div>
+      <div id="portal-token-broker-section" style="display: none; background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px; margin-bottom: 12px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
+          <strong style="font-size: 0.82rem;">Token Broker (Lấy access_token trực tiếp)</strong>
+          <button type="button" class="btn btn-primary btn-xs" onclick="portalPullTokenNow()">Lấy Token Mới Nhất</button>
+        </div>
+        <div id="portal-token-output" style="font-size: 0.76rem; font-family: var(--font-mono); color: var(--text-muted); word-break: break-all;">Bấm nút trên để kéo access_token mới nhất từ Máy Chủ.</div>
       </div>
     </div>
   </div>

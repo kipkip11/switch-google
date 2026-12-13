@@ -20,7 +20,7 @@ import { usageTracker } from '../usage/tracker';
 import { ModelFallbackManager } from '../services/modelFallback';
 import { ExternalProviderManager } from '../services/externalProviders';
 import { SmartRouter } from '../services/smartRouter';
-import { HubSecurityManager } from '../services/hubSecurity';
+import { HubSecurityManager, hubSecurity } from '../services/hubSecurity';
 import { ClientModeManager } from '../services/clientMode';
 import {
   parseAgyModelSpec,
@@ -940,13 +940,20 @@ export function createOpenAiRouter(
   router.get('/health', (req: Request, res: Response) => {
     const profiles = manager.listProfiles();
     const active = manager.getActiveProfileName();
+    const sqlite = manager.getStorage().getSqlite();
+    const hubCfg = ClientModeManager.getConfig(sqlite);
+    const openAiProxyUrl =
+      hubCfg.mode === 'server' && hubCfg.publicUrl
+        ? `${hubCfg.publicUrl}/v1`
+        : `http://localhost:${port}/v1`;
     res.json({
       status: 'healthy',
       version: APP_VERSION,
+      mode: hubCfg.mode,
       totalProfiles: profiles.length,
       activeProfile: active,
       hasProfiles: profiles.length > 0,
-      openAiProxyUrl: `http://localhost:${port}/v1`,
+      openAiProxyUrl,
       help: profiles.length === 0 ? 'Vui lòng mở http://localhost:1909 để thêm tài khoản Google hoặc API Key trước khi sử dụng.' : 'Hệ thống sẵn sàng phục vụ bên thứ 3.'
     });
   });
@@ -1112,6 +1119,7 @@ export function createOpenAiRouter(
 
     if (matched) {
       manager.touchApiKey(token);
+      hubSecurity.recordClientActivity(matched.id, matched.name, HubSecurityManager.getClientIp(req), `/v1${req.path}`);
     }
     next();
   });

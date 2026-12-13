@@ -10,6 +10,8 @@ export interface HubNodeConfig {
   remoteServerUrl: string;
   remoteClientKey: string;
   forwardOpenAiToServer: boolean;
+  autoSyncToken?: boolean;
+  syncIntervalMinutes?: number;
   lastPulledAt?: number;
   lastPulledProfile?: string;
 }
@@ -44,7 +46,9 @@ export class ClientModeManager {
       publicUrl: '',
       remoteServerUrl: '',
       remoteClientKey: '',
-      forwardOpenAiToServer: true
+      forwardOpenAiToServer: true,
+      autoSyncToken: false,
+      syncIntervalMinutes: 35
     };
     try {
       const raw = sqlite.getSetting(SETTING_HUB_CONFIG);
@@ -102,6 +106,12 @@ export class ClientModeManager {
         patch.forwardOpenAiToServer !== undefined
           ? Boolean(patch.forwardOpenAiToServer)
           : current.forwardOpenAiToServer,
+      autoSyncToken:
+        patch.autoSyncToken !== undefined ? Boolean(patch.autoSyncToken) : Boolean(current.autoSyncToken),
+      syncIntervalMinutes:
+        patch.syncIntervalMinutes !== undefined
+          ? Math.max(5, Math.min(180, Number(patch.syncIntervalMinutes) || 35))
+          : (current.syncIntervalMinutes || 35),
       lastPulledAt: patch.lastPulledAt !== undefined ? patch.lastPulledAt : current.lastPulledAt,
       lastPulledProfile:
         patch.lastPulledProfile !== undefined ? patch.lastPulledProfile : current.lastPulledProfile
