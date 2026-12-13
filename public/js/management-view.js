@@ -1068,7 +1068,7 @@
     const tbody = document.getElementById('keys-grid-body');
     if (!tbody) return;
     if (!keys || keys.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="table-empty">Chưa có Virtual API Key nào. Tạo key đầu tiên phía trên.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="table-empty">Chưa có Virtual API Key nào. Tạo key đầu tiên phía trên.</td></tr>`;
       return;
     }
 
@@ -1080,6 +1080,7 @@
         const lastUsed = k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : 'Chưa sử dụng';
         const safeKey = window.SG.encodeArg(k.key || '');
         const safeId = window.SG.encodeArg(k.id);
+        const allowToken = Boolean(k.allowTokenBroker);
 
         return `
           <tr>
@@ -1089,6 +1090,12 @@
                 <code class="mono-num" style="color: var(--brand-text); font-size: 0.78rem;">${esc(masked)}</code>
                 <button class="btn btn-xs" onclick="copyPlain(decodeURIComponent('${safeKey}'))">Copy</button>
               </div>
+            </td>
+            <td>
+              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.76rem; cursor: pointer;">
+                <input type="checkbox" ${allowToken ? 'checked' : ''} onchange="toggleApiKeyTokenBroker(decodeURIComponent('${safeId}'), this.checked)" />
+                <span class="badge ${allowToken ? 'badge-success' : 'badge-neutral'}">${allowToken ? 'Được lấy Token' : 'Chỉ AI (/v1)'}</span>
+              </label>
             </td>
             <td style="color: var(--text-muted); font-size: 0.78rem;">${esc(new Date(k.createdAt).toLocaleDateString())}</td>
             <td style="color: var(--text-muted); font-size: 0.78rem;">${esc(lastUsed)}</td>
@@ -1101,8 +1108,23 @@
       .join('');
   }
 
+  window.toggleApiKeyTokenBroker = async function (id, allowTokenBroker) {
+    try {
+      const res = await fetch(`/api/keys/${encodeURIComponent(id)}/scope`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowTokenBroker: Boolean(allowTokenBroker) })
+      });
+      if (res.ok) {
+        window.SG.toast(allowTokenBroker ? 'Đã bật quyền Token Broker cho Key' : 'Đã tắt quyền Token Broker cho Key');
+        window.fetchApiKeys();
+      }
+    } catch (_) {}
+  };
+
   window.submitCreateApiKey = async function () {
     const input = document.getElementById('new-key-label');
+    const brokerCb = document.getElementById('new-key-token-broker');
     const label = input?.value.trim();
     if (!label) return window.SG.toast('Vui lòng nhập tên nhãn cho API Key', 'error');
 
@@ -1110,11 +1132,12 @@
       const res = await fetch('/api/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: label })
+        body: JSON.stringify({ name: label, allowTokenBroker: Boolean(brokerCb?.checked) })
       });
       if (res.ok) {
         window.SG.toast(`Đã tạo Virtual Key [${label}]`);
         if (input) input.value = '';
+        if (brokerCb) brokerCb.checked = false;
         window.fetchApiKeys();
       }
     } catch (_) { }
@@ -1129,6 +1152,182 @@
         window.fetchApiKeys();
       }
     } catch (_) { }
+  };
+
+  /* ========================================================================
+     MÁY CHỦ / MÁY CLIENT HUB & BẢO MẬT ADMIN
+     ======================================================================== */
+  window.handleHubModeChange = function (mode) {
+    const serverBox = document.getElementById('hub-server-fields');
+    const clientBox = document.getElementById('hub-client-fields');
+    if (serverBox) serverBox.style.display = mode === 'server' ? 'flex' : 'none';
+    if (clientBox) clientBox.style.display = mode === 'client' ? 'flex' : 'none';
+  };
+
+  window.fetchHubConfig = async function () {
+    try {
+      const res = await fetch('/api/hub/config');
+      if (!res.ok) return;
+      const data = await res.json();
+
+      const modeSel = document.getElementById('hub-node-mode');
+      const modeBadge = document.getElementById('hub-mode-badge');
+      const pubUrl = document.getElementById('hub-public-url');
+      const remUrl = document.getElementById('hub-remote-url');
+      const remKey = document.getElementById('hub-remote-key');
+      const fwdCb = document.getElementById('hub-forward-openai');
+
+      const mode = data.mode || 'standalone';
+      if (modeSel) modeSel.value = mode;
+      window.handleHubModeChange(mode);
+      if (modeBadge) {
+        modeBadge.textContent = mode === 'server' ? 'Máy Chủ (Server Hub)' : mode === 'client' ? 'Máy Client' : 'Độc lập';
+        modeBadge.className = `badge ${mode === 'standalone' ? 'badge-neutral' : 'badge-success'}`;
+      }
+      if (pubUrl) pubUrl.value = data.publicUrl || '';
+      if (remUrl) remUrl.value = data.remoteServerUrl || '';
+      if (remKey) remKey.value = data.remoteClientKey || '';
+      if (fwdCb) fwdCb.checked = data.forwardOpenAiToServer !== false;
+
+      const authBadge = document.getElementById('hub-admin-auth-badge');
+      const bypassCb = document.getElementById('hub-admin-local-bypass');
+      const disableBtn = document.getElementById('hub-admin-disable-btn');
+      const logoutBtn = document.getElementById('hub-admin-logout-btn');
+      const adminAuth = data.adminAuth || {};
+      if (authBadge) {
+        authBadge.textContent = adminAuth.enabled ? 'Đang bảo vệ' : 'Chưa bật';
+        authBadge.className = `badge ${adminAuth.enabled ? 'badge-success' : 'badge-danger'}`;
+      }
+      if (bypassCb) bypassCb.checked = adminAuth.allowLocalhostBypass !== false;
+      if (disableBtn) disableBtn.style.display = adminAuth.enabled ? '' : 'none';
+      if (logoutBtn) logoutBtn.style.display = adminAuth.enabled ? '' : 'none';
+    } catch (_) {}
+  };
+
+  window.saveHubNodeConfig = async function () {
+    const mode = document.getElementById('hub-node-mode')?.value || 'standalone';
+    const publicUrl = document.getElementById('hub-public-url')?.value.trim() || '';
+    const remoteServerUrl = document.getElementById('hub-remote-url')?.value.trim() || '';
+    const remoteClientKey = document.getElementById('hub-remote-key')?.value.trim() || '';
+    const forwardOpenAiToServer = Boolean(document.getElementById('hub-forward-openai')?.checked);
+    try {
+      const res = await fetch('/api/hub/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, publicUrl, remoteServerUrl, remoteClientKey, forwardOpenAiToServer })
+      });
+      if (res.ok) {
+        window.SG.toast(`Đã lưu cấu hình chế độ [${mode}]`);
+        window.fetchHubConfig();
+      } else {
+        const err = await res.json();
+        window.SG.toast(err.error || 'Không thể lưu cấu hình Hub', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  window.testHubRemoteConnection = async function () {
+    const box = document.getElementById('hub-client-result');
+    const remoteServerUrl = document.getElementById('hub-remote-url')?.value.trim() || '';
+    const remoteClientKey = document.getElementById('hub-remote-key')?.value.trim() || '';
+    if (box) {
+      box.style.display = 'block';
+      box.textContent = '⏳ Đang kiểm tra kết nối tới Máy Chủ...';
+    }
+    try {
+      const res = await fetch('/api/hub/test-connection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remoteServerUrl, remoteClientKey })
+      });
+      const data = await res.json();
+      if (box) {
+        box.textContent = data.ok
+          ? `✅ Kết nối thành công (${data.latencyMs}ms) — Server v${data.data?.serverVersion || '?'}, Key: ${data.data?.keyName || '?'}, Token Broker: ${data.data?.scopes?.tokenBroker ? 'CÓ' : 'CHƯA BẬT'}`
+          : `❌ Thất bại: ${data.error || 'Không kết nối được'}`;
+      }
+    } catch (err) {
+      if (box) box.textContent = `❌ Lỗi: ${err.message}`;
+    }
+  };
+
+  window.pullHubTokenNow = async function () {
+    const box = document.getElementById('hub-client-result');
+    const remoteServerUrl = document.getElementById('hub-remote-url')?.value.trim() || '';
+    const remoteClientKey = document.getElementById('hub-remote-key')?.value.trim() || '';
+    if (box) {
+      box.style.display = 'block';
+      box.textContent = '⏳ Đang kéo access_token mới nhất từ Máy Chủ...';
+    }
+    try {
+      const res = await fetch('/api/hub/pull-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remoteServerUrl, remoteClientKey })
+      });
+      const data = await res.json();
+      if (res.ok && data.token) {
+        const tok = data.token;
+        const preview = tok.access_token ? `${tok.access_token.slice(0, 18)}••••` : '(trống)';
+        if (box) {
+          box.textContent = `✅ Đã lấy token từ [${tok.profile}] (${tok.type}) — ${preview} (hết hạn sau ${tok.expiresInSeconds ?? '?'}s)`;
+        }
+        window.SG.toast(`Đã lấy token từ Máy Chủ [${tok.profile}]`);
+      } else if (box) {
+        box.textContent = `❌ Không lấy được token: ${data.error || 'Lỗi không xác định'}`;
+      }
+    } catch (err) {
+      if (box) box.textContent = `❌ Lỗi: ${err.message}`;
+    }
+  };
+
+  window.saveHubAdminPassword = async function () {
+    const pwInput = document.getElementById('hub-admin-password-input');
+    const bypassCb = document.getElementById('hub-admin-local-bypass');
+    const password = pwInput?.value.trim() || '';
+    const allowLocalhostBypass = Boolean(bypassCb?.checked);
+    try {
+      const res = await fetch('/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: password || undefined, allowLocalhostBypass })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (pwInput) pwInput.value = '';
+        window.SG.toast(data.message || 'Đã cập nhật khóa bảo mật Admin');
+        window.fetchHubConfig();
+      } else {
+        window.SG.toast(data.error || 'Không thể lưu mật khẩu Admin', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  window.disableHubAdminPassword = async function () {
+    if (!confirm('Tắt mật khẩu bảo vệ Admin Dashboard? Nếu đang mở tên miền ngoài Internet, mọi người sẽ có thể truy cập trang quản trị.')) return;
+    try {
+      const res = await fetch('/api/auth/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false })
+      });
+      if (res.ok) {
+        window.SG.toast('Đã tắt mật khẩu Admin');
+        window.fetchHubConfig();
+      }
+    } catch (_) {}
+  };
+
+  window.logoutHubAdmin = async function () {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      window.SG.toast('Đã đăng xuất phiên Admin');
+      window.checkAdminAuthGate?.();
+    } catch (_) {}
   };
 
   /* ========================================================================

@@ -168,6 +168,23 @@ exports.DEFAULT_PROVIDERS = [
             'openrouter/free'
         ],
         isFree: false
+    },
+    {
+        id: 'sandbase_ai',
+        name: 'SandBase AI (Multi-Model OpenAI Gateway)',
+        baseUrl: 'https://api.sandbase.ai/v1',
+        apiKey: '',
+        enabled: false,
+        priority: 16,
+        models: [
+            'deepseek/deepseek-v4-flash',
+            'deepseek/deepseek-v4.1-flash',
+            'moonshotai/kimi-k3.1-pro',
+            'z-ai/glm-5.3-flash',
+            'minimax/minimax-m3',
+            'x-ai/grok-4.5'
+        ],
+        isFree: false
     }
 ];
 class ExternalProviderManager {

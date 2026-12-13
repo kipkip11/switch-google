@@ -383,8 +383,68 @@
     }
   });
 
+  /* --- Admin Auth Guard cho Dashboard khi truy cập qua tên miền ngoài --- */
+  window.checkAdminAuthGate = async function () {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok) return true;
+      const data = await res.json();
+      const overlay = document.getElementById('admin-login-overlay');
+      if (data.enabled && !data.authenticated) {
+        if (overlay) overlay.classList.add('open');
+        setTimeout(() => document.getElementById('admin-login-password')?.focus(), 60);
+        return false;
+      }
+      if (overlay) overlay.classList.remove('open');
+      return true;
+    } catch (_) {
+      return true;
+    }
+  };
+
+  window.submitAdminLogin = async function () {
+    const input = document.getElementById('admin-login-password');
+    const errEl = document.getElementById('admin-login-error');
+    const password = input?.value || '';
+    if (!password) {
+      if (errEl) {
+        errEl.textContent = 'Vui lòng nhập mật khẩu Admin.';
+        errEl.style.display = 'block';
+      }
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (errEl) {
+          errEl.textContent = data.error || 'Mật khẩu không chính xác.';
+          errEl.style.display = 'block';
+        }
+        return;
+      }
+      if (errEl) errEl.style.display = 'none';
+      if (input) input.value = '';
+      document.getElementById('admin-login-overlay')?.classList.remove('open');
+      window.SG.toast('Đăng nhập Admin thành công!');
+      window.fetchSwitchStatus?.();
+      window.fetchApiKeys?.();
+      window.fetchHubConfig?.();
+      window.checkSystemVersion?.();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = `Lỗi kết nối: ${err.message}`;
+        errEl.style.display = 'block';
+      }
+    }
+  };
+
   /* --- Bootstrap Application --- */
-  function initApp() {
+  async function initApp() {
     const savedTheme = localStorage.getItem('switch_google_studio_theme') || 'dark';
     applyTheme(savedTheme);
 
@@ -392,16 +452,23 @@
     if (topUrlEl) topUrlEl.textContent = window.SG.gatewayBaseUrl;
 
     window.initRackScrollEvents?.();
-    window.fetchSwitchStatus?.();
-    window.fetchAuditLogs?.();
-    window.fetchApiKeys?.();
-    window.checkSystemVersion?.();
+    const authed = await window.checkAdminAuthGate();
+    if (authed) {
+      window.fetchSwitchStatus?.();
+      window.fetchAuditLogs?.();
+      window.fetchApiKeys?.();
+      window.fetchHubConfig?.();
+      window.checkSystemVersion?.();
+    }
 
     setInterval(() => {
-      window.fetchSwitchStatus?.();
+      if (!document.getElementById('admin-login-overlay')?.classList.contains('open')) {
+        window.fetchSwitchStatus?.();
+      }
     }, 2500);
 
     setInterval(() => {
+      if (document.getElementById('admin-login-overlay')?.classList.contains('open')) return;
       if (window.SG.currentTab === 'switch' || window.SG.currentTab === 'analytics') {
         window.fetchAuditLogs?.();
       }
@@ -414,7 +481,9 @@
     }, 2000);
 
     setInterval(() => {
-      window.checkSystemVersion?.();
+      if (!document.getElementById('admin-login-overlay')?.classList.contains('open')) {
+        window.checkSystemVersion?.();
+      }
     }, 60000);
   }
 

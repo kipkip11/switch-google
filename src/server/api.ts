@@ -32,6 +32,8 @@ import { SmartRouter } from '../services/smartRouter';
 import { TunnelManager } from '../services/tunnelManager';
 import { checkAgyCliStatus, DEFAULT_AGY_MODELS, parseAgyModelSpec, resolveAgyBinaryPath, toAcpModelId } from '../services/agyCliProvider';
 import { agyAcpPool } from '../services/agyAcpPool';
+import { hubSecurity } from '../services/hubSecurity';
+import { createAdminAuthMiddleware, registerHubRoutes } from './hubRoutes';
 import { Agent, setGlobalDispatcher } from 'undici';
 import dns from 'dns';
 
@@ -273,13 +275,17 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token');
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
       return;
     }
     next();
   });
+
+  // Bảo vệ toàn bộ `/api/*` bằng Admin Auth khi người dùng bật mật khẩu Admin (cho truy cập public như https://toke.hoangquoc.click/)
+  app.use(createAdminAuthMiddleware(manager, hubSecurity));
+  registerHubRoutes(app, manager, rotator, hubSecurity);
 
   // Health and active profile info
   app.get('/api/status', (req: Request, res: Response) => {
@@ -1463,19 +1469,42 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
     }
   });
 
-  // Virtual API Keys Management
+  // Virtual API Keys Management (kèm phân quyền Token Broker cho từng Client Key)
   app.get('/api/keys', (req: Request, res: Response) => {
-    res.json({ keys: manager.getApiKeys() });
+    const sqlite = manager.getStorage().getSqlite();
+    const keys = manager.getApiKeys().map((k) => ({
+      ...k,
+      allowTokenBroker: hubSecurity.getKeyScope(sqlite, k.id).allowTokenBroker
+    }));
+    res.json({ keys });
   });
 
   app.post('/api/keys', (req: Request, res: Response) => {
-    const { name } = req.body;
+    const { name, allowTokenBroker } = req.body;
     if (!name || typeof name !== 'string') {
       res.status(400).json({ error: 'Missing or invalid "name" for API Key' });
       return;
     }
     const newKey = manager.createApiKey(name);
-    res.json(newKey);
+    const sqlite = manager.getStorage().getSqlite();
+    const scope = hubSecurity.setKeyScope(sqlite, newKey.id, {
+      allowTokenBroker: Boolean(allowTokenBroker)
+    });
+    res.json({ ...newKey, allowTokenBroker: scope.allowTokenBroker });
+  });
+
+  app.put('/api/keys/:id/scope', (req: Request, res: Response) => {
+    const { id } = req.params;
+    const exists = manager.getApiKeys().some((k) => k.id === id);
+    if (!exists) {
+      res.status(404).json({ error: 'API Key not found' });
+      return;
+    }
+    const sqlite = manager.getStorage().getSqlite();
+    const scope = hubSecurity.setKeyScope(sqlite, id, {
+      allowTokenBroker: Boolean(req.body?.allowTokenBroker)
+    });
+    res.json({ success: true, id, allowTokenBroker: scope.allowTokenBroker });
   });
 
   app.delete('/api/keys/:id', (req: Request, res: Response) => {
@@ -1484,6 +1513,8 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       res.status(404).json({ error: 'API Key not found' });
       return;
     }
+    const sqlite = manager.getStorage().getSqlite();
+    hubSecurity.deleteKeyScope(sqlite, req.params.id);
     res.json({ success: true, message: 'API Key deleted' });
   });
 

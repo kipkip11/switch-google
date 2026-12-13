@@ -60,6 +60,8 @@ const smartRouter_1 = require("../services/smartRouter");
 const tunnelManager_1 = require("../services/tunnelManager");
 const agyCliProvider_1 = require("../services/agyCliProvider");
 const agyAcpPool_1 = require("../services/agyAcpPool");
+const hubSecurity_1 = require("../services/hubSecurity");
+const hubRoutes_1 = require("./hubRoutes");
 const undici_1 = require("undici");
 const dns_1 = __importDefault(require("dns"));
 // Bỏ qua /etc/hosts cho các request nội bộ từ switch-google tới Google APIs để triệt tiêu loopback khi Direct Link kích hoạt
@@ -267,13 +269,16 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     app.use((req, res, next) => {
         res.header('Access-Control-Allow-Origin', '*');
         res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token');
         if (req.method === 'OPTIONS') {
             res.sendStatus(204);
             return;
         }
         next();
     });
+    // Bảo vệ toàn bộ `/api/*` bằng Admin Auth khi người dùng bật mật khẩu Admin (cho truy cập public như https://toke.hoangquoc.click/)
+    app.use((0, hubRoutes_1.createAdminAuthMiddleware)(manager, hubSecurity_1.hubSecurity));
+    (0, hubRoutes_1.registerHubRoutes)(app, manager, rotator, hubSecurity_1.hubSecurity);
     // Health and active profile info
     app.get('/api/status', (req, res) => {
         const active = manager.getActiveProfileName();
@@ -1414,18 +1419,40 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             res.status(500).json({ error: err.message });
         }
     });
-    // Virtual API Keys Management
+    // Virtual API Keys Management (kèm phân quyền Token Broker cho từng Client Key)
     app.get('/api/keys', (req, res) => {
-        res.json({ keys: manager.getApiKeys() });
+        const sqlite = manager.getStorage().getSqlite();
+        const keys = manager.getApiKeys().map((k) => ({
+            ...k,
+            allowTokenBroker: hubSecurity_1.hubSecurity.getKeyScope(sqlite, k.id).allowTokenBroker
+        }));
+        res.json({ keys });
     });
     app.post('/api/keys', (req, res) => {
-        const { name } = req.body;
+        const { name, allowTokenBroker } = req.body;
         if (!name || typeof name !== 'string') {
             res.status(400).json({ error: 'Missing or invalid "name" for API Key' });
             return;
         }
         const newKey = manager.createApiKey(name);
-        res.json(newKey);
+        const sqlite = manager.getStorage().getSqlite();
+        const scope = hubSecurity_1.hubSecurity.setKeyScope(sqlite, newKey.id, {
+            allowTokenBroker: Boolean(allowTokenBroker)
+        });
+        res.json({ ...newKey, allowTokenBroker: scope.allowTokenBroker });
+    });
+    app.put('/api/keys/:id/scope', (req, res) => {
+        const { id } = req.params;
+        const exists = manager.getApiKeys().some((k) => k.id === id);
+        if (!exists) {
+            res.status(404).json({ error: 'API Key not found' });
+            return;
+        }
+        const sqlite = manager.getStorage().getSqlite();
+        const scope = hubSecurity_1.hubSecurity.setKeyScope(sqlite, id, {
+            allowTokenBroker: Boolean(req.body?.allowTokenBroker)
+        });
+        res.json({ success: true, id, allowTokenBroker: scope.allowTokenBroker });
     });
     app.delete('/api/keys/:id', (req, res) => {
         const success = manager.deleteApiKey(req.params.id);
@@ -1433,6 +1460,8 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             res.status(404).json({ error: 'API Key not found' });
             return;
         }
+        const sqlite = manager.getStorage().getSqlite();
+        hubSecurity_1.hubSecurity.deleteKeyScope(sqlite, req.params.id);
         res.json({ success: true, message: 'API Key deleted' });
     });
     // Model Combos Management (kèm chuẩn đoán trạng thái an toàn cho từng model)

@@ -26,6 +26,8 @@ const tracker_1 = require("../usage/tracker");
 const modelFallback_1 = require("../services/modelFallback");
 const externalProviders_1 = require("../services/externalProviders");
 const smartRouter_1 = require("../services/smartRouter");
+const hubSecurity_1 = require("../services/hubSecurity");
+const clientMode_1 = require("../services/clientMode");
 const agyCliProvider_1 = require("../services/agyCliProvider");
 const agyAcpClient_1 = require("../services/agyAcpClient");
 const agyAcpPool_1 = require("../services/agyAcpPool");
@@ -868,7 +870,29 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
         });
     });
     // GET /v1/models (Công khai, không chặn 401 khi Gateway/client thăm dò)
-    router.get('/models', (req, res) => {
+    router.get('/models', async (req, res) => {
+        try {
+            const sqlite = manager.getStorage().getSqlite();
+            const hubCfg = clientMode_1.ClientModeManager.getConfig(sqlite);
+            if (hubCfg.mode === 'client' && hubCfg.forwardOpenAiToServer && hubCfg.remoteServerUrl) {
+                const headers = { Accept: 'application/json' };
+                if (hubCfg.remoteClientKey) {
+                    headers['Authorization'] = `Bearer ${hubCfg.remoteClientKey}`;
+                }
+                const upstream = await fetch(`${hubCfg.remoteServerUrl}/v1/models`, {
+                    method: 'GET',
+                    headers,
+                    signal: AbortSignal.timeout(10000)
+                });
+                if (upstream.ok) {
+                    const remoteData = await upstream.json();
+                    res.setHeader('X-Route-Mode', 'remote-hub-client');
+                    res.json(remoteData);
+                    return;
+                }
+            }
+        }
+        catch (_) { }
         const baseModels = [
             'gemini-4-neon-high',
             'gemini-4-neon-medium',
@@ -986,8 +1010,10 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             return;
         }
         const token = authHeader.slice(7).trim();
-        // Chấp nhận virtual key hợp lệ hoặc master/local key 'sk-switch-local' / '***' khi chạy nội bộ
-        const isLocalAllowed = token === 'sk-switch-local' || token === '***' || token.startsWith('sk-');
+        // Bảo mật chặt: chỉ cho phép key nội bộ ('sk-switch-local' / '***') khi truy cập trực tiếp từ localhost (không qua proxy/tên miền ngoài).
+        // Mọi kết nối từ Internet (https://toke.hoangquoc.click/...) BẮT BUỘC phải khớp chính xác Virtual API Key trong DB.
+        const isLoopback = hubSecurity_1.HubSecurityManager.isDirectLoopbackRequest(req);
+        const isLocalAllowed = isLoopback && (token === 'sk-switch-local' || token === '***');
         const matched = keys.find((k) => k.key === token);
         if (!matched && !isLocalAllowed) {
             res.status(401).json({
@@ -1010,6 +1036,75 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
         try {
             const { model = 'gemini-2.5-flash', messages = [], temperature, max_tokens, tools, tool_choice, stream = false } = req.body;
             console.log(`[Request] model=${model}, stream=${stream}, msgs=${messages.length}, tools=${tools?.length || 0}`);
+            // Chế độ Máy Client (Client Mode): tự động chuyển tiếp toàn bộ request /v1/chat/completions lên Máy Chủ trung tâm
+            const sqliteForHub = manager.getStorage().getSqlite();
+            const hubCfg = clientMode_1.ClientModeManager.getConfig(sqliteForHub);
+            if (hubCfg.mode === 'client' && hubCfg.forwardOpenAiToServer && hubCfg.remoteServerUrl) {
+                const headers = {
+                    'Content-Type': 'application/json'
+                };
+                if (hubCfg.remoteClientKey) {
+                    headers['Authorization'] = `Bearer ${hubCfg.remoteClientKey}`;
+                }
+                const abortCtrl = new AbortController();
+                const onClose = () => {
+                    if (!res.writableEnded)
+                        abortCtrl.abort();
+                };
+                res.on('close', onClose);
+                try {
+                    const upstream = await fetch(`${hubCfg.remoteServerUrl}/v1/chat/completions`, {
+                        method: 'POST',
+                        headers,
+                        body: JSON.stringify(req.body),
+                        signal: abortCtrl.signal
+                    });
+                    res.setHeader('X-Route-Mode', 'remote-hub-client');
+                    if (!upstream.ok) {
+                        const errText = await upstream.text();
+                        res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(errText);
+                        return;
+                    }
+                    if (stream) {
+                        res.setHeader('Content-Type', upstream.headers.get('content-type') || 'text/event-stream');
+                        res.setHeader('Cache-Control', 'no-cache, no-transform');
+                        res.setHeader('Connection', 'keep-alive');
+                        res.setHeader('X-Accel-Buffering', 'no');
+                        if (upstream.body) {
+                            const reader = upstream.body.getReader();
+                            while (true) {
+                                const { done, value } = await reader.read();
+                                if (done)
+                                    break;
+                                if (res.writableEnded)
+                                    break;
+                                res.write(value);
+                            }
+                        }
+                        if (!res.writableEnded)
+                            res.end();
+                        return;
+                    }
+                    const bodyText = await upstream.text();
+                    res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(bodyText);
+                    return;
+                }
+                catch (hubErr) {
+                    if (!res.headersSent) {
+                        res.status(502).json({
+                            error: {
+                                message: `[Client Mode] Không thể kết nối Máy Chủ (${hubCfg.remoteServerUrl}): ${hubErr?.message || hubErr}`,
+                                type: 'api_error',
+                                code: 'remote_hub_unreachable'
+                            }
+                        });
+                    }
+                    return;
+                }
+                finally {
+                    res.off('close', onClose);
+                }
+            }
             // Check if requested model is a Model Combo or System Active Combo Override
             // Lưu ý: nếu client chỉ định đích danh `agy::<model>`, giữ nguyên để chạy thẳng qua Antigravity CLI chính chủ
             const isDirectAgyRequest = (0, agyCliProvider_1.parseAgyModelSpec)(model).isAgy;
