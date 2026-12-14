@@ -295,7 +295,7 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
     });
     app.post('/api/auth/logout', (req, res) => {
         const token = security.extractSessionToken(req);
-        security.revokeSession(token);
+        security.revokeSession(token, manager.getStorage().getSqlite());
         res.setHeader('Set-Cookie', buildSessionCookie('', 0, isSecureRequest(req)));
         res.json({ success: true });
     });

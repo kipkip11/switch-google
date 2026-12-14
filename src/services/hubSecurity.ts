@@ -420,7 +420,7 @@ export class HubSecurityManager {
       const pw = String(patch.password).trim();
       if (pw.length < 4) throw new Error('Mật khẩu phải có ít nhất 4 ký tự.');
       target.passwordHash = HubSecurityManager.hashPassword(pw);
-      this.revokeSessionsForUser(userId);
+      this.revokeSessionsForUser(userId, sqlite);
     }
     if (patch.role === 'admin' || patch.role === 'user') {
       if (target.role === 'admin' && patch.role !== 'admin') {
@@ -440,7 +440,7 @@ export class HubSecurityManager {
       }
       target.enabled = Boolean(patch.enabled);
       if (!target.enabled) {
-        this.revokeSessionsForUser(userId);
+        this.revokeSessionsForUser(userId, sqlite);
       }
     }
     if (patch.allowTokenBroker !== undefined) {
@@ -493,7 +493,7 @@ export class HubSecurityManager {
     }
     const next = users.filter((u) => u.id !== userId);
     this.saveUsers(sqlite, next);
-    this.revokeSessionsForUser(userId);
+    this.revokeSessionsForUser(userId, sqlite);
     return true;
   }
 
@@ -544,7 +544,7 @@ export class HubSecurityManager {
     if (allowLocalhostBypass !== undefined) {
       sqlite.setSetting(SETTING_ADMIN_LOCAL_BYPASS, allowLocalhostBypass ? 'true' : 'false');
     }
-    this.sessions.clear();
+    this.clearAllSessions(sqlite);
     return this.getAdminAuthConfig(sqlite);
   }
 
@@ -556,7 +556,7 @@ export class HubSecurityManager {
   public disableAdminPassword(sqlite: SqliteStorage): AdminAuthConfig {
     sqlite.setSetting(SETTING_ADMIN_HASH, '');
     sqlite.setSetting(SETTING_HUB_USERS, '[]');
-    this.sessions.clear();
+    this.clearAllSessions(sqlite);
     return this.getAdminAuthConfig(sqlite);
   }
 
@@ -613,6 +613,8 @@ export class HubSecurityManager {
     target.lastLoginAt = now;
     this.saveUsers(sqlite, users);
 
+    this.lastSqlite = sqlite;
+    this.ensureSessionsLoaded(sqlite);
     const sessionToken = crypto.randomBytes(32).toString('hex');
     this.sessions.set(sessionToken, {
       token: sessionToken,
@@ -622,6 +624,7 @@ export class HubSecurityManager {
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS
     });
+    this.savePersistedSessions(sqlite);
 
     return {
       ok: true,
@@ -635,18 +638,94 @@ export class HubSecurityManager {
     return this.verifyLogin(sqlite, '', password, clientIp);
   }
 
-  public revokeSession(sessionToken: string | null | undefined): void {
-    if (sessionToken) {
-      this.sessions.delete(sessionToken);
+  private static readonly SETTING_HUB_SESSIONS = 'hub_sessions_store';
+  private static readonly MAX_PERSISTED_SESSIONS = 100;
+  private lastSqlite: SqliteStorage | null = null;
+  private persistedLoaded = false;
+
+  private ensureSessionsLoaded(sqlite: SqliteStorage): void {
+    this.lastSqlite = sqlite;
+    if (this.persistedLoaded) return;
+    this.persistedLoaded = true;
+    const raw = sqlite.getSetting(HubSecurityManager.SETTING_HUB_SESSIONS);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      let pruned = false;
+      for (const item of parsed) {
+        if (
+          item &&
+          typeof item.token === 'string' &&
+          typeof item.userId === 'string' &&
+          typeof item.expiresAt === 'number'
+        ) {
+          if (item.expiresAt > now) {
+            if (!this.sessions.has(item.token)) {
+              this.sessions.set(item.token, item as HubSession);
+            }
+          } else {
+            pruned = true;
+          }
+        }
+      }
+      if (pruned) {
+        this.savePersistedSessions(sqlite);
+      }
+    } catch {
+      // Ignore malformed session store
     }
   }
 
-  public revokeSessionsForUser(userId: string): void {
+  private savePersistedSessions(sqlite: SqliteStorage): void {
+    this.lastSqlite = sqlite;
+    const now = Date.now();
+    const active: HubSession[] = [];
+    for (const [tok, sess] of this.sessions.entries()) {
+      if (sess.expiresAt <= now) {
+        this.sessions.delete(tok);
+      } else {
+        active.push(sess);
+      }
+    }
+    if (active.length > HubSecurityManager.MAX_PERSISTED_SESSIONS) {
+      active.sort((a, b) => b.createdAt - a.createdAt);
+      const keep = new Set(active.slice(0, HubSecurityManager.MAX_PERSISTED_SESSIONS).map((s) => s.token));
+      for (const tok of this.sessions.keys()) {
+        if (!keep.has(tok)) this.sessions.delete(tok);
+      }
+      active.length = HubSecurityManager.MAX_PERSISTED_SESSIONS;
+    }
+    sqlite.setSetting(HubSecurityManager.SETTING_HUB_SESSIONS, JSON.stringify(active));
+  }
+
+  private clearAllSessions(sqlite: SqliteStorage): void {
+    this.lastSqlite = sqlite;
+    this.persistedLoaded = true;
+    this.sessions.clear();
+    sqlite.setSetting(HubSecurityManager.SETTING_HUB_SESSIONS, '[]');
+  }
+
+  public revokeSession(sessionToken: string | null | undefined, sqlite?: SqliteStorage): void {
+    if (!sessionToken) return;
+    const db = sqlite || this.lastSqlite;
+    if (db) this.ensureSessionsLoaded(db);
+    this.sessions.delete(sessionToken);
+    if (db) this.savePersistedSessions(db);
+  }
+
+  public revokeSessionsForUser(userId: string, sqlite?: SqliteStorage): void {
+    const db = sqlite || this.lastSqlite;
+    if (db) this.ensureSessionsLoaded(db);
+    let changed = false;
     for (const [tok, sess] of this.sessions.entries()) {
       if (sess.userId === userId) {
         this.sessions.delete(tok);
+        changed = true;
       }
     }
+    if (db && changed) this.savePersistedSessions(db);
   }
 
   public extractSessionToken(req: Request): string | null {
@@ -672,15 +751,18 @@ export class HubSecurityManager {
   public getRequestSession(sqlite: SqliteStorage, req: Request): HubSession | null {
     const token = this.extractSessionToken(req);
     if (!token) return null;
+    this.ensureSessionsLoaded(sqlite);
     const sess = this.sessions.get(token);
     if (!sess) return null;
     if (sess.expiresAt <= Date.now()) {
       this.sessions.delete(token);
+      this.savePersistedSessions(sqlite);
       return null;
     }
     const user = this.getUserById(sqlite, sess.userId);
     if (!user || !user.enabled) {
       this.sessions.delete(token);
+      this.savePersistedSessions(sqlite);
       return null;
     }
     return { ...sess, role: user.role, username: user.username };

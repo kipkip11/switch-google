@@ -44,13 +44,17 @@
     if (explEl) explEl.textContent = STRATEGY_EXPLANATIONS[resolved];
   }
 
+  let pendingStrategySaveUntil = 0;
+
   window.selectStrategyMode = async function (strat) {
+    const prevStrategy = window.SG.activeStrategy || 'least-traffic';
+    pendingStrategySaveUntil = Date.now() + 8000;
     applyStrategyVisual(strat);
-    await window.saveRotationConfig();
+    await window.saveRotationConfig(strat, prevStrategy);
   };
 
-  window.saveRotationConfig = async function () {
-    const strategy = window.SG.activeStrategy || 'least-traffic';
+  window.saveRotationConfig = async function (overrideStrategy, rollbackStrategy) {
+    const strategy = overrideStrategy || window.SG.activeStrategy || 'least-traffic';
     const requestsPerTurn =
       parseInt(document.getElementById('config-requests-per-turn')?.value, 10) || 1;
     const tokensPerTurn =
@@ -79,13 +83,30 @@
         })
       });
       if (res.ok) {
+        pendingStrategySaveUntil = 0;
         const label = LCM_MODE_LABELS[strategy] || strategy.toUpperCase();
         window.SG.toast(`Đã lưu chiến lược ${label} & Bảo vệ lưu lượng`);
         window.fetchSwitchStatus();
       } else {
-        window.SG.toast('Không thể lưu cấu hình luân phiên', 'error');
+        pendingStrategySaveUntil = 0;
+        if (rollbackStrategy) applyStrategyVisual(rollbackStrategy);
+        let errMsg = '';
+        try {
+          const errBody = await res.json();
+          errMsg = errBody?.error || '';
+        } catch {}
+        if (res.status === 401) {
+          window.SG.toast('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại', 'error');
+          if (typeof window.checkAdminAuthGate === 'function') {
+            window.checkAdminAuthGate();
+          }
+        } else {
+          window.SG.toast(errMsg || `Không thể lưu cấu hình luân phiên (HTTP ${res.status})`, 'error');
+        }
       }
     } catch (err) {
+      pendingStrategySaveUntil = 0;
+      if (rollbackStrategy) applyStrategyVisual(rollbackStrategy);
       window.SG.toast(`Lỗi lưu cấu hình: ${err.message}`, 'error');
     }
   };
@@ -94,11 +115,18 @@
   window.fetchSwitchStatus = async function () {
     try {
       const res = await fetch(`/api/status?timeframe=${encodeURIComponent(window.SG.selectedTimeframe)}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 401 && typeof window.checkAdminAuthGate === 'function') {
+          window.checkAdminAuthGate();
+        }
+        return;
+      }
       const data = await res.json();
 
       window.SG.liveTrafficData = data.liveTraffic || null;
-      applyStrategyVisual(data.strategy);
+      if (Date.now() >= pendingStrategySaveUntil) {
+        applyStrategyVisual(data.strategy);
+      }
 
       if (!window.SG.rotationConfigLoaded && data.rotationConfig) {
         const reqEl = document.getElementById('config-requests-per-turn');

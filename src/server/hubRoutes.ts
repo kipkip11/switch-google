@@ -338,7 +338,7 @@ export function registerHubRoutes(
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
     const token = security.extractSessionToken(req);
-    security.revokeSession(token);
+    security.revokeSession(token, manager.getStorage().getSqlite());
     res.setHeader('Set-Cookie', buildSessionCookie('', 0, isSecureRequest(req)));
     res.json({ success: true });
   });

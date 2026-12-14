@@ -297,4 +297,29 @@ describe('Server/Client Hub, Admin Auth, Strict /v1 Key & Token Broker', () => {
     expect(portalTok.json?.token?.access_token).toBe('ya29.portal-token-abc');
     expect(portalTok.json?.token?.refresh_token).toBeUndefined();
   });
+
+  test('6. Session đăng nhập bền vững qua SQLite khi khởi tạo lại HubSecurityManager (daemon reload) và bị thu hồi khi logout', async () => {
+    const sqlite = storage.getSqlite();
+    security.setAdminPassword(sqlite, 'reload-pass-123', false);
+
+    const loginRes = await httpReq(server, 'POST', '/api/auth/login', {
+      headers: { 'cf-connecting-ip': '203.0.113.55' },
+      body: { username: 'admin', password: 'reload-pass-123' }
+    });
+    expect(loginRes.status).toBe(200);
+    const token = loginRes.json?.token;
+    expect(typeof token).toBe('string');
+
+    // Giả lập daemon reload/restart: tạo một instance HubSecurityManager mới hoàn toàn dùng chung SQLite
+    const reloadedSecurity = new HubSecurityManager();
+    const fakeReq = { headers: { 'x-admin-token': token } } as any;
+    const restoredSession = reloadedSecurity.getRequestSession(sqlite, fakeReq);
+    expect(restoredSession).not.toBeNull();
+    expect(restoredSession?.role).toBe('admin');
+
+    // Thu hồi session trên instance mới (giả lập logout sau khi restart) -> instance khác cũng không còn dùng được token
+    reloadedSecurity.revokeSession(token, sqlite);
+    const thirdSecurity = new HubSecurityManager();
+    expect(thirdSecurity.getRequestSession(sqlite, fakeReq)).toBeNull();
+  });
 });
