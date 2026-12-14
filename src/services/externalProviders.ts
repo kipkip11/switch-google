@@ -305,18 +305,30 @@ export class ExternalProviderManager {
    */
   public static resolveProviderForModel(
     sqlite: any,
-    modelSpec: string
+    modelSpec: string,
+    options?: { preferredProviderId?: string | null; excludeProviderIds?: string[] }
   ): { provider: ExternalProvider; modelName: string } | null {
     if (!modelSpec) return null;
     const { providerId, modelName } = this.parseProviderModelSpec(modelSpec);
     if (!modelName) return null;
 
-    const activeList = this.getActiveFallbackProviders(sqlite);
+    const excluded = new Set((options?.excludeProviderIds || []).map((id) => id.toLowerCase()));
+    let activeList = this.getActiveFallbackProviders(sqlite).filter(
+      (p) => !excluded.has(p.id.toLowerCase())
+    );
 
     if (providerId) {
       const exactProvider = activeList.find((p) => p.id.toLowerCase() === providerId.toLowerCase());
       if (!exactProvider) return null;
       return { provider: exactProvider, modelName };
+    }
+
+    if (options?.preferredProviderId) {
+      const prefId = options.preferredProviderId.toLowerCase();
+      const idx = activeList.findIndex((p) => p.id.toLowerCase() === prefId);
+      if (idx > 0) {
+        activeList = [activeList[idx], ...activeList.slice(0, idx), ...activeList.slice(idx + 1)];
+      }
     }
 
     const clean = modelName.toLowerCase();

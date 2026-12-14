@@ -1417,13 +1417,37 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                  * Hết phiên -> 401 "DeepSeek Web session expired, re-login required".
                  */
                 if ((0, deepseekWebClient_1.isDeepSeekWebModel)(targetModel)) {
-                    const dsAccounts = manager.listDeepSeekWebProfilesForProbe();
-                    if (dsAccounts.length === 0) {
+                    const allDsAccounts = manager.listDeepSeekWebProfilesForProbe();
+                    if (allDsAccounts.length === 0) {
                         return res.status(401).json({
                             error: {
                                 message: 'DeepSeek Web: chưa có tài khoản web nào được đăng nhập. Vào Providers → DeepSeek Web → Đăng nhập.',
                                 type: 'invalid_request_error',
                                 code: 'deepseek_web_no_account'
+                            }
+                        });
+                    }
+                    const rotCfgForDs = rotator.getRotationConfig();
+                    const pinnedDs = activeProfileName ? allDsAccounts.find((a) => a.name === activeProfileName) : undefined;
+                    let dsAccounts = allDsAccounts.filter((a) => !rotator.isProfileDisabled(a.name));
+                    if (rotCfgForDs.strategy === 'fixed' && pinnedDs) {
+                        if (rotator.isProfileDisabled(pinnedDs.name)) {
+                            return res.status(503).json({
+                                error: {
+                                    message: `Chế độ Cố Định: Cổng DeepSeek Web [${pinnedDs.name}] đang bị rút cáp/tắt (không tự chuyển sang cổng khác).`,
+                                    type: 'invalid_request_error',
+                                    code: 'fixed_port_disabled'
+                                }
+                            });
+                        }
+                        dsAccounts = [pinnedDs];
+                    }
+                    else if (dsAccounts.length === 0) {
+                        return res.status(503).json({
+                            error: {
+                                message: 'Tất cả cổng DeepSeek Web hiện đang bị rút cáp/tắt trên Switch.',
+                                type: 'invalid_request_error',
+                                code: 'deepseek_web_disabled'
                             }
                         });
                     }
@@ -1467,9 +1491,18 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const dsPrompt = buildDsPrompt();
                     const dsCompletionId = `chatcmpl-dsweb-${Date.now()}`;
                     const dsCreated = Math.floor(Date.now() / 1000);
-                    // Xoay vòng tài khoản để chia tải (lệch pha theo thời gian, không cần state)
-                    const rotationStart = Date.now() % dsAccounts.length;
-                    const orderedAccounts = [...dsAccounts.slice(rotationStart), ...dsAccounts.slice(0, rotationStart)];
+                    // Nếu bật Cố Định vào đúng cổng DeepSeek Web (dsAccounts.length === 1), giữ nguyên tài khoản đó.
+                    // Nếu đang bật Dự Phòng, ưu tiên cổng mặc định lên đầu; ngược lại xoay vòng để chia tải.
+                    let orderedAccounts = dsAccounts;
+                    if (dsAccounts.length > 1) {
+                        if (rotCfgForDs.strategy === 'fallback' && pinnedDs) {
+                            orderedAccounts = [pinnedDs, ...dsAccounts.filter((a) => a.name !== pinnedDs.name)];
+                        }
+                        else {
+                            const rotationStart = Date.now() % dsAccounts.length;
+                            orderedAccounts = [...dsAccounts.slice(rotationStart), ...dsAccounts.slice(0, rotationStart)];
+                        }
+                    }
                     const dsAbort = new AbortController();
                     let dsClientGone = false;
                     const onClientClose = () => {
@@ -1692,6 +1725,16 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                 }
                 if (agySpec.isAgy) {
                     const hasExternalTools = Array.isArray(tools) && tools.length > 0 && tool_choice !== 'none';
+                    const rotCfgAgy = rotator.getRotationConfig();
+                    const allAcpDescriptors = manager.listAgyAcpDescriptors();
+                    const pinnedAcpDescriptor = activeProfileName
+                        ? allAcpDescriptors.find((d) => d.key === activeProfileName)
+                        : undefined;
+                    if (rotCfgAgy.strategy === 'fixed' && pinnedAcpDescriptor && rotator.isProfileDisabled(pinnedAcpDescriptor.key)) {
+                        const err = Object.assign(new Error(`Chế độ Cố Định: Cổng Antigravity ACP [${pinnedAcpDescriptor.key}] đang bị rút cáp/tắt (không tự chuyển sang cổng khác).`), { status: 503 });
+                        lastError = err;
+                        continue;
+                    }
                     const acpAccounts = rotator.getAvailableAgyAcpAccounts();
                     const poolAccounts = acpAccounts.length > 0
                         ? acpAccounts
@@ -1719,7 +1762,19 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                         }
                     }
                     console.log(`[${usePersistentAcp ? 'AgyACP Pool' : 'AgyCLI Routing'}] Chuyển tiếp [${targetModel}] -> model=${agyAcpModelId} (${poolAccounts.length} tài khoản ACP${hasExternalTools ? `, ${tools.length} OpenAI tools qua Tool Bridge` : ''})`);
-                    rotator.setCurrentlyServing(poolAccounts[0].key);
+                    const usageStatsPreview = tracker_1.usageTracker.getStats();
+                    const previewRot = {
+                        strategy: rotCfgAgy.strategy,
+                        activeAccountKey: activeProfileName,
+                        requestsPerTurn: rotCfgAgy.requestsPerTurn,
+                        tokensPerTurn: rotCfgAgy.tokensPerTurn,
+                        tokensByAccount: usageStatsPreview.tokensByAccount,
+                        lastUsedByAccount: rotator.getAccountLastUsedMap()
+                    };
+                    const initialServingKey = usePersistentAcp && typeof activeAgyPool.orderCandidateAccounts === 'function'
+                        ? (activeAgyPool.orderCandidateAccounts(poolAccounts, agyAcpModelId, previewRot)[0]?.key || poolAccounts[0].key)
+                        : poolAccounts[0].key;
+                    rotator.setCurrentlyServing(initialServingKey);
                     const abortController = new AbortController();
                     const onClientClose = () => {
                         if (!res.writableEnded) {
@@ -2060,11 +2115,31 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     }
                 }
                 // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)
-                let extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, targetModel);
-                if (!extResolved && !combo && !strictOfficialOnly && activeProfileName && activeProfileName.startsWith('ext:')) {
-                    const provId = activeProfileName.replace('ext:', '');
-                    const allActive = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
-                    const fallbackActiveProv = allActive.find((p) => p.id === provId);
+                const rotCfgExt = rotator.getRotationConfig();
+                const pinnedExtId = activeProfileName && activeProfileName.startsWith('ext:') ? activeProfileName.slice(4) : null;
+                const allActiveExt = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
+                const disabledExtIds = allActiveExt
+                    .filter((p) => rotator.isProfileDisabled(`ext:${p.id}`))
+                    .map((p) => p.id);
+                if (rotCfgExt.strategy === 'fixed' &&
+                    pinnedExtId &&
+                    disabledExtIds.includes(pinnedExtId)) {
+                    const parsedExt = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
+                    const pinnedProvObj = allActiveExt.find((p) => p.id === pinnedExtId);
+                    const matchesPinned = (parsedExt.providerId && parsedExt.providerId.toLowerCase() === pinnedExtId.toLowerCase()) ||
+                        Boolean(pinnedProvObj?.models?.some((m) => m.toLowerCase() === parsedExt.modelName.toLowerCase()));
+                    if (!combo || matchesPinned) {
+                        const msg = `Chế độ Cố Định: Cổng dịch vụ [${pinnedProvObj?.name || activeProfileName}] đang bị rút cáp/tắt (không tự chuyển sang cổng khác).`;
+                        lastError = Object.assign(new Error(msg), { status: 503 });
+                        continue;
+                    }
+                }
+                let extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, targetModel, {
+                    preferredProviderId: rotCfgExt.strategy === 'fixed' || rotCfgExt.strategy === 'fallback' ? pinnedExtId : null,
+                    excludeProviderIds: disabledExtIds
+                });
+                if (!extResolved && !combo && !strictOfficialOnly && pinnedExtId && !disabledExtIds.includes(pinnedExtId)) {
+                    const fallbackActiveProv = allActiveExt.find((p) => p.id === pinnedExtId);
                     if (fallbackActiveProv) {
                         const { modelName } = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
                         const chosenModel = fallbackActiveProv.models.includes(modelName)

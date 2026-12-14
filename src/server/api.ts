@@ -2579,6 +2579,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
         return;
       }
       manager.setActiveProfile(profile);
+      rotator.resetTurnState();
       // MAC-21: Chỉ đồng bộ Keychain Antigravity khi Direct Link đang thực sự bật
       try {
         if (MitmServer.getInstance(manager, rotator).getStatus().running) {

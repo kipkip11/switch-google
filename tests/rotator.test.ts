@@ -429,4 +429,78 @@ describe('AccountRotator', () => {
     expect(acc2Port.linkStatus).toBe('cooldown');
     expect(acc2Port.cooldownRemainingSeconds).toBeGreaterThan(3000);
   });
+
+  test('fixed mode strictly pins activeProfile (ignores old turn, never jumps to other ports on error/cooldown/disable, supports web_session)', async () => {
+    // 1. Giả lập trước đó đang dùng acc1 ở chế độ round-robin với requestsPerTurn=3
+    rotator.setRotationConfig({ strategy: 'round-robin', requestsPerTurn: 3 });
+    const pre = await rotator.getNextAccount();
+    expect(pre.profile).toBe('acc1');
+
+    // Chuyển sang Cố Định (fixed) và ghim cổng acc2 -> phải bỏ qua turn cũ (acc1), dùng acc2 ngay
+    manager.setActiveProfile('acc2');
+    rotator.setStrategy('fixed');
+    const pinned1 = await rotator.getNextAccount();
+    const pinned2 = await rotator.getNextAccount();
+    expect(pinned1.profile).toBe('acc2');
+    expect(pinned2.profile).toBe('acc2');
+
+    // 2. Nếu acc2 gặp lỗi 429 trong executeWithFailover -> TUYỆT ĐỐI không tự chuyển sang acc1 hay acc3
+    const calledAccounts: string[] = [];
+    await expect(
+      rotator.executeWithFailover(async (creds) => {
+        calledAccounts.push(creds.profile);
+        const err: any = new Error('429 Too Many Requests');
+        err.status = 429;
+        throw err;
+      })
+    ).rejects.toMatchObject({ status: 429 });
+    expect(calledAccounts).toEqual(['acc2']);
+
+    // Khi acc2 đang cooldown -> getNextAccount cũng không tự nhảy sang acc1/acc3
+    await expect(rotator.getNextAccount()).rejects.toMatchObject({ status: 429 });
+
+    // 3. Rút cáp (disable) cổng acc2 -> lưu bền vững SQLite và không nhảy cổng khác ở chế độ fixed
+    rotator.clearCooldowns();
+    rotator.toggleProfileDisabled('acc2', true);
+    const reloadedRotator = new AccountRotator(manager);
+    expect(reloadedRotator.isProfileDisabled('acc2')).toBe(true);
+    await expect(reloadedRotator.getNextAccount()).rejects.toMatchObject({ status: 503 });
+
+    // 4. Ghim cố định một cổng web_session -> không bị các cổng direct (oauth/token) che khuất
+    storage.getSqlite().saveProfile({
+      name: 'web1',
+      email: 'web1@gmail.com',
+      type: 'web_session',
+      cookies: '__Secure-1PSID=fake_cookie_val',
+      tokens: { access_token: 'web_session_cookie' },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    storage.invalidateCache();
+    manager.setActiveProfile('web1');
+    expect(await reloadedRotator.getAvailableAccounts()).toEqual(['web1']);
+    const webPinned = await reloadedRotator.getNextAccount();
+    expect(webPinned.profile).toBe('web1');
+  });
+
+  test('fallback mode prioritizes activeProfile first and fails over cleanly when it errors', async () => {
+    manager.setActiveProfile('acc2');
+    rotator.setStrategy('fallback');
+
+    const first = await rotator.getNextAccount();
+    expect(first.profile).toBe('acc2');
+
+    const tried: string[] = [];
+    const { accountUsed } = await rotator.executeWithFailover(async (creds) => {
+      tried.push(creds.profile);
+      if (creds.profile === 'acc2') {
+        const err: any = new Error('429 rate limited');
+        err.status = 429;
+        throw err;
+      }
+      return 'ok';
+    });
+    expect(tried).toEqual(['acc2', 'acc1']);
+    expect(accountUsed).toBe('acc1');
+  });
 });

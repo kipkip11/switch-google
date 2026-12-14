@@ -227,10 +227,14 @@
       sfpVal.innerHTML = `${window.SG.formatTokens(sumTok)} <span style="font-size:0.65rem; color:#10B981; font-weight:normal; display:block;">~${sumCostVnd.toLocaleString('vi-VN')} đ</span>`;
     }
 
-    const activeMatch =
+    const activeDefaultPort = ports.find((p) => p.isActiveDefault) || null;
+    const servingPort =
       ports.find((p) => p.isServingNow) ||
-      (serving?.account ? ports.find((p) => p.profile === serving.account) : null) ||
-      ports[0];
+      (serving?.account ? ports.find((p) => p.profile === serving.account) : null);
+    const activeMatch =
+      window.SG.activeStrategy === 'fixed' && activeDefaultPort
+        ? activeDefaultPort
+        : servingPort || activeDefaultPort || ports[0];
 
     if (lcmPortEl) {
       lcmPortEl.textContent = activeMatch
@@ -248,11 +252,13 @@
 
     const nextSig = JSON.stringify({
       selected: window.SG.inspectedProfile || '',
+      strategy: window.SG.activeStrategy || '',
       ports: ports.map((p) => [
         p.profile,
         p.portNumber,
         p.type,
         p.email,
+        p.isActiveDefault,
         p.isServingNow,
         p.isDisabled,
         p.isBlockedAntigravity,
@@ -323,15 +329,20 @@
         const costVnd = p.costVnd || Math.round(((p.totalTokens || 0) / 1_000_000) * 9000);
         const costVndStr = costVnd > 0 ? (costVnd >= 1000 ? `${(costVnd / 1000).toFixed(1)}k đ` : `${costVnd} đ`) : '0 đ';
 
+        const isPinnedFixed = Boolean(p.isActiveDefault && window.SG.activeStrategy === 'fixed');
+        const defaultPinBadge = p.isActiveDefault
+          ? `<span class="ether-pin-badge ${isPinnedFixed ? 'fixed' : ''}" title="${isPinnedFixed ? 'Đang ghim Cố Định cổng này' : 'Cổng mặc định'}">${isPinnedFixed ? '📌 PIN' : 'DEF'}</span>`
+          : '';
+
         return `
           <button
             type="button"
-            class="ether-port ${etherClass} ${isSelected ? 'selected' : ''}"
+            class="ether-port ${etherClass} ${isSelected ? 'selected' : ''} ${p.isActiveDefault ? 'is-default' : ''}"
             onclick="openPortInspector(decodeURIComponent('${safeProfile}'))"
             title="Bấm để xem chi tiết & điều khiển cổng ${esc(p.email || p.profile)}"
           >
             <div class="ether-port-top">
-              <span>P${portCode}</span>
+              <span>P${portCode}${defaultPinBadge}</span>
               <span class="ether-proto" style="${isExt ? 'background: #0284c7; color: #fff; padding: 1px 4px; border-radius: 4px; font-weight: 700;' : (p.type === 'agy_acp' ? 'background: #059669; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 700;' : '')}">${esc(portTypeLabel)}</span>
             </div>
 
@@ -452,11 +463,18 @@
       .filter((l) => l.profile === p.profile || (p.email && l.email === p.email))
       .slice(0, 6);
 
+    const isFixedPinnedThisPort = Boolean(p.isActiveDefault && window.SG.activeStrategy === 'fixed');
+
     bodyEl.innerHTML = `
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
         ${statusBadge}
         <span class="badge badge-neutral">${esc(p.type)}</span>
       </div>
+      ${
+        isFixedPinnedThisPort
+          ? `<div style="margin-top: 8px; padding: 6px 10px; border-radius: 6px; font-size: 0.76rem; font-weight: 600; background: rgba(13, 148, 136, 0.14); border: 1px solid var(--brand-border); color: var(--brand);">📌 Đang ghim Cố Định toàn bộ lưu lượng vào cổng này</div>`
+          : ''
+      }
 
       <div class="inspector-kpis">
         <div class="inspector-kpi">
@@ -496,7 +514,8 @@
             ? `<button class="btn btn-primary" onclick="upgradeToWebMode(decodeURIComponent('${safeProfile}'))">Chuyển sang Gemini Web Mode</button>`
             : ''
         }
-        <button class="btn ${isExt ? '' : 'btn-primary'}" onclick="switchActiveProfile(decodeURIComponent('${safeProfile}'))">Đặt làm cổng mặc định</button>
+        <button type="button" class="btn btn-primary" onclick="pinFixedPort(decodeURIComponent('${safeProfile}'))">📌 Ghim Cố Định Cổng Này</button>
+        <button type="button" class="btn" onclick="switchActiveProfile(decodeURIComponent('${safeProfile}'))">Đặt làm cổng mặc định</button>
         ${!isExt ? `<button class="btn" onclick="runPingSingle(decodeURIComponent('${safeProfile}'))">Ping kiểm tra kết nối thực tế</button>` : ''}
         <button class="btn" onclick="toggleSwitchPort(decodeURIComponent('${safeProfile}'), ${!p.isDisabled})">
           ${p.isDisabled ? 'Cắm lại cáp (Kích hoạt)' : 'Rút cáp (Tạm ngắt cổng)'}
@@ -737,10 +756,12 @@
 
     const topoSig = JSON.stringify({
       activeProfile,
+      strategy: window.SG.activeStrategy || '',
       ports: ports.map((p) => [
         p.profile,
         p.portNumber,
         p.email,
+        p.isActiveDefault,
         p.isDisabled,
         p.linkStatus,
         p.cooldownRemainingSeconds,
@@ -955,9 +976,42 @@
       });
       if (res.ok) {
         window.SG.toast(`Đã đặt cổng mặc định [${profile}]`);
-        window.fetchSwitchStatus();
+        await window.fetchSwitchStatus();
+      } else if (res.status === 401) {
+        window.SG.toast('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại', 'error');
+        if (typeof window.checkAdminAuthGate === 'function') window.checkAdminAuthGate();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        window.SG.toast(err.error || `Không thể đặt cổng mặc định (HTTP ${res.status})`, 'error');
       }
-    } catch (_) {}
+    } catch (err) {
+      window.SG.toast(`Lỗi đặt cổng mặc định: ${err.message}`, 'error');
+    }
+  };
+
+  window.pinFixedPort = async function (profile) {
+    try {
+      const res = await fetch('/api/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile })
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          window.SG.toast('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại', 'error');
+          if (typeof window.checkAdminAuthGate === 'function') window.checkAdminAuthGate();
+        } else {
+          const err = await res.json().catch(() => ({}));
+          window.SG.toast(err.error || `Không thể ghim cổng [${profile}]`, 'error');
+        }
+        return;
+      }
+      await window.selectStrategyMode('fixed');
+      window.SG.toast(`📌 Đã ghim Cố Định lưu lượng vào cổng [${profile}]`);
+      await window.fetchSwitchStatus();
+    } catch (err) {
+      window.SG.toast(`Lỗi ghim cố định cổng: ${err.message}`, 'error');
+    }
   };
 
   window.toggleSwitchPort = async function (profile, newDisabledState) {

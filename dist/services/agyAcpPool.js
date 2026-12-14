@@ -377,6 +377,16 @@ class AgyAcpPool {
      * 3. Hỗ trợ giữ nguyên tài khoản trong cùng 1 lượt (`requestsPerTurn` / `tokensPerTurn`) cho `round-robin` và `least-traffic`.
      */
     orderCandidateAccounts(accounts, modelId, rotation) {
+        if (accounts.length === 0)
+            return [];
+        const strategy = rotation?.strategy || 'round-robin';
+        // 1. Chế độ Cố Định (fixed): nếu activeAccountKey thuộc danh sách ACP này, chỉ giữ duy nhất tài khoản đó (không tự nhảy sang tài khoản khác)
+        if (strategy === 'fixed' && rotation?.activeAccountKey) {
+            const pinned = accounts.find((a) => a.key === rotation.activeAccountKey);
+            if (pinned) {
+                return [pinned];
+            }
+        }
         if (accounts.length <= 1)
             return [...accounts];
         const isClaude = String(modelId || '').toLowerCase().includes('claude');
@@ -412,20 +422,14 @@ class AgyAcpPool {
             }
             return score;
         };
-        const strategy = rotation?.strategy || 'round-robin';
-        // 1. Chế độ Cố định (fixed): Ghim tài khoản active lên vị trí #1 (nếu thuộc nhóm ACP khả dụng)
-        if (strategy === 'fixed') {
-            const activeKey = rotation?.activeAccountKey;
-            if (activeKey) {
-                const idx = available.findIndex((a) => a.key === activeKey);
+        // 2. Chế độ Dự phòng (fallback): Ưu tiên tài khoản mặc định (nếu có trong pool) ở vị trí #1, còn lại giữ nguyên thứ tự
+        if (strategy === 'fallback') {
+            if (rotation?.activeAccountKey) {
+                const idx = available.findIndex((a) => a.key === rotation.activeAccountKey);
                 if (idx > 0) {
                     return [available[idx], ...available.slice(0, idx), ...available.slice(idx + 1)];
                 }
             }
-            return [...available];
-        }
-        // 2. Chế độ Dự phòng (fallback): Giữ nguyên thứ tự ưu tiên danh sách tài khoản
-        if (strategy === 'fallback') {
             return [...available];
         }
         // Kiểm tra Multi-turn (`requestsPerTurn > 1`): giữ nguyên tài khoản đang phục vụ trong lượt nếu chưa chạm ngưỡng
@@ -476,6 +480,18 @@ class AgyAcpPool {
             throw err;
         }
         const ordered = this.orderCandidateAccounts(options.accounts, options.modelId, options.rotation);
+        if (options.rotation?.strategy === 'fixed' &&
+            options.rotation?.activeAccountKey &&
+            ordered.length === 1 &&
+            ordered[0].key === options.rotation.activeAccountKey) {
+            const cdSec = this.getCooldownRemainingSeconds(ordered[0].key, options.modelId);
+            if (cdSec > 0) {
+                const err = new Error(`Chế độ Cố Định: Cổng Antigravity ACP [${ordered[0].key}] đang cooldown (${cdSec}s, không tự chuyển sang tài khoản khác).`);
+                err.status = 429;
+                err.retryAfterSeconds = cdSec;
+                throw err;
+            }
+        }
         let lastError = null;
         for (const acc of ordered) {
             let hasStreamed = false;

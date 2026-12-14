@@ -39,6 +39,7 @@ const quotaTracker_1 = require("../services/quotaTracker");
 const externalProviders_1 = require("../services/externalProviders");
 const agyAcpPool_1 = require("../services/agyAcpPool");
 class AccountRotator {
+    static SETTING_DISABLED_PROFILES = 'disabled_profiles';
     manager;
     sqlite;
     currentIndex = 0;
@@ -58,7 +59,32 @@ class AccountRotator {
     constructor(manager) {
         this.manager = manager;
         this.sqlite = manager.getStorage().getSqlite();
+        this.loadDisabledProfiles();
         this.startBackgroundTokenPrewarmer();
+    }
+    loadDisabledProfiles() {
+        try {
+            const raw = this.sqlite.getSetting(AccountRotator.SETTING_DISABLED_PROFILES, '[]');
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                for (const name of parsed) {
+                    if (typeof name === 'string' && name.trim()) {
+                        this.disabledProfiles.add(name);
+                    }
+                }
+            }
+        }
+        catch {
+            // ignore malformed setting
+        }
+    }
+    saveDisabledProfiles() {
+        try {
+            this.sqlite.setSetting(AccountRotator.SETTING_DISABLED_PROFILES, JSON.stringify([...this.disabledProfiles]));
+        }
+        catch {
+            // ignore sqlite write issues
+        }
     }
     /**
      * Background Token Pre-Warmer: Tự động làm mới OAuth access_token trước khi hết hạn 5 phút
@@ -141,20 +167,34 @@ class AccountRotator {
         this.currentlyServingAccount = profileName;
         this.lastServedAt = Date.now();
     }
+    isProfileDisabled(profileName) {
+        return this.disabledProfiles.has(profileName);
+    }
+    resetTurnState() {
+        this.currentTurnAccount = null;
+        this.currentTurnRequests = 0;
+        this.currentTurnTokens = 0;
+    }
     toggleProfileDisabled(profileName, state) {
         const isCurrentlyDisabled = this.disabledProfiles.has(profileName);
         const shouldDisable = state !== undefined ? state : !isCurrentlyDisabled;
         if (shouldDisable) {
             this.disabledProfiles.add(profileName);
+            if (this.currentTurnAccount === profileName) {
+                this.resetTurnState();
+            }
         }
         else {
             this.disabledProfiles.delete(profileName);
         }
+        this.saveDisabledProfiles();
         return shouldDisable;
     }
     removeAccount(profileName) {
         this.stats.delete(profileName);
-        this.disabledProfiles.delete(profileName);
+        if (this.disabledProfiles.delete(profileName)) {
+            this.saveDisabledProfiles();
+        }
         this.inFlightCounts.delete(profileName);
         this.recentRequestTimestamps.delete(profileName);
         this.consecutive429s.delete(profileName);
@@ -175,7 +215,7 @@ class AccountRotator {
     }
     getPortStatuses() {
         const profiles = this.manager.listProfiles();
-        const activeName = this.manager.getActiveProfileName();
+        const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
         const now = Date.now();
         const usage = tracker_1.usageTracker.getStats();
         const googlePorts = profiles.map((p, idx) => {
@@ -521,6 +561,15 @@ class AccountRotator {
                 return lastA - lastB;
             });
         };
+        // Chế độ Cố Định (fixed): nếu cổng mặc định nằm trong danh sách ứng viên thì đánh giá trực tiếp cổng đó
+        // (bao gồm cả web_session, không bị che khuất bởi nhóm directProfiles).
+        const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+        if (config.strategy === 'fixed' && activeName) {
+            const pinnedProfile = profiles.find((p) => p.name === activeName);
+            if (pinnedProfile) {
+                return filterValid([pinnedProfile]);
+            }
+        }
         // Ưu tiên số 1: Chỉ xoay vòng trong nhóm tài khoản Direct API (OAuth / Token / API Key) tốc độ cao
         const directProfiles = profiles.filter((p) => p.type === 'oauth' || p.type === 'token' || p.type === 'api_key');
         const availableDirect = filterValid(directProfiles);
@@ -538,6 +587,36 @@ class AccountRotator {
         // TUYỆT ĐỐI KHÔNG bỏ qua cooldown 429 hay gọi lại tài khoản đang bị ban/chạm trần RPM!
         return [];
     }
+    buildPinnedUnavailableError(activeName, activeProfile, now) {
+        if (this.disabledProfiles.has(activeName)) {
+            const err = new Error(`Chế độ Cố Định: Cổng mặc định [${activeName}] đang bị rút cáp/tắt. Vui lòng bật lại cổng này hoặc chọn cổng mặc định khác (không tự chuyển sang cổng khác).`);
+            err.status = 503;
+            return err;
+        }
+        if (this.isAccountBanned(activeProfile, now)) {
+            const err = new Error(`Chế độ Cố Định: Cổng mặc định [${activeName}] đang bị khóa/ban. Vui lòng khôi phục hoặc đổi cổng mặc định (không tự chuyển sang cổng khác).`);
+            err.status = 403;
+            return err;
+        }
+        if (activeProfile.type === 'web_session' && activeProfile.isExpired) {
+            const err = new Error(`Chế độ Cố Định: Phiên Web của cổng mặc định [${activeName}] đã hết hạn. Vui lòng đăng nhập lại hoặc đổi cổng mặc định.`);
+            err.status = 401;
+            return err;
+        }
+        const s = this.stats.get(activeName);
+        const sUntil = s?.cooldownUntil || 0;
+        const qUntil = quotaTracker_1.quotaTracker.getQuota(activeName)?.resetTimeMs || 0;
+        const maxUntil = Math.max(sUntil, qUntil);
+        if ((maxUntil > now) || quotaTracker_1.quotaTracker.getHealthScore(activeName) <= 0) {
+            const remainSec = Math.max(1, Math.ceil((maxUntil - now) / 1000));
+            const err = new Error(`Chế độ Cố Định: Cổng mặc định [${activeName}] đang trong Cooldown chống 429/hết quota (thử lại sau ~${remainSec}s, không tự chuyển sang cổng khác).`);
+            err.status = 429;
+            return err;
+        }
+        const err = new Error(`Chế độ Cố Định: Cổng mặc định [${activeName}] hiện không khả dụng (không tự chuyển sang cổng khác).`);
+        err.status = 503;
+        return err;
+    }
     async getNextAccount(excludedAccounts = [], options) {
         const allowedTypes = options?.allowedTypes;
         const allProfiles = this.manager
@@ -550,7 +629,14 @@ class AccountRotator {
             throw new Error('Chưa có tài khoản nào được kết nối.');
         }
         const now = Date.now();
+        const config = this.getRotationConfig();
+        const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+        const pinnedProfile = activeName ? allProfiles.find((p) => p.name === activeName) : undefined;
+        const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
         const availableNames = (await this.getAvailableAccounts(options)).filter((name) => !excludedAccounts.includes(name));
+        if (isFixedPinned && (!availableNames.includes(activeName) || excludedAccounts.includes(activeName))) {
+            throw this.buildPinnedUnavailableError(activeName, pinnedProfile, now);
+        }
         if (availableNames.length === 0) {
             const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p, now)).length;
             const coolingDown = allProfiles.filter((p) => {
@@ -587,11 +673,12 @@ class AccountRotator {
             }
             throw new Error('Tất cả tài khoản hợp lệ trong pool đều đã được thử và gặp lỗi.');
         }
-        const config = this.getRotationConfig();
         let targetName;
         // Kiểm tra xem có cấu hình turn nhiều lượt liên tiếp không (requestsPerTurn > 1)
+        // Khi đang ở chế độ Cố Định (fixed), luôn bỏ qua turn cũ để bám chặt cổng mặc định.
         const isMultiTurn = config.requestsPerTurn > 1;
-        const canContinueCurrentTurn = isMultiTurn &&
+        const canContinueCurrentTurn = config.strategy !== 'fixed' &&
+            isMultiTurn &&
             this.currentTurnAccount &&
             availableNames.includes(this.currentTurnAccount) &&
             this.currentTurnRequests < config.requestsPerTurn &&
@@ -629,11 +716,10 @@ class AccountRotator {
                 targetName = sortedByTraffic[0];
             }
             else if (config.strategy === 'fixed') {
-                const activeName = this.manager.getActiveProfileName();
-                targetName = activeName && availableNames.includes(activeName) ? activeName : availableNames[0];
+                targetName = pinnedProfile ? activeName : availableNames[0];
             }
             else if (config.strategy === 'fallback') {
-                targetName = availableNames[0];
+                targetName = activeName && availableNames.includes(activeName) ? activeName : availableNames[0];
             }
             else {
                 // Round-robin thông minh có Quota Health Check: Sắp xếp các tài khoản theo Health Score giảm dần
@@ -661,14 +747,22 @@ class AccountRotator {
         };
     }
     async executeWithFailover(fn, options) {
+        const config = this.getRotationConfig();
+        const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+        const allMatchingProfiles = this.manager
+            .listProfiles()
+            .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+        const pinnedProfile = activeName ? allMatchingProfiles.find((p) => p.name === activeName) : undefined;
+        const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
         const validAvailable = await this.getAvailableAccounts(options);
+        if (isFixedPinned && !validAvailable.includes(activeName)) {
+            throw this.buildPinnedUnavailableError(activeName, pinnedProfile, Date.now());
+        }
         if (validAvailable.length === 0) {
             if (options?.allowedTypes && options.allowedTypes.length > 0) {
                 throw new Error('Strict Safe Mode đang bật: Không có tài khoản loại hợp lệ (api_key) nào khả dụng. Đã chặn tuyệt đối rò rỉ sang Google CloudCode OAuth/Token.');
             }
-            const allProfiles = this.manager
-                .listProfiles()
-                .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+            const allProfiles = allMatchingProfiles;
             const now = Date.now();
             const coolingDown = allProfiles.filter((p) => {
                 if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now))
@@ -705,7 +799,7 @@ class AccountRotator {
             }
             throw new Error('Không có tài khoản nào khả dụng trong pool.');
         }
-        const maxAttempts = Math.max(1, validAvailable.length);
+        const maxAttempts = isFixedPinned ? 1 : Math.max(1, validAvailable.length);
         const triedAccounts = [];
         let lastError = null;
         let notFoundCount = 0;

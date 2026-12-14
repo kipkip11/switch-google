@@ -473,5 +473,27 @@ describe('AgyAcpPool — Multi-Account Isolation, Quota Parsing & OpenAI Adapter
       rrSeq.push(rr.accountKey);
     }
     expect(rrSeq).toEqual(['acp-1', 'acp-1', 'acp-2', 'acp-2']);
+
+    // 5. fixed: khi activeAccountKey (acp-2) lỗi 429 hoặc đang cooldown -> TUYỆT ĐỐI không failover sang acp-1 hay acp-3
+    failKey = 'acp-2';
+    const strictFixedPool = makePool();
+    await expect(
+      strictFixedPool.executeCompletionWithFailover({
+        accounts,
+        promptBlocks: [{ type: 'text', text: 'strict-fixed-err' }],
+        modelId: 'gemini-4-neon-high',
+        rotation: { strategy: 'fixed', activeAccountKey: 'acp-2' }
+      })
+    ).rejects.toMatchObject({ status: 429 });
+    // Thử gọi lại lần nữa khi acp-2 đang cooldown -> vẫn báo 429, không nhảy sang acp-1/acp-3
+    failKey = null;
+    await expect(
+      strictFixedPool.executeCompletionWithFailover({
+        accounts,
+        promptBlocks: [{ type: 'text', text: 'strict-fixed-cd' }],
+        modelId: 'gemini-4-neon-high',
+        rotation: { strategy: 'fixed', activeAccountKey: 'acp-2' }
+      })
+    ).rejects.toMatchObject({ status: 429 });
   });
 });

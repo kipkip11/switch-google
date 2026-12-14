@@ -286,18 +286,26 @@ class ExternalProviderManager {
      *  - Đích danh: "providerId::modelName" (ví dụ: "google_ai_studio::gemini-2.5-pro") -> chỉ khớp đúng providerId đang bật.
      *  - Tên thuần: "modelName" -> chỉ khớp chính xác (case-insensitive) hoặc khớp hậu tố sau "/" (vd "deepseek-r1" khớp "deepseek/deepseek-r1"), KHÔNG dùng .includes() lỏng lẻo dễ định tuyến nhầm hãng.
      */
-    static resolveProviderForModel(sqlite, modelSpec) {
+    static resolveProviderForModel(sqlite, modelSpec, options) {
         if (!modelSpec)
             return null;
         const { providerId, modelName } = this.parseProviderModelSpec(modelSpec);
         if (!modelName)
             return null;
-        const activeList = this.getActiveFallbackProviders(sqlite);
+        const excluded = new Set((options?.excludeProviderIds || []).map((id) => id.toLowerCase()));
+        let activeList = this.getActiveFallbackProviders(sqlite).filter((p) => !excluded.has(p.id.toLowerCase()));
         if (providerId) {
             const exactProvider = activeList.find((p) => p.id.toLowerCase() === providerId.toLowerCase());
             if (!exactProvider)
                 return null;
             return { provider: exactProvider, modelName };
+        }
+        if (options?.preferredProviderId) {
+            const prefId = options.preferredProviderId.toLowerCase();
+            const idx = activeList.findIndex((p) => p.id.toLowerCase() === prefId);
+            if (idx > 0) {
+                activeList = [activeList[idx], ...activeList.slice(0, idx), ...activeList.slice(idx + 1)];
+            }
         }
         const clean = modelName.toLowerCase();
         // 1. Khớp chính xác tên model trong mảng models

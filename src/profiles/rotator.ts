@@ -56,6 +56,7 @@ export interface SwitchPortInfo {
 }
 
 export class AccountRotator {
+  private static readonly SETTING_DISABLED_PROFILES = 'disabled_profiles';
   private manager: ProfileManager;
   private sqlite: SqliteStorage;
   private currentIndex = 0;
@@ -78,7 +79,35 @@ export class AccountRotator {
   constructor(manager: ProfileManager) {
     this.manager = manager;
     this.sqlite = manager.getStorage().getSqlite();
+    this.loadDisabledProfiles();
     this.startBackgroundTokenPrewarmer();
+  }
+
+  private loadDisabledProfiles(): void {
+    try {
+      const raw = this.sqlite.getSetting(AccountRotator.SETTING_DISABLED_PROFILES, '[]');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const name of parsed) {
+          if (typeof name === 'string' && name.trim()) {
+            this.disabledProfiles.add(name);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed setting
+    }
+  }
+
+  private saveDisabledProfiles(): void {
+    try {
+      this.sqlite.setSetting(
+        AccountRotator.SETTING_DISABLED_PROFILES,
+        JSON.stringify([...this.disabledProfiles])
+      );
+    } catch {
+      // ignore sqlite write issues
+    }
   }
 
   /**
@@ -168,20 +197,36 @@ export class AccountRotator {
     this.lastServedAt = Date.now();
   }
 
+  public isProfileDisabled(profileName: string): boolean {
+    return this.disabledProfiles.has(profileName);
+  }
+
+  public resetTurnState(): void {
+    this.currentTurnAccount = null;
+    this.currentTurnRequests = 0;
+    this.currentTurnTokens = 0;
+  }
+
   public toggleProfileDisabled(profileName: string, state?: boolean): boolean {
     const isCurrentlyDisabled = this.disabledProfiles.has(profileName);
     const shouldDisable = state !== undefined ? state : !isCurrentlyDisabled;
     if (shouldDisable) {
       this.disabledProfiles.add(profileName);
+      if (this.currentTurnAccount === profileName) {
+        this.resetTurnState();
+      }
     } else {
       this.disabledProfiles.delete(profileName);
     }
+    this.saveDisabledProfiles();
     return shouldDisable;
   }
 
   public removeAccount(profileName: string): void {
     this.stats.delete(profileName);
-    this.disabledProfiles.delete(profileName);
+    if (this.disabledProfiles.delete(profileName)) {
+      this.saveDisabledProfiles();
+    }
     this.inFlightCounts.delete(profileName);
     this.recentRequestTimestamps.delete(profileName);
     this.consecutive429s.delete(profileName);
@@ -202,7 +247,8 @@ export class AccountRotator {
 
   public getPortStatuses(): SwitchPortInfo[] {
     const profiles = this.manager.listProfiles();
-    const activeName = this.manager.getActiveProfileName();
+    const activeName =
+      typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
     const now = Date.now();
     const usage = usageTracker.getStats();
 
@@ -590,6 +636,17 @@ export class AccountRotator {
       });
     };
 
+    // Chế độ Cố Định (fixed): nếu cổng mặc định nằm trong danh sách ứng viên thì đánh giá trực tiếp cổng đó
+    // (bao gồm cả web_session, không bị che khuất bởi nhóm directProfiles).
+    const activeName =
+      typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+    if (config.strategy === 'fixed' && activeName) {
+      const pinnedProfile = profiles.find((p) => p.name === activeName);
+      if (pinnedProfile) {
+        return filterValid([pinnedProfile]);
+      }
+    }
+
     // Ưu tiên số 1: Chỉ xoay vòng trong nhóm tài khoản Direct API (OAuth / Token / API Key) tốc độ cao
     const directProfiles = profiles.filter((p) => p.type === 'oauth' || p.type === 'token' || p.type === 'api_key');
     const availableDirect = filterValid(directProfiles);
@@ -610,6 +667,51 @@ export class AccountRotator {
     return [];
   }
 
+  private buildPinnedUnavailableError(
+    activeName: string,
+    activeProfile: { name: string; type: string; isExpired?: boolean; isBlockedAntigravity?: boolean; bannedUntil?: number },
+    now: number
+  ): Error {
+    if (this.disabledProfiles.has(activeName)) {
+      const err: any = new Error(
+        `Chế độ Cố Định: Cổng mặc định [${activeName}] đang bị rút cáp/tắt. Vui lòng bật lại cổng này hoặc chọn cổng mặc định khác (không tự chuyển sang cổng khác).`
+      );
+      err.status = 503;
+      return err;
+    }
+    if (this.isAccountBanned(activeProfile, now)) {
+      const err: any = new Error(
+        `Chế độ Cố Định: Cổng mặc định [${activeName}] đang bị khóa/ban. Vui lòng khôi phục hoặc đổi cổng mặc định (không tự chuyển sang cổng khác).`
+      );
+      err.status = 403;
+      return err;
+    }
+    if (activeProfile.type === 'web_session' && activeProfile.isExpired) {
+      const err: any = new Error(
+        `Chế độ Cố Định: Phiên Web của cổng mặc định [${activeName}] đã hết hạn. Vui lòng đăng nhập lại hoặc đổi cổng mặc định.`
+      );
+      err.status = 401;
+      return err;
+    }
+    const s = this.stats.get(activeName);
+    const sUntil = s?.cooldownUntil || 0;
+    const qUntil = quotaTracker.getQuota(activeName)?.resetTimeMs || 0;
+    const maxUntil = Math.max(sUntil, qUntil);
+    if ((maxUntil > now) || quotaTracker.getHealthScore(activeName) <= 0) {
+      const remainSec = Math.max(1, Math.ceil((maxUntil - now) / 1000));
+      const err: any = new Error(
+        `Chế độ Cố Định: Cổng mặc định [${activeName}] đang trong Cooldown chống 429/hết quota (thử lại sau ~${remainSec}s, không tự chuyển sang cổng khác).`
+      );
+      err.status = 429;
+      return err;
+    }
+    const err: any = new Error(
+      `Chế độ Cố Định: Cổng mặc định [${activeName}] hiện không khả dụng (không tự chuyển sang cổng khác).`
+    );
+    err.status = 503;
+    return err;
+  }
+
   public async getNextAccount(
     excludedAccounts: string[] = [],
     options?: { allowedTypes?: ProfileType[] }
@@ -626,9 +728,19 @@ export class AccountRotator {
     }
 
     const now = Date.now();
+    const config = this.getRotationConfig();
+    const activeName =
+      typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+    const pinnedProfile = activeName ? allProfiles.find((p) => p.name === activeName) : undefined;
+    const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
+
     const availableNames = (await this.getAvailableAccounts(options)).filter(
       (name) => !excludedAccounts.includes(name)
     );
+
+    if (isFixedPinned && (!availableNames.includes(activeName!) || excludedAccounts.includes(activeName!))) {
+      throw this.buildPinnedUnavailableError(activeName!, pinnedProfile!, now);
+    }
 
     if (availableNames.length === 0) {
       const bannedCount = allProfiles.filter((p) => this.isAccountBanned(p, now)).length;
@@ -671,12 +783,13 @@ export class AccountRotator {
       throw new Error('Tất cả tài khoản hợp lệ trong pool đều đã được thử và gặp lỗi.');
     }
 
-    const config = this.getRotationConfig();
     let targetName: string;
 
     // Kiểm tra xem có cấu hình turn nhiều lượt liên tiếp không (requestsPerTurn > 1)
+    // Khi đang ở chế độ Cố Định (fixed), luôn bỏ qua turn cũ để bám chặt cổng mặc định.
     const isMultiTurn = config.requestsPerTurn > 1;
-    const canContinueCurrentTurn = 
+    const canContinueCurrentTurn =
+      config.strategy !== 'fixed' &&
       isMultiTurn &&
       this.currentTurnAccount &&
       availableNames.includes(this.currentTurnAccount) &&
@@ -712,10 +825,9 @@ export class AccountRotator {
         });
         targetName = sortedByTraffic[0];
       } else if (config.strategy === 'fixed') {
-        const activeName = this.manager.getActiveProfileName();
-        targetName = activeName && availableNames.includes(activeName) ? activeName : availableNames[0];
+        targetName = pinnedProfile ? activeName! : availableNames[0];
       } else if (config.strategy === 'fallback') {
-        targetName = availableNames[0];
+        targetName = activeName && availableNames.includes(activeName) ? activeName : availableNames[0];
       } else {
         // Round-robin thông minh có Quota Health Check: Sắp xếp các tài khoản theo Health Score giảm dần
         const sortedByHealth = [...availableNames].sort((a, b) => {
@@ -748,14 +860,24 @@ export class AccountRotator {
     fn: (creds: AccountCredentials) => Promise<T>,
     options?: { allowedTypes?: ProfileType[] }
   ): Promise<{ result: T; accountUsed: string }> {
+    const config = this.getRotationConfig();
+    const activeName =
+      typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+    const allMatchingProfiles = this.manager
+      .listProfiles()
+      .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+    const pinnedProfile = activeName ? allMatchingProfiles.find((p) => p.name === activeName) : undefined;
+    const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
+
     const validAvailable = await this.getAvailableAccounts(options);
+    if (isFixedPinned && !validAvailable.includes(activeName!)) {
+      throw this.buildPinnedUnavailableError(activeName!, pinnedProfile!, Date.now());
+    }
     if (validAvailable.length === 0) {
       if (options?.allowedTypes && options.allowedTypes.length > 0) {
         throw new Error('Strict Safe Mode đang bật: Không có tài khoản loại hợp lệ (api_key) nào khả dụng. Đã chặn tuyệt đối rò rỉ sang Google CloudCode OAuth/Token.');
       }
-      const allProfiles = this.manager
-        .listProfiles()
-        .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+      const allProfiles = allMatchingProfiles;
       const now = Date.now();
       const coolingDown = allProfiles.filter((p) => {
         if (this.disabledProfiles.has(p.name) || this.isAccountBanned(p, now)) return false;
@@ -796,7 +918,7 @@ export class AccountRotator {
       }
       throw new Error('Không có tài khoản nào khả dụng trong pool.');
     }
-    const maxAttempts = Math.max(1, validAvailable.length);
+    const maxAttempts = isFixedPinned ? 1 : Math.max(1, validAvailable.length);
     const triedAccounts: string[] = [];
     let lastError: any = null;
     let notFoundCount = 0;
