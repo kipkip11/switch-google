@@ -60,6 +60,7 @@ const smartRouter_1 = require("../services/smartRouter");
 const tunnelManager_1 = require("../services/tunnelManager");
 const agyCliProvider_1 = require("../services/agyCliProvider");
 const agyAcpPool_1 = require("../services/agyAcpPool");
+const antigravityErrorClassifier_1 = require("../services/antigravityErrorClassifier");
 const hubSecurity_1 = require("../services/hubSecurity");
 const costCalculator_1 = require("../services/costCalculator");
 const hubRoutes_1 = require("./hubRoutes");
@@ -1100,7 +1101,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         res.json(rotator.getRotationConfig());
     });
     app.post('/api/rotation/config', (req, res) => {
-        const { requestsPerTurn, tokensPerTurn, strategy, safeGuardEnabled, maxRpmPerAccount, minPacingSeconds, maxConcurrentPerAccount } = req.body;
+        const { requestsPerTurn, tokensPerTurn, strategy, safeGuardEnabled, maxRpmPerAccount, minPacingSeconds, maxConcurrentPerAccount, fixedFallbackPolicy } = req.body;
         rotator.setRotationConfig({
             requestsPerTurn,
             tokensPerTurn,
@@ -1108,7 +1109,8 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             safeGuardEnabled,
             maxRpmPerAccount,
             minPacingSeconds,
-            maxConcurrentPerAccount
+            maxConcurrentPerAccount,
+            fixedFallbackPolicy
         });
         res.json({ success: true, config: rotator.getRotationConfig() });
     });
@@ -2311,21 +2313,37 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
             }
             const tokenData = await manager.getTokenForProfile(profile);
             const health = await manager.checkAntigravityHealth(tokenData.access_token);
-            const isBlocked = !health.ok && health.status === 403;
-            manager.setBlockedAntigravity(profile, isBlocked);
+            const classification = (0, antigravityErrorClassifier_1.classifyAntigravityError)(health.status, health.message);
+            const isBlocked = !health.ok && classification.isPolicyBlock;
             if (isBlocked) {
-                rotator.markBanned(profile);
+                // Policy block: khóa vĩnh viễn cho tới khi kháng nghị / probe OK / chuyển transport
+                rotator.markPolicyBlocked(profile, classification.reason);
             }
             else if (health.ok) {
                 rotator.unbanAccount(profile);
+            }
+            else {
+                // Lỗi không phải policy (quota / auth / eligibility / mạng): chỉ cooldown, không gắn cờ khóa vĩnh viễn
+                manager.setBlockedAntigravity(profile, false);
+                if (classification.type === 'auth') {
+                    rotator.markCooldown(profile, 30);
+                }
+                else if (classification.type === 'quota') {
+                    rotator.markCooldown(profile, 60);
+                }
+                else if (!classification.retryable) {
+                    rotator.markCooldown(profile, 60);
+                }
             }
             res.json({
                 profile,
                 type: raw.type,
                 isBlockedAntigravity: isBlocked,
+                blockType: isBlocked ? 'policy' : undefined,
+                classification: classification.type,
                 status: health.status,
                 message: isBlocked
-                    ? 'Tài khoản bị Google chặn Antigravity / CloudCode (TOS hoặc Bản quyền)'
+                    ? 'Tài khoản bị Google chặn Antigravity / CloudCode theo chính sách (TOS hoặc Bản quyền) — cần kháng nghị hoặc chuyển Web Mode'
                     : (health.ok ? 'Tài khoản hoạt động tốt với Antigravity' : (health.message || 'Lỗi không xác định'))
             });
         }
@@ -2362,6 +2380,78 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
         catch (err) {
             res.status(500).json({ error: err.message });
         }
+    });
+    // Khôi phục lại transport OAuth/Token gốc cho tài khoản đang ở Web Mode (sau khi kháng nghị / được mở khóa)
+    app.post('/api/profiles/:profile/restore-oauth', (req, res) => {
+        try {
+            const profile = req.params.profile;
+            const restored = manager.restoreOauthFromWebSession(profile);
+            rotator.unbanAccount(profile);
+            res.json({
+                success: true,
+                profile: restored,
+                message: `Đã khôi phục transport ${String(restored.type || '').toUpperCase()} gốc cho [${profile}] thành công!`
+            });
+        }
+        catch (err) {
+            const status = /không tồn tại/i.test(String(err?.message || '')) ? 404 : 400;
+            res.status(status).json({ error: err.message });
+        }
+    });
+    // Gắn / gỡ transport dự phòng cho một port (tự động fallback khi port chính bị policy block)
+    app.post('/api/profiles/:profile/fallback', (req, res) => {
+        try {
+            const profile = req.params.profile;
+            const fallbackProfile = req.body?.fallbackProfile;
+            const updated = manager.setFallbackProfile(profile, fallbackProfile ?? null);
+            const health = rotator.getPortHealth(profile);
+            res.json({
+                success: true,
+                profile: updated,
+                health,
+                message: updated?.fallbackProfile
+                    ? `Đã gắn transport dự phòng [${updated.fallbackProfile}] cho cổng [${profile}].`
+                    : `Đã gỡ transport dự phòng của cổng [${profile}].`
+            });
+        }
+        catch (err) {
+            const status = /không tồn tại/i.test(String(err?.message || '')) ? 404 : 400;
+            res.status(status).json({ error: err.message });
+        }
+    });
+    // Đánh dấu đã gửi kháng nghị (appeal) cho port đang policy block
+    app.post('/api/profiles/:profile/appeal', (req, res) => {
+        try {
+            const profile = req.params.profile;
+            const updated = manager.markAppealed(profile);
+            res.json({
+                success: true,
+                profile: updated,
+                message: `Đã ghi nhận kháng nghị cho [${profile}]. Hệ thống sẽ probe lại sau 24h (hoặc bạn có thể bấm "Kiểm tra lại" bất cứ lúc nào).`
+            });
+        }
+        catch (err) {
+            const status = /không tồn tại/i.test(String(err?.message || '')) ? 404 : 400;
+            res.status(status).json({ error: err.message });
+        }
+    });
+    // Kích hoạt phục hồi nền (single-flight) sang Web Mode cho một port
+    app.post('/api/profiles/:profile/recover', async (req, res) => {
+        try {
+            const result = await rotator.recoverProfile(req.params.profile);
+            res.json({ success: true, ...result });
+        }
+        catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+    // Xem trạng thái sức khỏe + transport thực tế của một port
+    app.get('/api/profiles/:profile/health', (req, res) => {
+        const health = rotator.getPortHealth(req.params.profile);
+        if (!health) {
+            return res.status(404).json({ error: `Profile '${req.params.profile}' không tồn tại` });
+        }
+        res.json(health);
     });
     // Nạp trực tiếp Cookie cho profile đã có sẵn (Instant Web Mode Activation)
     app.post('/api/profiles/:profile/set-cookies', async (req, res) => {

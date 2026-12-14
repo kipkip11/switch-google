@@ -50,7 +50,7 @@
     const prevStrategy = window.SG.activeStrategy || 'least-traffic';
     pendingStrategySaveUntil = Date.now() + 8000;
     applyStrategyVisual(strat);
-    await window.saveRotationConfig(strat, prevStrategy);
+    return await window.saveRotationConfig(strat, prevStrategy);
   };
 
   window.saveRotationConfig = async function (overrideStrategy, rollbackStrategy) {
@@ -67,6 +67,8 @@
       Math.max(0, parseInt(document.getElementById('config-min-pacing')?.value, 10) || 0);
     const maxConcurrentPerAccount =
       parseInt(document.getElementById('config-max-concurrent')?.value, 10) || 1;
+    const fixedFallbackPolicy =
+      document.getElementById('config-fixed-fallback-policy')?.value === 'resilient' ? 'resilient' : 'strict';
 
     try {
       const res = await fetch('/api/rotation/config', {
@@ -79,7 +81,8 @@
           safeGuardEnabled,
           maxRpmPerAccount,
           minPacingSeconds,
-          maxConcurrentPerAccount
+          maxConcurrentPerAccount,
+          fixedFallbackPolicy
         })
       });
       if (res.ok) {
@@ -87,6 +90,7 @@
         const label = LCM_MODE_LABELS[strategy] || strategy.toUpperCase();
         window.SG.toast(`Đã lưu chiến lược ${label} & Bảo vệ lưu lượng`);
         window.fetchSwitchStatus();
+        return true;
       } else {
         pendingStrategySaveUntil = 0;
         if (rollbackStrategy) applyStrategyVisual(rollbackStrategy);
@@ -103,11 +107,13 @@
         } else {
           window.SG.toast(errMsg || `Không thể lưu cấu hình luân phiên (HTTP ${res.status})`, 'error');
         }
+        return false;
       }
     } catch (err) {
       pendingStrategySaveUntil = 0;
       if (rollbackStrategy) applyStrategyVisual(rollbackStrategy);
       window.SG.toast(`Lỗi lưu cấu hình: ${err.message}`, 'error');
+      return false;
     }
   };
 
@@ -135,12 +141,14 @@
         const rpmEl = document.getElementById('config-max-rpm');
         const paceEl = document.getElementById('config-min-pacing');
         const concEl = document.getElementById('config-max-concurrent');
+        const fixedPolicyEl = document.getElementById('config-fixed-fallback-policy');
         if (reqEl) reqEl.value = data.rotationConfig.requestsPerTurn;
         if (tokEl) tokEl.value = data.rotationConfig.tokensPerTurn;
         if (sgEl && data.rotationConfig.safeGuardEnabled !== undefined) sgEl.checked = Boolean(data.rotationConfig.safeGuardEnabled);
         if (rpmEl && data.rotationConfig.maxRpmPerAccount !== undefined) rpmEl.value = data.rotationConfig.maxRpmPerAccount;
         if (paceEl && data.rotationConfig.minPacingSeconds !== undefined) paceEl.value = data.rotationConfig.minPacingSeconds;
         if (concEl && data.rotationConfig.maxConcurrentPerAccount !== undefined) concEl.value = data.rotationConfig.maxConcurrentPerAccount;
+        if (fixedPolicyEl && data.rotationConfig.fixedFallbackPolicy !== undefined) fixedPolicyEl.value = data.rotationConfig.fixedFallbackPolicy;
         window.SG.rotationConfigLoaded = true;
       }
 
@@ -262,6 +270,11 @@
         p.isServingNow,
         p.isDisabled,
         p.isBlockedAntigravity,
+        p.blockType || '',
+        p.originalType || '',
+        p.isUsingFallback ? 1 : 0,
+        p.effectiveProfile || '',
+        p.fallbackProfile || '',
         p.linkStatus,
         p.totalTokens,
         p.totalRequests,
@@ -292,7 +305,8 @@
     container.innerHTML = ports
       .map((p) => {
         const isLive = Boolean(p.isServingNow);
-        const isBlocked = p.isBlockedAntigravity && p.type === 'oauth';
+        const isFallbackActive = Boolean(p.isUsingFallback);
+        const isBlocked = p.isBlockedAntigravity && (p.type === 'oauth' || p.type === 'token') && !isFallbackActive;
         const isSelected = window.SG.inspectedProfile === p.profile;
         const portCode = String(p.portNumber).padStart(2, '0');
         const shortName = esc((p.email || p.profile).split('@')[0]);
@@ -313,6 +327,9 @@
         if (p.isDisabled) {
           etherClass = 'state-down';
           leftLedClass = '';
+        } else if (isFallbackActive) {
+          etherClass = 'ether-warn';
+          leftLedClass = 'led-warn';
         } else if (isBlocked || p.linkStatus === 'banned') {
           etherClass = 'ether-err';
           leftLedClass = 'led-err';
@@ -445,13 +462,28 @@
     if (subEl) subEl.textContent = p.email || p.profile;
 
     const isExt = p.type === 'ext_provider' || p.profile.startsWith('ext:');
+    const isGoogleBlockable = p.type === 'oauth' || p.type === 'token';
+    const isBlockedAntigravity = Boolean(p.isBlockedAntigravity && isGoogleBlockable);
     let statusBadge = `<span class="badge badge-success">Sẵn sàng (UP)</span>`;
     if (isExt) statusBadge = `<span class="badge" style="background: rgba(2, 132, 199, 0.2); color: #38bdf8; border: 1px solid rgba(2, 132, 199, 0.4);">Dịch Vụ AI Mở Rộng (UP)</span>`;
     if (p.isDisabled) statusBadge = `<span class="badge badge-neutral">Đã rút cáp (OFF)</span>`;
-    else if (p.isBlockedAntigravity && p.type === 'oauth') statusBadge = `<span class="badge badge-danger">Bị chặn Antigravity</span>`;
+    else if (p.isUsingFallback) statusBadge = `<span class="badge badge-warning">Đang chạy qua dự phòng: ${esc(p.effectiveProfile || p.fallbackProfile || '')}</span>`;
+    else if (isBlockedAntigravity) statusBadge = `<span class="badge badge-danger">Bị chặn Antigravity${p.blockType === 'policy' ? ' (Policy)' : ''}</span>`;
     else if (p.linkStatus === 'banned') statusBadge = `<span class="badge badge-danger">Banned (TOS)</span>`;
     else if (p.linkStatus === 'cooldown') statusBadge = `<span class="badge badge-warning">Cooldown (${p.cooldownRemainingSeconds}s)</span>`;
     else if (p.isServingNow) statusBadge = `<span class="badge badge-live">Đang phục vụ Live</span>`;
+
+    const fallbackCandidates = (window.SG.cachedPorts || []).filter(
+      (c) => c.profile !== p.profile && ['api_key', 'web_session', 'oauth', 'token'].includes(c.type)
+    );
+    const fallbackOptionsHtml = [
+      `<option value="">— Không dùng transport dự phòng —</option>`,
+      ...fallbackCandidates.map((c) => {
+        const label = `${esc((c.email || c.profile).split('@')[0])} (${esc(c.type)}${c.isBlockedAntigravity ? ' · đang chặn' : ''})`;
+        const selected = p.fallbackProfile === c.profile ? 'selected' : '';
+        return `<option value="${esc(c.profile)}" ${selected}>${label}</option>`;
+      })
+    ].join('');
 
     const pingDisplay = health
       ? health.ok
@@ -464,6 +496,9 @@
       .slice(0, 6);
 
     const isFixedPinnedThisPort = Boolean(p.isActiveDefault && window.SG.activeStrategy === 'fixed');
+    const blockedAtText = p.blockedAt ? new Date(p.blockedAt).toLocaleString() : '';
+    const nextProbeText = p.nextProbeAt ? new Date(p.nextProbeAt).toLocaleString() : '';
+    const appealText = p.appealSubmittedAt ? new Date(p.appealSubmittedAt).toLocaleString() : '';
 
     bodyEl.innerHTML = `
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
@@ -495,6 +530,33 @@
         </div>
       </div>
 
+      ${
+        !isExt
+          ? `
+      <div class="inspector-section-title">🩺 Sức khỏe &amp; Transport dự phòng</div>
+      <div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--surface-alt, rgba(15, 23, 42, 0.04)); border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25)); font-size: 0.76rem;">
+        ${
+          isBlockedAntigravity
+            ? `
+              <div>⛔ <b>Policy block</b>${p.blockType === 'policy' ? ' (không tự hết hạn theo thời gian)' : ''}</div>
+              ${p.blockReason ? `<div>Lý do: ${esc(p.blockReason)}</div>` : ''}
+              ${blockedAtText ? `<div>Bị chặn lúc: ${esc(blockedAtText)}</div>` : ''}
+              ${nextProbeText ? `<div>Probe nền kế tiếp: ${esc(nextProbeText)}</div>` : ''}
+              ${appealText ? `<div>Đã gửi kháng nghị: ${esc(appealText)}</div>` : '<div>Chưa gửi kháng nghị</div>'}
+            `
+            : `<div>Trạng thái: ${p.isUsingFallback ? 'Đang chạy qua transport dự phòng' : 'Bình thường'}</div>`
+        }
+        ${p.isUsingFallback ? `<div>🔀 Đang định tuyến qua: <b>${esc(p.effectiveProfile || '')}</b></div>` : ''}
+        ${p.fallbackProfile ? `<div>Transport dự phòng: <b>${esc(p.fallbackProfile)}</b>${p.fallbackReason ? ` — ${esc(p.fallbackReason)}` : ''}</div>` : ''}
+        <label class="field-label" for="inspector-fallback-select" style="font-size: 0.72rem; margin-top: 4px;">Transport dự phòng khi cổng bị chặn</label>
+        <select id="inspector-fallback-select" class="input-control" style="font-size: 0.78rem; padding: 6px 8px;" onchange="setPortFallback(decodeURIComponent('${safeProfile}'), this.value)">
+          ${fallbackOptionsHtml}
+        </select>
+      </div>
+      `
+          : ''
+      }
+
       <div class="inspector-section-title">Điều khiển cổng</div>
       <div class="inspector-actions">
         ${
@@ -510,8 +572,20 @@
             : ''
         }
         ${
-          p.isBlockedAntigravity && p.type === 'oauth'
+          p.isBlockedAntigravity && (p.type === 'oauth' || p.type === 'token')
             ? `<button class="btn btn-primary" onclick="upgradeToWebMode(decodeURIComponent('${safeProfile}'))">Chuyển sang Gemini Web Mode</button>`
+            : ''
+        }
+        ${
+          isBlockedAntigravity
+            ? `<button class="btn" onclick="recheckAntigravity(decodeURIComponent('${safeProfile}'))">🔄 Kiểm tra lại</button>
+               ${!p.appealSubmittedAt ? `<button class="btn" onclick="markPortAppealed(decodeURIComponent('${safeProfile}'))">📨 Đã gửi kháng nghị</button>` : ''}
+               ${!p.isUpgradingWeb && !p.isDisabled ? `<button class="btn" onclick="recoverPort(decodeURIComponent('${safeProfile}'))">⚡ Phục hồi Web Mode (nền)</button>` : ''}`
+            : ''
+        }
+        ${
+          p.type === 'web_session' && p.originalType
+            ? `<button class="btn" onclick="restoreOauthMode(decodeURIComponent('${safeProfile}'))">↩️ Khôi phục ${String(p.originalType).toUpperCase()} gốc</button>`
             : ''
         }
         <button type="button" class="btn btn-primary" onclick="pinFixedPort(decodeURIComponent('${safeProfile}'))">📌 Ghim Cố Định Cổng Này</button>
@@ -967,6 +1041,85 @@
     }
   };
 
+  window.setPortFallback = async function (profile, fallbackProfile) {
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/fallback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fallbackProfile: fallbackProfile || null })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.SG.toast(data.message || `Đã cập nhật transport dự phòng cho [${profile}]`);
+        await window.fetchSwitchStatus();
+        if (window.SG.inspectedProfile === profile) renderPortInspector(true);
+      } else {
+        window.SG.toast(data.error || `Không thể cập nhật transport dự phòng (HTTP ${res.status})`, 'error');
+        await window.fetchSwitchStatus();
+        if (window.SG.inspectedProfile === profile) renderPortInspector(true);
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi cập nhật transport dự phòng: ${err.message}`, 'error');
+    }
+  };
+
+  window.markPortAppealed = async function (profile) {
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/appeal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.SG.toast(data.message || `Đã ghi nhận kháng nghị cho [${profile}]`);
+        await window.fetchSwitchStatus();
+        if (window.SG.inspectedProfile === profile) renderPortInspector(true);
+      } else {
+        window.SG.toast(data.error || `Không thể ghi nhận kháng nghị (HTTP ${res.status})`, 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi ghi nhận kháng nghị: ${err.message}`, 'error');
+    }
+  };
+
+  window.recoverPort = async function (profile) {
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.SG.toast(data.message || `Đã kích hoạt phục hồi cho [${profile}]`, data.started ? 'info' : 'error');
+        await window.fetchSwitchStatus();
+      } else {
+        window.SG.toast(data.error || `Không thể phục hồi cổng (HTTP ${res.status})`, 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi phục hồi cổng: ${err.message}`, 'error');
+    }
+  };
+
+  window.recheckAntigravity = async function (profile) {
+    window.SG.toast(`Đang kiểm tra lại trạng thái Antigravity của [${profile}]...`);
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/check-antigravity`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.SG.toast(data.message || `Đã kiểm tra lại [${profile}]`, data.isBlockedAntigravity ? 'error' : 'info');
+        await window.fetchSwitchStatus();
+        if (window.SG.inspectedProfile === profile) renderPortInspector(true);
+      } else {
+        window.SG.toast(data.error || `Không thể kiểm tra lại (HTTP ${res.status})`, 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kiểm tra lại: ${err.message}`, 'error');
+    }
+  };
+
   window.switchActiveProfile = async function (profile) {
     try {
       const res = await fetch('/api/switch', {
@@ -1006,7 +1159,11 @@
         }
         return;
       }
-      await window.selectStrategyMode('fixed');
+      const saved = await window.selectStrategyMode('fixed');
+      if (saved === false) {
+        // Không báo thành công giả khi lưu chiến lược fixed thất bại
+        return;
+      }
       window.SG.toast(`📌 Đã ghim Cố Định lưu lượng vào cổng [${profile}]`);
       await window.fetchSwitchStatus();
     } catch (err) {
@@ -1533,6 +1690,26 @@
   };
 
   /* --- Modal: Upgrade Blocked OAuth to Gemini Web Mode --- */
+  window.restoreOauthMode = async function (profile) {
+    if (!confirm(`Khôi phục lại transport OAuth/Token gốc cho cổng [${profile}]? (Chỉ dùng sau khi tài khoản đã được kháng nghị / mở khóa)`)) return;
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profile)}/restore-oauth`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.SG.toast(data.message || `Đã khôi phục transport gốc cho [${profile}]`);
+        window.fetchSwitchStatus();
+        if (window.SG.inspectedProfile === profile) renderPortInspector(true);
+      } else {
+        window.SG.toast(data.error || `Không thể khôi phục transport gốc (HTTP ${res.status})`, 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi khôi phục transport gốc: ${err.message}`, 'error');
+    }
+  };
+
   window.upgradeToWebMode = function (profile) {
     window.SG.currentUpgradeProfile = profile;
     const titleEl = document.getElementById('web-upgrade-account-title');

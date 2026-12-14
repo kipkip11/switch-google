@@ -5,6 +5,34 @@ Tất cả các thay đổi đáng chú ý của dự án **Switch-Google** sẽ
 
 ---
 
+## [1.6.0] - 2026-12-14
+
+### ✨ Tính Năng Mới (Features)
+- **Phân loại lỗi Antigravity tập trung (`antigravityErrorClassifier`)**: gom toàn bộ logic nhận diện lỗi policy (`TOS_VIOLATION`, `VALIDATION_REQUIRED`, service disabled, `ACCOUNT_SUSPENDED`, verify account), eligibility (`PERMISSION_DENIED`, `SUBSCRIPTION_REQUIRED`, not eligible, location), quota (429), auth (401, insufficient scopes, 302 cookie) và network về một nơi duy nhất; `WebAuthAutomator`, `AccountRotator` và API check-antigravity đều dùng chung classifier này.
+- **Block policy không còn tự mở khóa sau 24h**: `blockType: 'policy' | 'time'`; block policy chỉ được gỡ khi `unbanAccount`, khi probe sức khỏe thành công hoặc khi chuyển transport. Block theo thời gian vẫn tự hết hạn như cũ.
+- **PortHealth + transport dự phòng tự động (Stage 2)**:
+  - Mỗi port lưu `blockReason`, `blockedAt`, `appealSubmittedAt`, `nextProbeAt`, `probeCount`, `fallbackProfile`.
+  - Probe nền mỗi 5 phút cho port bị block policy đến hạn, backoff 6h → 24h → 72h → 7 ngày; probe OK tự `unbanAccount`.
+  - `resolvePortTransport()` tự định tuyến request qua profile dự phòng (`api_key` / `web_session` / `oauth` / `token`) mà vẫn giữ nguyên tên port logic; failover trong `executeWithFailover` tự thử lại qua fallback 1 lần/port khi gặp policy block.
+  - UI Port Inspector: panel "🩺 Sức khỏe & Transport dự phòng" (lý do/thời điểm block, hạn probe kế tiếp, thời điểm gửi kháng nghị, dropdown chọn fallback, nút Kiểm tra lại / Đã gửi kháng nghị / Phục hồi Web Mode nền); port đang chạy qua fallback hiển thị badge cảnh báo.
+  - API mới: `POST /api/profiles/:profile/fallback|appeal|recover`, `GET /api/profiles/:profile/health`.
+- **`fixedFallbackPolicy` (`strict` | `resilient`) trong `RotationConfig`**: `strict` (mặc định) khóa cứng port cố định, `resilient` cho phép rơi sang port khả dụng tiếp theo khi port ghim bị block; áp dụng thống nhất cho `AccountRotator`, `agyAcpPool` và UI Switch.
+- **Giữ lại OAuth gốc khi nâng cấp Web Mode**: `originalType`/`originalTokens` được bảo toàn; thêm `POST /api/profiles/:profile/restore-oauth` và nút khôi phục OAuth trên UI; `auto-heal` và CLI `upgrade-web` nay gỡ block đúng cách và bao phủ cả profile type `token`.
+
+### 🐛 Sửa Lỗi (Bug Fixes)
+- **Fallback `agy --print` không chạy được với `agy` ≥ 1.5**:
+  - `--print` nay nhận prompt làm giá trị cờ nên thứ tự `--print --output-format ...` bị hiểu nhầm (`--print took "--output-format" as its prompt`, exit 2). Đã chuyển sang `--print=<prompt>` đặt sau các cờ `--output-format` / `--model` / `--effort`, bỏ ghi prompt vào stdin.
+  - `parseAgyStreamJsonLine` bổ sung parse schema NDJSON mới của `agy` 1.5 (`event: step_update` với `text_delta` khi `state: ACTIVE`; `event: result` dạng object `{status, response, usage}`), vẫn tương thích schema cũ; phát hiện `status` lỗi để báo lỗi thay vì trả text rỗng.
+- **Fixed mode rò rỉ fallback**: chặn cascading fallback khi đang ở fixed strict; lọc port external bị disabled (không phân biệt hoa thường); port ACP bị ghim mà bị ban trả 403 thay vì gọi tiếp.
+- **`pinFixedPort` báo thành công giả** khi lưu cấu hình thất bại; `saveRotationConfig`/`selectStrategyMode` trả về kết quả lưu thực tế.
+
+### ✅ Kiểm Thử
+- `npm run type-check`: sạch; `npm run build`: OK.
+- `npm test`: **25 suites / 216 tests PASS** (thêm mới `tests/antigravityErrorClassifier.test.ts`, `tests/portHealth.test.ts`; mở rộng `tests/rotator.test.ts`, `tests/agyCliProvider.test.ts`, cập nhật `tests/webAuthAutomator.test.ts`).
+- Kiểm chứng live 20/20 model Antigravity ACP hoạt động bình thường (`gemini-4-neon/carbon/hydrogen`, `gemini-pro-orchestrator*`, `claude-opus-5-5-*`, `claude-sonnet-5-5-*`), và `runAgyCliCompletion` chạy thật với `agy` 1.5.30 trả text + usage đúng.
+
+---
+
 ## [1.5.1] - 2026-12-12
 
 ### 🐛 Sửa Lỗi (Bug Fixes)

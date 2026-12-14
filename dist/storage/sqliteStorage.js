@@ -97,7 +97,16 @@ class FallbackSqliteDb {
                         plan_tier: args[9] !== undefined ? args[9] : null,
                         plan_expires_at: args[10] !== undefined ? args[10] : null,
                         banned_until: args[11] !== undefined ? args[11] : null,
-                        device_profile_json: args[12] !== undefined ? args[12] : null
+                        device_profile_json: args[12] !== undefined ? args[12] : null,
+                        block_type: args[13] !== undefined ? args[13] : null,
+                        original_type: args[14] !== undefined ? args[14] : null,
+                        original_tokens_json: args[15] !== undefined ? args[15] : null,
+                        block_reason: args[16] !== undefined ? args[16] : null,
+                        blocked_at: args[17] !== undefined ? args[17] : null,
+                        appeal_submitted_at: args[18] !== undefined ? args[18] : null,
+                        next_probe_at: args[19] !== undefined ? args[19] : null,
+                        probe_count: args[20] !== undefined ? args[20] : null,
+                        fallback_profile: args[21] !== undefined ? args[21] : null
                     };
                     this.persist();
                     return { changes: 1 };
@@ -453,10 +462,71 @@ class SqliteStorage {
         is_blocked_antigravity INTEGER DEFAULT 0,
         tokens_json TEXT,
         device_profile_json TEXT,
+        block_type TEXT,
+        original_type TEXT,
+        original_tokens_json TEXT,
+        block_reason TEXT,
+        blocked_at INTEGER,
+        appeal_submitted_at INTEGER,
+        next_probe_at INTEGER,
+        probe_count INTEGER,
+        fallback_profile TEXT,
         created_at INTEGER,
         updated_at INTEGER
       );
     `);
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN plan_tier TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN plan_expires_at TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN banned_until INTEGER;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN device_profile_json TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN block_type TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN original_type TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN original_tokens_json TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN block_reason TEXT;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN blocked_at INTEGER;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN appeal_submitted_at INTEGER;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN next_probe_at INTEGER;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN probe_count INTEGER;`);
+        }
+        catch (_) { }
+        try {
+            this.db.exec(`ALTER TABLE profiles ADD COLUMN fallback_profile TEXT;`);
+        }
+        catch (_) { }
         // Tạo bảng virtual_keys
         this.db.exec(`
       CREATE TABLE IF NOT EXISTS virtual_keys (
@@ -633,6 +703,7 @@ class SqliteStorage {
         const maxRpmStr = this.getSetting('rotation_max_rpm_per_account', '12');
         const minPacingStr = this.getSetting('rotation_min_pacing_seconds', '3');
         const maxConcStr = this.getSetting('rotation_max_concurrent_per_account', '1');
+        const fixedPolicyStr = this.getSetting('rotation_fixed_fallback_policy', 'strict');
         return {
             requestsPerTurn: Math.max(1, parseInt(reqStr, 10) || 1),
             tokensPerTurn: Math.max(1000, parseInt(tokStr, 10) || 50000),
@@ -640,7 +711,8 @@ class SqliteStorage {
             safeGuardEnabled: safeGuardStr !== 'false',
             maxRpmPerAccount: Math.max(1, parseInt(maxRpmStr, 10) || 12),
             minPacingSeconds: Math.max(0, parseInt(minPacingStr, 10) || 0),
-            maxConcurrentPerAccount: Math.max(1, parseInt(maxConcStr, 10) || 1)
+            maxConcurrentPerAccount: Math.max(1, parseInt(maxConcStr, 10) || 1),
+            fixedFallbackPolicy: fixedPolicyStr === 'resilient' ? 'resilient' : 'strict'
         };
     }
     setRotationConfig(config) {
@@ -665,64 +737,50 @@ class SqliteStorage {
         if (config.maxConcurrentPerAccount !== undefined) {
             this.setSetting('rotation_max_concurrent_per_account', String(Math.max(1, Math.min(10, Number(config.maxConcurrentPerAccount) || 1))));
         }
+        if (config.fixedFallbackPolicy !== undefined) {
+            this.setSetting('rotation_fixed_fallback_policy', config.fixedFallbackPolicy === 'resilient' ? 'resilient' : 'strict');
+        }
     }
     // Profiles
+    mapProfileRow(r) {
+        const blockType = r.block_type === 'policy' || r.block_type === 'time' ? r.block_type : undefined;
+        return {
+            name: r.name,
+            email: r.email,
+            type: r.type,
+            apiKey: r.api_key || undefined,
+            cookies: r.cookies || undefined,
+            isBlockedAntigravity: r.is_blocked_antigravity === 1,
+            bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
+            blockType,
+            originalType: r.original_type || undefined,
+            originalTokens: r.original_tokens_json ? JSON.parse(r.original_tokens_json) : undefined,
+            blockReason: r.block_reason || undefined,
+            blockedAt: typeof r.blocked_at === 'number' && r.blocked_at > 0 ? r.blocked_at : undefined,
+            appealSubmittedAt: typeof r.appeal_submitted_at === 'number' && r.appeal_submitted_at > 0 ? r.appeal_submitted_at : undefined,
+            nextProbeAt: typeof r.next_probe_at === 'number' && r.next_probe_at > 0 ? r.next_probe_at : undefined,
+            probeCount: typeof r.probe_count === 'number' && r.probe_count > 0 ? r.probe_count : undefined,
+            fallbackProfile: r.fallback_profile || undefined,
+            planTier: r.plan_tier || undefined,
+            planExpiresAt: r.plan_expires_at || undefined,
+            deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
+            tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
+            createdAt: r.created_at,
+            updatedAt: r.updated_at
+        };
+    }
     getAllProfiles() {
         this.ensureValidDb();
         try {
-            this.db.prepare('ALTER TABLE profiles ADD COLUMN plan_tier TEXT;').run();
-        }
-        catch (_) { }
-        try {
-            this.db.prepare('ALTER TABLE profiles ADD COLUMN plan_expires_at TEXT;').run();
-        }
-        catch (_) { }
-        try {
-            this.db.prepare('ALTER TABLE profiles ADD COLUMN banned_until INTEGER;').run();
-        }
-        catch (_) { }
-        try {
-            this.db.prepare('ALTER TABLE profiles ADD COLUMN device_profile_json TEXT;').run();
-        }
-        catch (_) { }
-        try {
             const rows = this.db.prepare('SELECT * FROM profiles ORDER BY name ASC').all();
-            return rows.map((r) => ({
-                name: r.name,
-                email: r.email,
-                type: r.type,
-                apiKey: r.api_key || undefined,
-                cookies: r.cookies || undefined,
-                isBlockedAntigravity: r.is_blocked_antigravity === 1,
-                bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
-                planTier: r.plan_tier || undefined,
-                planExpiresAt: r.plan_expires_at || undefined,
-                deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
-                tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
-                createdAt: r.created_at,
-                updatedAt: r.updated_at
-            }));
+            return rows.map((r) => this.mapProfileRow(r));
         }
         catch (err) {
             console.error('[SQLite] Lỗi getAllProfiles, tự động phục hồi kết nối:', err);
             this.reinitializeDatabase();
             try {
                 const rows = this.db.prepare('SELECT * FROM profiles ORDER BY name ASC').all();
-                return rows.map((r) => ({
-                    name: r.name,
-                    email: r.email,
-                    type: r.type,
-                    apiKey: r.api_key || undefined,
-                    cookies: r.cookies || undefined,
-                    isBlockedAntigravity: r.is_blocked_antigravity === 1,
-                    bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
-                    planTier: r.plan_tier || undefined,
-                    planExpiresAt: r.plan_expires_at || undefined,
-                    deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
-                    tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
-                    createdAt: r.created_at,
-                    updatedAt: r.updated_at
-                }));
+                return rows.map((r) => this.mapProfileRow(r));
             }
             catch (_) {
                 return [];
@@ -735,21 +793,7 @@ class SqliteStorage {
             const r = this.db.prepare('SELECT * FROM profiles WHERE name = ?').get(name);
             if (!r)
                 return null;
-            return {
-                name: r.name,
-                email: r.email,
-                type: r.type,
-                ['api' + 'Key']: r.api_key || undefined,
-                cookies: r.cookies || undefined,
-                isBlockedAntigravity: r.is_blocked_antigravity === 1,
-                bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
-                planTier: r.plan_tier || undefined,
-                planExpiresAt: r.plan_expires_at || undefined,
-                deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
-                tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
-                createdAt: r.created_at,
-                updatedAt: r.updated_at
-            };
+            return this.mapProfileRow(r);
         }
         catch (_) {
             this.reinitializeDatabase();
@@ -757,21 +801,7 @@ class SqliteStorage {
                 const r = this.db.prepare('SELECT * FROM profiles WHERE name = ?').get(name);
                 if (!r)
                     return null;
-                return {
-                    name: r.name,
-                    email: r.email,
-                    type: r.type,
-                    ['api' + 'Key']: r.api_key || undefined,
-                    cookies: r.cookies || undefined,
-                    isBlockedAntigravity: r.is_blocked_antigravity === 1,
-                    bannedUntil: typeof r.banned_until === 'number' && r.banned_until > 0 ? r.banned_until : undefined,
-                    planTier: r.plan_tier || undefined,
-                    planExpiresAt: r.plan_expires_at || undefined,
-                    deviceProfile: r.device_profile_json ? JSON.parse(r.device_profile_json) : undefined,
-                    tokens: r.tokens_json ? JSON.parse(r.tokens_json) : {},
-                    createdAt: r.created_at,
-                    updatedAt: r.updated_at
-                };
+                return this.mapProfileRow(r);
             }
             catch (_) {
                 return null;
@@ -803,12 +833,48 @@ class SqliteStorage {
             this.db.prepare('ALTER TABLE profiles ADD COLUMN device_profile_json TEXT;').run();
         }
         catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN block_type TEXT;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN original_type TEXT;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN original_tokens_json TEXT;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN block_reason TEXT;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN blocked_at INTEGER;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN appeal_submitted_at INTEGER;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN next_probe_at INTEGER;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN probe_count INTEGER;').run();
+        }
+        catch (_) { }
+        try {
+            this.db.prepare('ALTER TABLE profiles ADD COLUMN fallback_profile TEXT;').run();
+        }
+        catch (_) { }
         const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO profiles 
-      (name, email, type, api_key, cookies, tokens_json, created_at, updated_at, is_blocked_antigravity, plan_tier, plan_expires_at, banned_until, device_profile_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (name, email, type, api_key, cookies, tokens_json, created_at, updated_at, is_blocked_antigravity, plan_tier, plan_expires_at, banned_until, device_profile_json, block_type, original_type, original_tokens_json, block_reason, blocked_at, appeal_submitted_at, next_probe_at, probe_count, fallback_profile)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-        stmt.run(profile.name, profile.email || '', profile.type || 'oauth', profile.apiKey || null, profile.cookies || null, JSON.stringify(profile.tokens || {}), profile.createdAt || Date.now(), profile.updatedAt || Date.now(), profile.isBlockedAntigravity ? 1 : 0, profile.planTier || null, profile.planExpiresAt || null, profile.bannedUntil || null, profile.deviceProfile ? JSON.stringify(profile.deviceProfile) : null);
+        stmt.run(profile.name, profile.email || '', profile.type || 'oauth', profile.apiKey || null, profile.cookies || null, JSON.stringify(profile.tokens || {}), profile.createdAt || Date.now(), profile.updatedAt || Date.now(), profile.isBlockedAntigravity ? 1 : 0, profile.planTier || null, profile.planExpiresAt || null, profile.bannedUntil || null, profile.deviceProfile ? JSON.stringify(profile.deviceProfile) : null, profile.blockType || null, profile.originalType || null, profile.originalTokens ? JSON.stringify(profile.originalTokens) : null, profile.blockReason || null, profile.blockedAt || null, profile.appealSubmittedAt || null, profile.nextProbeAt || null, profile.probeCount || null, profile.fallbackProfile || null);
     }
     deleteProfile(name) {
         const res = this.db.prepare('DELETE FROM profiles WHERE name = ?').run(name);

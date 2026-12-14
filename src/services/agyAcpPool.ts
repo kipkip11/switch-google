@@ -60,6 +60,7 @@ export interface AgyPoolAccountDescriptor {
 
 export interface AgyPoolRotationOptions {
   strategy?: 'round-robin' | 'least-traffic' | 'fallback' | 'fixed';
+  fixedFallbackPolicy?: 'strict' | 'resilient';
   activeAccountKey?: string | null;
   preferredAccountKey?: string | null;
   requestsPerTurn?: number;
@@ -500,11 +501,18 @@ export class AgyAcpPool {
     if (accounts.length === 0) return [];
     const strategy = rotation?.strategy || 'round-robin';
 
-    // 1. Chế độ Cố Định (fixed): nếu activeAccountKey thuộc danh sách ACP này, chỉ giữ duy nhất tài khoản đó (không tự nhảy sang tài khoản khác)
+    // 1. Chế độ Cố Định (fixed): nếu activeAccountKey thuộc danh sách ACP này, chỉ giữ duy nhất tài khoản đó (không tự nhảy sang tài khoản khác).
+    //    Ngoại lệ: fixedFallbackPolicy='resilient' -> ưu tiên tài khoản ghim nếu còn khả dụng, nếu không thì failover sang tài khoản khác.
     if (strategy === 'fixed' && rotation?.activeAccountKey) {
       const pinned = accounts.find((a) => a.key === rotation.activeAccountKey);
       if (pinned) {
-        return [pinned];
+        if (rotation.fixedFallbackPolicy !== 'resilient') {
+          return [pinned];
+        }
+        if (this.getCooldownRemainingSeconds(pinned.key, modelId) <= 0) {
+          return [pinned, ...accounts.filter((a) => a.key !== pinned.key)];
+        }
+        // Pinned đang cooldown -> rơi xuống logic xếp hạng bình thường (các tài khoản khác khả dụng đứng trước)
       }
     }
 
@@ -621,6 +629,7 @@ export class AgyAcpPool {
     const ordered = this.orderCandidateAccounts(options.accounts, options.modelId, options.rotation);
     if (
       options.rotation?.strategy === 'fixed' &&
+      options.rotation?.fixedFallbackPolicy !== 'resilient' &&
       options.rotation?.activeAccountKey &&
       ordered.length === 1 &&
       ordered[0].key === options.rotation.activeAccountKey

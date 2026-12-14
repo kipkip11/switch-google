@@ -178,7 +178,7 @@ function parseAgyStreamJsonLine(rawLine) {
     const out = {};
     const evtType = String(obj.type || obj.event || '').toLowerCase();
     // Extract usage metadata from common locations
-    const rawUsage = obj.usage || obj.usageMetadata || obj.message?.usage || obj.result?.usage;
+    const rawUsage = obj.usage || obj.usageMetadata || obj.message?.usage || obj.result?.usage || obj.step_update?.usage;
     if (rawUsage && typeof rawUsage === 'object') {
         const promptTokens = Number(rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.promptTokenCount ?? 0) || 0;
         const completionTokens = Number(rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.candidatesTokenCount ?? 0) +
@@ -195,6 +195,22 @@ function parseAgyStreamJsonLine(rawLine) {
             'Antigravity CLI trả về lỗi không xác định.';
         out.errorMessage = String(errMsg);
         return out;
+    }
+    // agy >= 1.5 stream-json: {"event":"step_update","step_update":{step_type:"agent_response",state:"ACTIVE",text_delta:"..."}}
+    if (evtType === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+        const su = obj.step_update;
+        const stepType = String(su.step_type || '').toLowerCase();
+        const state = String(su.state || '').toUpperCase();
+        if ((stepType === 'agent_response' || stepType === 'agent_thought') && (state === 'ACTIVE' || state === '')) {
+            const delta = typeof su.text_delta === 'string' ? su.text_delta : undefined;
+            if (delta) {
+                if (stepType === 'agent_response')
+                    out.textDelta = delta;
+                else
+                    out.reasoningDelta = delta;
+            }
+        }
+        return Object.keys(out).length > 0 ? out : null;
     }
     // Anthropic/ACP content_block_delta style
     if (evtType === 'content_block_delta' && obj.delta && typeof obj.delta === 'object') {
@@ -269,6 +285,21 @@ function parseAgyStreamJsonLine(rawLine) {
     // Final result event
     if (evtType === 'result' || evtType === 'done' || evtType === 'final' || evtType === 'turn_complete') {
         out.isResult = true;
+        // agy >= 1.5: {"event":"result","result":{"status":"SUCCESS","response":"...","usage":{...}}}
+        if (obj.result && typeof obj.result === 'object') {
+            const payload = obj.result;
+            const status = String(payload.status || '').toUpperCase();
+            if (status && status !== 'SUCCESS') {
+                const errMsg = (typeof payload.error === 'string' ? payload.error : payload.error?.message) ||
+                    (typeof payload.response === 'string' && payload.response) ||
+                    `Antigravity CLI kết thúc với trạng thái ${status}`;
+                out.errorMessage = String(errMsg);
+                return out;
+            }
+            if (typeof payload.response === 'string')
+                out.finalText = payload.response;
+            return out;
+        }
         const resText = typeof obj.result === 'string'
             ? obj.result
             : typeof obj.text === 'string'
@@ -382,13 +413,16 @@ async function runAgyCliCompletion(options) {
         err.status = 503;
         throw err;
     }
-    const args = ['--print', '--output-format', 'stream-json', '--disable-slash-commands'];
+    // agy >= 1.5: `--print` nhận prompt làm giá trị của cờ (--print=<prompt>).
+    // Đặt --print sau các cờ khác để tránh nuốt nhầm cờ kế tiếp làm prompt.
+    const args = ['--output-format', 'stream-json', '--disable-slash-commands'];
     if (options.model) {
         args.push('--model', options.model);
     }
     if (options.effort) {
         args.push('--effort', options.effort);
     }
+    args.push(`--print=${options.prompt}`);
     const spawner = options.spawnFn || child_process_1.spawn;
     const timeoutMs = options.timeoutMs ?? 180_000;
     return new Promise((resolve, reject) => {
@@ -579,7 +613,6 @@ async function runAgyCliCompletion(options) {
             finishSuccess();
         });
         try {
-            child.stdin?.write(options.prompt);
             child.stdin?.end();
         }
         catch (_) { }

@@ -41,6 +41,7 @@ const commander_1 = require("commander");
 const dotenv_1 = __importDefault(require("dotenv"));
 const path_1 = __importDefault(require("path"));
 const manager_1 = require("./profiles/manager");
+const rotator_1 = require("./profiles/rotator");
 const api_1 = require("./server/api");
 const daemon_1 = require("./services/daemon");
 // Load .env from project directory or current working directory
@@ -161,7 +162,10 @@ program
         const { autoCaptureGeminiWebSession } = await Promise.resolve().then(() => __importStar(require('./services/webAuthAutomator')));
         const captured = await autoCaptureGeminiWebSession(180000, raw.email);
         const prof = manager.upgradeOauthToWebSession(profileName, captured.cookies, captured.email);
-        console.log(`\n✓ Đã nâng cấp tài khoản [${prof.name}] sang Gemini Web Mode thành công!`);
+        // Gỡ khóa / ban và xóa cooldown để cổng Web Mode sẵn sàng phục vụ ngay
+        const rotator = new rotator_1.AccountRotator(manager);
+        rotator.unbanAccount(profileName);
+        console.log(`\n✓ Đã nâng cấp tài khoản [${prof.name}] sang Gemini Web Mode thành công (transport gốc ${prof.originalType || 'oauth'} được bảo toàn để khôi phục sau)!`);
         process.exit(0);
     }
     catch (err) {
@@ -176,17 +180,19 @@ program
     .action(async () => {
     try {
         const profiles = manager.listProfiles();
-        const blocked = profiles.filter((p) => p.isBlockedAntigravity && p.type === 'oauth');
+        const blocked = profiles.filter((p) => p.isBlockedAntigravity && (p.type === 'oauth' || p.type === 'token'));
         if (blocked.length === 0) {
             console.log('\n✓ Tất cả tài khoản đều khỏe mạnh hoặc đã ở Web Mode! Không có tài khoản bị chặn.');
             process.exit(0);
         }
         console.log(`\n🔍 Tìm thấy ${blocked.length} tài khoản bị chặn Antigravity.`);
         const { autoCaptureGeminiWebSession } = await Promise.resolve().then(() => __importStar(require('./services/webAuthAutomator')));
+        const rotator = new rotator_1.AccountRotator(manager);
         for (const p of blocked) {
             console.log(`\n🚀 Đang tự động chuyển đổi [${p.name}] (${p.email}) sang Gemini Web Mode...`);
             const captured = await autoCaptureGeminiWebSession(180000, p.email);
             manager.upgradeOauthToWebSession(p.name, captured.cookies, captured.email);
+            rotator.unbanAccount(p.name);
             console.log(`✓ Đã phục hồi [${p.name}] sang Web Mode thành công!`);
         }
         console.log('\n🎉 Toàn bộ tài khoản đã được phục hồi hoàn tất!');
@@ -223,8 +229,10 @@ program
         for (const p of profiles) {
             const marker = p.isActive ? '  *   ' : '      ';
             let status = p.isExpired ? 'Hết hạn (Sẽ tự refresh)' : 'Hoạt động';
-            if (p.isBlockedAntigravity && p.type === 'oauth') {
-                status = '⚠️ Bị chặn Antigravity (Cần Web Mode)';
+            if (p.isBlockedAntigravity && (p.type === 'oauth' || p.type === 'token')) {
+                status = p.blockType === 'policy'
+                    ? '⛔ Bị chặn Antigravity (policy block — cần Web Mode/Kháng nghị)'
+                    : '⚠️ Bị chặn Antigravity (Cần Web Mode)';
             }
             console.log(marker +
                 p.name.padEnd(18) +

@@ -8,9 +8,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/tokens.css?v=1.5.7">
-  <link rel="stylesheet" href="/css/layout.css?v=1.5.7">
-  <link rel="stylesheet" href="/css/components.css?v=1.5.7">
+  <link rel="stylesheet" href="/css/tokens.css?v=1.6.0">
+  <link rel="stylesheet" href="/css/layout.css?v=1.6.0">
+  <link rel="stylesheet" href="/css/components.css?v=1.6.0">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -316,6 +316,14 @@
                 <label class="compact-param" title="Số luồng xử lý đồng thời tối đa trên 1 tài khoản (1 = chống bắn song song)">
                   <span>Luồng/TK</span>
                   <input type="number" id="config-max-concurrent" min="1" max="10" value="1" onchange="saveRotationConfig()" />
+                </label>
+
+                <label class="compact-param" title="Chế độ Cố Định (fixed): Khóa cứng = báo lỗi khi cổng ghim không khả dụng; Tự chuyển = fallback sang cổng khác khả dụng">
+                  <span>Fixed lỗi</span>
+                  <select id="config-fixed-fallback-policy" onchange="saveRotationConfig()" style="font-size: 0.72rem; padding: 2px 4px;">
+                    <option value="strict" selected>Khóa cứng</option>
+                    <option value="resilient">Tự chuyển</option>
+                  </select>
                 </label>
 
                 <button class="btn btn-sm btn-ghost" id="btn-reset-bans" onclick="resetAllBannedPorts()" title="Khôi phục tất cả cổng bị cấm hoặc cooldown">
@@ -2322,11 +2330,11 @@ coding-agent --model gemini-3-flash</pre>
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
   <!-- Modular Frontend Scripts -->
-  <script src="/js/app.js?v=1.5.7"></script>
-  <script src="/js/analytics-view.js?v=1.5.7"></script>
-  <script src="/js/management-view.js?v=1.5.7"></script>
-  <script src="/js/providers-view.js?v=1.5.7"></script>
-  <script src="/js/subscriptions-view.js?v=1.5.7"></script>
-  <script src="/js/switch-view.js?v=1.5.7"></script>
+  <script src="/js/app.js?v=1.6.0"></script>
+  <script src="/js/analytics-view.js?v=1.6.0"></script>
+  <script src="/js/management-view.js?v=1.6.0"></script>
+  <script src="/js/providers-view.js?v=1.6.0"></script>
+  <script src="/js/subscriptions-view.js?v=1.6.0"></script>
+  <script src="/js/switch-view.js?v=1.6.0"></script>
 </body>
 </html>

@@ -1447,7 +1447,8 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const rotCfgForDs = rotator.getRotationConfig();
                     const pinnedDs = activeProfileName ? allDsAccounts.find((a) => a.name === activeProfileName) : undefined;
                     let dsAccounts = allDsAccounts.filter((a) => !rotator.isProfileDisabled(a.name));
-                    if (rotCfgForDs.strategy === 'fixed' && pinnedDs) {
+                    const dsStrictFixed = rotCfgForDs.strategy === 'fixed' && rotCfgForDs.fixedFallbackPolicy !== 'resilient';
+                    if (dsStrictFixed && pinnedDs) {
                         if (rotator.isProfileDisabled(pinnedDs.name)) {
                             return res.status(503).json({
                                 error: {
@@ -1750,10 +1751,19 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const pinnedAcpDescriptor = activeProfileName
                         ? allAcpDescriptors.find((d) => d.key === activeProfileName)
                         : undefined;
-                    if (rotCfgAgy.strategy === 'fixed' && pinnedAcpDescriptor && rotator.isProfileDisabled(pinnedAcpDescriptor.key)) {
-                        const err = Object.assign(new Error(`Chế độ Cố Định: Cổng Antigravity ACP [${pinnedAcpDescriptor.key}] đang bị rút cáp/tắt (không tự chuyển sang cổng khác).`), { status: 503 });
-                        lastError = err;
-                        continue;
+                    const agyStrictFixed = rotCfgAgy.strategy === 'fixed' && rotCfgAgy.fixedFallbackPolicy !== 'resilient';
+                    if (agyStrictFixed && pinnedAcpDescriptor) {
+                        if (rotator.isProfileDisabled(pinnedAcpDescriptor.key)) {
+                            const err = Object.assign(new Error(`Chế độ Cố Định: Cổng Antigravity ACP [${pinnedAcpDescriptor.key}] đang bị rút cáp/tắt (không tự chuyển sang cổng khác).`), { status: 503 });
+                            lastError = err;
+                            continue;
+                        }
+                        const pinnedAcpSummary = manager.listProfiles().find((p) => p.name === pinnedAcpDescriptor.key);
+                        if (pinnedAcpSummary && rotator.isAccountBanned(pinnedAcpSummary)) {
+                            const err = Object.assign(new Error(`Chế độ Cố Định: Cổng Antigravity ACP [${pinnedAcpDescriptor.key}] đang bị khóa/ban (không tự chuyển sang cổng khác).`), { status: 403 });
+                            lastError = err;
+                            continue;
+                        }
                     }
                     const acpAccounts = rotator.getAvailableAgyAcpAccounts();
                     const poolAccounts = acpAccounts.length > 0
@@ -1785,6 +1795,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const usageStatsPreview = tracker_1.usageTracker.getStats();
                     const previewRot = {
                         strategy: rotCfgAgy.strategy,
+                        fixedFallbackPolicy: rotCfgAgy.fixedFallbackPolicy,
                         activeAccountKey: activeProfileName,
                         preferredAccountKey: sessionPreferredAccount,
                         requestsPerTurn: rotCfgAgy.requestsPerTurn,
@@ -1818,6 +1829,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                     signal: abortController.signal,
                                     rotation: {
                                         strategy: rotCfg.strategy,
+                                        fixedFallbackPolicy: rotCfg.fixedFallbackPolicy,
                                         activeAccountKey: activeProfileName,
                                         preferredAccountKey: sessionPreferredAccount,
                                         requestsPerTurn: rotCfg.requestsPerTurn,
@@ -2138,16 +2150,16 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                 }
                 // 1. Tìm TOÀN BỘ các External Provider ports chứa targetModel (hỗ trợ "providerId::model" & nhiều port cùng chứa 1 model)
                 const rotCfgExt = rotator.getRotationConfig();
+                const extStrictFixed = rotCfgExt.strategy === 'fixed' && rotCfgExt.fixedFallbackPolicy !== 'resilient';
                 const pinnedExtId = activeProfileName && activeProfileName.startsWith('ext:') ? activeProfileName.slice(4) : null;
                 const allActiveExt = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
                 const disabledExtIds = allActiveExt
                     .filter((p) => rotator.isProfileDisabled(`ext:${p.id}`))
                     .map((p) => p.id);
-                if (rotCfgExt.strategy === 'fixed' &&
-                    pinnedExtId &&
-                    disabledExtIds.includes(pinnedExtId)) {
+                const isPinnedExtDisabled = Boolean(pinnedExtId && disabledExtIds.some((id) => id.toLowerCase() === pinnedExtId.toLowerCase()));
+                if (extStrictFixed && pinnedExtId && isPinnedExtDisabled) {
                     const parsedExt = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
-                    const pinnedProvObj = allActiveExt.find((p) => p.id === pinnedExtId);
+                    const pinnedProvObj = allActiveExt.find((p) => p.id.toLowerCase() === pinnedExtId.toLowerCase());
                     const matchesPinned = (parsedExt.providerId && parsedExt.providerId.toLowerCase() === pinnedExtId.toLowerCase()) ||
                         Boolean(pinnedProvObj?.models?.some((m) => m.toLowerCase() === parsedExt.modelName.toLowerCase()));
                     if (!combo || matchesPinned) {
@@ -2160,8 +2172,8 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     preferredProviderId: rotCfgExt.strategy === 'fixed' || rotCfgExt.strategy === 'fallback' ? pinnedExtId : null,
                     excludeProviderIds: disabledExtIds
                 });
-                if (extCandidates.length === 0 && !combo && !strictOfficialOnly && pinnedExtId && !disabledExtIds.includes(pinnedExtId)) {
-                    const fallbackActiveProv = allActiveExt.find((p) => p.id === pinnedExtId);
+                if (extCandidates.length === 0 && !combo && !strictOfficialOnly && pinnedExtId && !isPinnedExtDisabled) {
+                    const fallbackActiveProv = allActiveExt.find((p) => p.id.toLowerCase() === pinnedExtId.toLowerCase());
                     if (fallbackActiveProv) {
                         const { modelName } = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
                         const chosenModel = fallbackActiveProv.models.includes(modelName)
@@ -2187,7 +2199,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     });
                     const coolingExtKeys = Array.from(candidateByPortKey.keys()).filter((pk) => !readyExtKeys.includes(pk));
                     let orderedExtKeys;
-                    if (rotCfgExt.strategy === 'fixed' && pinnedExtId && candidateByPortKey.has(`ext:${pinnedExtId}`)) {
+                    if (extStrictFixed && pinnedExtId && candidateByPortKey.has(`ext:${pinnedExtId}`)) {
                         const pinnedKey = `ext:${pinnedExtId}`;
                         const pinnedCand = candidateByPortKey.get(pinnedKey);
                         const pinnedCooling = coolingExtKeys.includes(pinnedKey);
@@ -2763,8 +2775,13 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             }
             // Multi-Provider Cascading Fallback & Execution:
             // - Khi request đi qua Model Combo: TUYỆT ĐỐI chỉ chạy đúng danh sách model & port đã thêm vào Combo, KHÔNG tự ý nhảy sang External Provider ngoài Combo.
-            // - Khi gọi trực tiếp (không có Combo) và không bật Strict Safe Mode: cho phép fallback sang các External Providers đang bật khác.
-            const fallbackProviders = (combo || strictOfficialOnly) ? [] : externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
+            // - Khi chế độ Cố Định đang ở strict: KHÔNG cascading sang provider ngoài (giữ đúng cổng ghim).
+            // - Khi gọi trực tiếp (không có Combo) và không bật Strict Safe Mode: cho phép fallback sang các External Providers đang bật khác (bỏ qua cổng đã rút cáp).
+            const finalRotCfg = rotator.getRotationConfig();
+            const strictFixedFinal = finalRotCfg.strategy === 'fixed' && finalRotCfg.fixedFallbackPolicy !== 'resilient';
+            const fallbackProviders = (combo || strictOfficialOnly || strictFixedFinal)
+                ? []
+                : externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite).filter((p) => !rotator.isProfileDisabled(`ext:${p.id}`));
             if (fallbackProviders.length > 0) {
                 for (const fallbackProvider of fallbackProviders) {
                     const providerKey = `ext:${fallbackProvider.id}`;

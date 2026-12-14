@@ -14,6 +14,9 @@ export interface TokenData {
 
 export type ProfileType = 'oauth' | 'api_key' | 'token' | 'web_session' | 'deepseek_web_session' | 'agy_acp';
 
+/** Loại khóa Antigravity: 'policy' = khóa do vi phạm chính sách (không tự hết hạn), 'time' = tạm khóa có thời hạn. */
+export type ProfileBlockType = 'policy' | 'time';
+
 export interface GoogleProfile {
   name: string;
   email: string;
@@ -24,6 +27,24 @@ export interface GoogleProfile {
   isBlockedAntigravity?: boolean;
   /** Mốc thời gian (epoch ms) hết hạn tạm khóa/ban; undefined = ban vô thời hạn cho tới khi gỡ thủ công */
   bannedUntil?: number;
+  /** Phân loại khóa Antigravity: policy (không bao giờ tự mở) hoặc time (tự mở khi hết bannedUntil). */
+  blockType?: ProfileBlockType;
+  /** Lý do gốc (rút gọn) khi bị policy block để hiển thị UI / chẩn đoán. */
+  blockReason?: string;
+  /** Thời điểm bị policy block (epoch ms). */
+  blockedAt?: number;
+  /** Thời điểm người dùng gửi kháng nghị (appeal) lên Google. */
+  appealSubmittedAt?: number;
+  /** Mốc thời gian probe nền tiếp theo cho tài khoản đang policy block (backoff 6h → 24h → 72h → 7d). */
+  nextProbeAt?: number;
+  /** Số lần probe policy thất bại liên tiếp (dùng để tính backoff). */
+  probeCount?: number;
+  /** Tên profile dự phòng (api_key / web_session / oauth / token) dùng thay thế khi port chính bị policy block. */
+  fallbackProfile?: string;
+  /** Transport gốc trước khi chuyển sang Web Mode (để có thể khôi phục lại OAuth/Token sau khi kháng nghị). */
+  originalType?: ProfileType;
+  /** Token OAuth/Token gốc được bảo toàn khi chuyển sang Web Mode. */
+  originalTokens?: TokenData;
   planTier?: string;
   planExpiresAt?: string;
   /** Cấu hình thông số thiết bị phần cứng, proxy riêng hoặc thư mục cô lập Antigravity ACP */

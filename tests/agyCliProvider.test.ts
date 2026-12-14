@@ -141,6 +141,50 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
     });
   });
 
+  test('parseAgyStreamJsonLine parses agy >= 1.5 stream-json event schema', () => {
+    expect(
+      parseAgyStreamJsonLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'OK' }
+        })
+      )
+    ).toEqual({ textDelta: 'OK' });
+
+    // DONE chỉ chứa usage (text_delta cuối không phải delta nội dung)
+    const doneEvt = parseAgyStreamJsonLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 }
+        }
+      })
+    );
+    expect(doneEvt?.textDelta).toBeUndefined();
+    expect(doneEvt?.usage).toEqual({ promptTokens: 10, completionTokens: 5, totalTokens: 15 });
+
+    expect(
+      parseAgyStreamJsonLine(
+        JSON.stringify({
+          event: 'result',
+          result: { status: 'SUCCESS', response: 'OK\n', usage: { input_tokens: 12, output_tokens: 8, total_tokens: 20 } }
+        })
+      )
+    ).toEqual({
+      isResult: true,
+      finalText: 'OK\n',
+      usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 }
+    });
+
+    expect(
+      parseAgyStreamJsonLine(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: { message: 'quota hit' } } }))
+    ).toMatchObject({ isResult: true, errorMessage: 'quota hit' });
+  });
+
   test('checkAgyCliStatus distinguishes missing binary, unauthenticated, and signed-in CLI', async () => {
     const missing = await checkAgyCliStatus({ binaryPath: null });
     expect(missing.installed).toBe(false);
@@ -166,6 +210,47 @@ describe('Antigravity CLI Provider (agy) & Hybrid Routing', () => {
     expect(ready.authenticated).toBe(true);
     expect(ready.models).toEqual(['gemini-4-neon', 'claude-sonnet-5-5']);
     expect(ready.qualifiedModels).toEqual(['agy::gemini-4-neon', 'agy::claude-sonnet-5-5']);
+  });
+
+  test('runAgyCliCompletion passes prompt as --print=<prompt> after flags and parses agy 1.5 events', async () => {
+    let capturedArgs: string[] = [];
+    let stdinWritten = '';
+    const result = await runAgyCliCompletion({
+      prompt: 'Reply with exactly the word: OK',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      binaryPath: '/mock/agy',
+      spawnFn: ((_bin: string, args: string[]) => {
+        capturedArgs = args;
+        const child = createMockChildProcess();
+        child.stdin.on('data', (c: Buffer) => (stdinWritten += c.toString()));
+        setImmediate(() => {
+          child.stdout.write(
+            `${JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'OK' } })}\n`
+          );
+          child.stdout.write(
+            `${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'OK\n', usage: { input_tokens: 9, output_tokens: 3, total_tokens: 12 } } })}\n`
+          );
+          child.stdout.end();
+          child.emit('close', 0);
+        });
+        return child;
+      }) as any
+    });
+
+    expect(capturedArgs).toEqual([
+      '--output-format',
+      'stream-json',
+      '--disable-slash-commands',
+      '--model',
+      'gemini-4-neon',
+      '--effort',
+      'high',
+      '--print=Reply with exactly the word: OK'
+    ]);
+    expect(stdinWritten).toBe('');
+    expect(result.text).toBe('OK\n');
+    expect(result.usage).toEqual({ promptTokens: 9, completionTokens: 3, totalTokens: 12 });
   });
 
   test('runAgyCliCompletion streams NDJSON deltas without duplicating final result and handles auth errors', async () => {

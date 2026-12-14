@@ -2,8 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { execFileSync, execSync } from 'child_process';
-import { ProfileStorage, GoogleProfile, ProfileType, TokenData, VirtualApiKey, ModelCombo } from '../auth/storage';
+import { ProfileStorage, GoogleProfile, ProfileType, ProfileBlockType, TokenData, VirtualApiKey, ModelCombo } from '../auth/storage';
 import { GoogleOAuthHandler } from '../auth/oauth';
+import { classifyAntigravityError } from '../services/antigravityErrorClassifier';
+import { computeNextProbeAt, FALLBACK_TRANSPORT_TYPES } from '../services/portHealth';
 import { findWorkingFreeProxy, generateRandomDeviceFingerprint } from '../services/freeProxyPool';
 import {
   agyAcpPool,
@@ -65,6 +67,14 @@ export interface ProfileSummary {
   expiresAt: string;
   isBlockedAntigravity?: boolean;
   bannedUntil?: number;
+  blockType?: ProfileBlockType;
+  blockReason?: string;
+  blockedAt?: number;
+  appealSubmittedAt?: number;
+  nextProbeAt?: number;
+  probeCount?: number;
+  fallbackProfile?: string;
+  originalType?: ProfileType;
   planTier?: string;
   planExpiresAt?: string;
   deviceProfile?: GoogleProfile['deviceProfile'];
@@ -197,6 +207,14 @@ export class ProfileManager {
         expiresAt,
         isBlockedAntigravity: prof.isBlockedAntigravity || false,
         bannedUntil: prof.bannedUntil,
+        blockType: prof.blockType,
+        blockReason: prof.blockReason,
+        blockedAt: prof.blockedAt,
+        appealSubmittedAt: prof.appealSubmittedAt,
+        nextProbeAt: prof.nextProbeAt,
+        probeCount: prof.probeCount,
+        fallbackProfile: prof.fallbackProfile,
+        originalType: prof.originalType,
         planTier: prof.planTier,
         planExpiresAt: prof.planExpiresAt,
         deviceProfile: prof.deviceProfile,
@@ -233,16 +251,120 @@ export class ProfileManager {
     return data.profiles[name] || null;
   }
 
-  public setBlockedAntigravity(profileName: string, blocked: boolean, bannedUntil?: number): void {
+  public setBlockedAntigravity(
+    profileName: string,
+    blocked: boolean,
+    bannedUntil?: number,
+    blockType?: ProfileBlockType,
+    meta?: { reason?: string; nextProbeAt?: number; probeCount?: number; blockedAt?: number }
+  ): void {
     const data = this.storage.load();
     const prof = data.profiles[profileName];
     if (prof) {
-      prof.isBlockedAntigravity = blocked;
-      prof.bannedUntil = blocked ? bannedUntil : undefined;
-      prof.updatedAt = Date.now();
+      const now = Date.now();
+      if (blocked) {
+        const resolvedType: ProfileBlockType = blockType || (bannedUntil ? 'time' : 'policy');
+        prof.isBlockedAntigravity = true;
+        prof.blockType = resolvedType;
+        // Policy block không bao giờ tự hết hạn theo thời gian
+        prof.bannedUntil = resolvedType === 'policy' ? undefined : bannedUntil;
+        prof.blockedAt = meta?.blockedAt ?? prof.blockedAt ?? now;
+        if (meta?.reason !== undefined) {
+          prof.blockReason = meta.reason ? String(meta.reason).slice(0, 500) : undefined;
+        }
+        if (resolvedType === 'policy') {
+          const nextProbeCount = meta?.probeCount !== undefined ? meta.probeCount : (prof.probeCount || 0);
+          prof.probeCount = nextProbeCount;
+          prof.nextProbeAt = meta?.nextProbeAt !== undefined ? meta.nextProbeAt : computeNextProbeAt(now, nextProbeCount);
+        } else {
+          prof.nextProbeAt = undefined;
+        }
+      } else {
+        prof.isBlockedAntigravity = false;
+        prof.bannedUntil = undefined;
+        prof.blockType = undefined;
+        prof.blockReason = undefined;
+        prof.blockedAt = undefined;
+        prof.appealSubmittedAt = undefined;
+        prof.nextProbeAt = undefined;
+        prof.probeCount = undefined;
+      }
+      prof.updatedAt = now;
       data.profiles[profileName] = prof;
       this.storage.save(data);
     }
+  }
+
+  /**
+   * Gắn / gỡ transport dự phòng cho một port (profile api_key / web_session / oauth / token khác).
+   * Khi port chính bị policy block, hệ thống sẽ tự động định tuyến request qua fallbackProfile này.
+   */
+  public setFallbackProfile(profileName: string, fallbackProfile: string | null): GoogleProfile | null {
+    const data = this.storage.load();
+    const prof = data.profiles[profileName];
+    if (!prof) {
+      throw new Error(`Profile '${profileName}' không tồn tại.`);
+    }
+    const target = String(fallbackProfile || '').trim();
+    if (!target) {
+      prof.fallbackProfile = undefined;
+      prof.updatedAt = Date.now();
+      data.profiles[profileName] = prof;
+      this.storage.save(data);
+      return prof;
+    }
+    if (target === profileName) {
+      throw new Error('Cổng dự phòng không thể trùng với chính cổng này.');
+    }
+    const fallback = data.profiles[target];
+    if (!fallback) {
+      throw new Error(`Profile dự phòng '${target}' không tồn tại.`);
+    }
+    if (!FALLBACK_TRANSPORT_TYPES.includes((fallback.type || 'oauth') as ProfileType)) {
+      throw new Error(`Profile '${target}' loại '${fallback.type || 'oauth'}' không thể dùng làm transport dự phòng (chỉ hỗ trợ api_key, web_session, oauth, token).`);
+    }
+    if (fallback.type === 'web_session' && !fallback.cookies) {
+      throw new Error(`Profile Web '${target}' chưa có cookie phiên, không thể dùng làm dự phòng.`);
+    }
+    prof.fallbackProfile = target;
+    prof.updatedAt = Date.now();
+    data.profiles[profileName] = prof;
+    this.storage.save(data);
+    return prof;
+  }
+
+  /** Đánh dấu người dùng đã gửi kháng nghị (appeal) lên Google cho port đang policy block. */
+  public markAppealed(profileName: string): GoogleProfile | null {
+    const data = this.storage.load();
+    const prof = data.profiles[profileName];
+    if (!prof) {
+      throw new Error(`Profile '${profileName}' không tồn tại.`);
+    }
+    const now = Date.now();
+    prof.appealSubmittedAt = now;
+    if (prof.blockType === 'policy' || prof.isBlockedAntigravity) {
+      // Hẹn probe lại sau 24h kể từ lúc gửi appeal (không khóa cứng vĩnh viễn việc kiểm tra thủ công)
+      prof.nextProbeAt = now + 24 * 60 * 60 * 1000;
+    }
+    prof.updatedAt = now;
+    data.profiles[profileName] = prof;
+    this.storage.save(data);
+    return prof;
+  }
+
+  /** Ghi nhận một lần probe policy thất bại và tăng backoff probe nền (6h → 24h → 72h → 7d). */
+  public recordPolicyProbeFailure(profileName: string, reason?: string): void {
+    const data = this.storage.load();
+    const prof = data.profiles[profileName];
+    if (!prof || !prof.isBlockedAntigravity) return;
+    const now = Date.now();
+    const nextCount = (prof.probeCount || 0) + 1;
+    prof.probeCount = nextCount;
+    prof.nextProbeAt = computeNextProbeAt(now, nextCount);
+    if (reason) prof.blockReason = String(reason).slice(0, 500);
+    prof.updatedAt = now;
+    data.profiles[profileName] = prof;
+    this.storage.save(data);
   }
 
   public updateDeviceProfile(profileName: string, deviceProfile: GoogleProfile['deviceProfile']): GoogleProfile | null {
@@ -447,15 +569,64 @@ export class ProfileManager {
       throw new Error(`Profile '${profileName}' không tồn tại.`);
     }
     const now = Date.now();
+    // Bảo toàn transport + token gốc để có thể khôi phục lại OAuth/Token sau khi kháng nghị thành công
+    if (prof.type !== 'web_session') {
+      if (!prof.originalType) {
+        prof.originalType = prof.type || 'oauth';
+      }
+      if (!prof.originalTokens && prof.tokens && prof.tokens.access_token && prof.tokens.access_token !== 'web_session_cookie') {
+        prof.originalTokens = { ...prof.tokens };
+      }
+    }
     prof.type = 'web_session';
     prof.cookies = cookies.trim();
     prof.isBlockedAntigravity = false;
+    prof.bannedUntil = undefined;
+    prof.blockType = undefined;
     if (email && email.trim()) {
       prof.email = email.trim();
     }
     prof.updatedAt = now;
     data.profiles[profileName] = prof;
     this.storage.save(data);
+    this.tokenCache.delete(profileName);
+    return prof;
+  }
+
+  /**
+   * Khôi phục lại transport OAuth/Token gốc cho một profile đang ở Web Mode
+   * (dùng sau khi tài khoản được Google kháng nghị / mở khóa trở lại).
+   */
+  public restoreOauthFromWebSession(profileName: string): GoogleProfile {
+    const data = this.storage.load();
+    const prof = data.profiles[profileName];
+    if (!prof) {
+      throw new Error(`Profile '${profileName}' không tồn tại.`);
+    }
+    if (prof.type !== 'web_session') {
+      throw new Error(`Profile '${profileName}' hiện không ở Web Mode (type=${prof.type || 'oauth'}), không cần khôi phục.`);
+    }
+    const restoredTokens = prof.originalTokens || prof.tokens;
+    if (!restoredTokens || !restoredTokens.access_token || restoredTokens.access_token === 'web_session_cookie') {
+      throw new Error(
+        `Profile '${profileName}' không còn token OAuth/Token gốc để khôi phục. Vui lòng đăng nhập lại bằng OAuth hoặc thêm token mới.`
+      );
+    }
+    const restoredType: ProfileType =
+      prof.originalType || (restoredTokens.refresh_token ? 'oauth' : 'token');
+    prof.type = restoredType;
+    prof.tokens = restoredTokens;
+    prof.originalType = undefined;
+    prof.originalTokens = undefined;
+    // Xóa cookies để getTokenForProfile không đi nhầm nhánh web_session
+    prof.cookies = undefined;
+    prof.isBlockedAntigravity = false;
+    prof.bannedUntil = undefined;
+    prof.blockType = undefined;
+    prof.updatedAt = Date.now();
+    data.profiles[profileName] = prof;
+    this.storage.save(data);
+    this.tokenCache.delete(profileName);
     return prof;
   }
 
@@ -466,12 +637,13 @@ export class ProfileManager {
     // Tự động dùng chính email của tài khoản Google nếu không truyền profileName
     const resolvedName = profileName && profileName.trim().length > 0 ? profileName.trim() : email;
 
-    // Kiểm tra ngay tài khoản có bị Google chặn CloudCode/Antigravity không
+    // Kiểm tra ngay tài khoản có bị Google chặn CloudCode/Antigravity không (chỉ policy block mới tính là bị chặn)
     let isBlockedAntigravity = false;
     if (tokens.access_token) {
       const health = await this.checkAntigravityHealth(tokens.access_token);
-      if (!health.ok && health.status === 403) {
-        isBlockedAntigravity = true;
+      if (!health.ok) {
+        const cls = classifyAntigravityError(health.status, health.message);
+        isBlockedAntigravity = cls.isPolicyBlock;
       }
     }
 
@@ -481,7 +653,10 @@ export class ProfileManager {
       try {
         const { autoCaptureGeminiWebSession } = await import('../services/webAuthAutomator');
         const captured = await autoCaptureGeminiWebSession(180000, email);
-        const webProfile = this.addWebSessionProfile(resolvedName, captured.cookies, captured.email);
+        const webProfile = this.addWebSessionProfile(resolvedName, captured.cookies, captured.email, {
+          type: 'oauth',
+          tokens
+        });
         const enrichedWeb = await this.ensureAutoDeviceAndFreeProxy(webProfile.name);
         return enrichedWeb || webProfile;
       } catch (e: any) {
@@ -572,7 +747,12 @@ export class ProfileManager {
     return profile;
   }
 
-  public addWebSessionProfile(name: string, cookies: string, email = ''): GoogleProfile {
+  public addWebSessionProfile(
+    name: string,
+    cookies: string,
+    email = '',
+    original?: { type: ProfileType; tokens: TokenData }
+  ): GoogleProfile {
     const data = this.storage.load();
     const resolvedEmail = email || `${name}@gemini-web.google.com`;
     const existing = data.profiles[name];
@@ -586,6 +766,15 @@ export class ProfileManager {
         token_type: 'Bearer',
         expiry_date: null
       },
+      originalType: original?.type || (existing && existing.type !== 'web_session' ? existing.type : existing?.originalType),
+      originalTokens:
+        original?.tokens ||
+        (existing && existing.type !== 'web_session' && existing.tokens?.access_token && existing.tokens.access_token !== 'web_session_cookie'
+          ? { ...existing.tokens }
+          : existing?.originalTokens),
+      isBlockedAntigravity: false,
+      bannedUntil: undefined,
+      blockType: undefined,
       deviceProfile: existing?.deviceProfile,
       createdAt: existing?.createdAt || Date.now(),
       updatedAt: Date.now()

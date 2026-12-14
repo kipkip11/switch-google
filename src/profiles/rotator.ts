@@ -1,12 +1,23 @@
 import { ProfileManager } from './manager';
-import { GoogleProfile, ProfileType } from '../auth/storage';
+import { GoogleProfile, ProfileType, ProfileBlockType } from '../auth/storage';
 import { SqliteStorage, RotationConfig } from '../storage/sqliteStorage';
 import { usageTracker } from '../usage/tracker';
 import { quotaTracker } from '../services/quotaTracker';
 import { ExternalProviderManager } from '../services/externalProviders';
 import { agyAcpPool, AgyPoolAccountDescriptor } from '../services/agyAcpPool';
+import { classifyAntigravityError } from '../services/antigravityErrorClassifier';
+import {
+  resolvePortTransport as resolvePortTransportFromProfiles,
+  isProfileBlockedPersisted,
+  ResolvedPortTransport
+} from '../services/portHealth';
 
 export type RotationStrategy = 'round-robin' | 'least-traffic' | 'fallback' | 'fixed';
+
+/** Các loại profile Google có thể bị Antigravity policy block và có thể chuyển sang Web Mode để cứu. */
+const WEB_UPGRADABLE_TYPES: ProfileType[] = ['oauth', 'token'];
+/** Các loại profile Google chịu tác động của cờ isBlockedAntigravity. */
+const BLOCKABLE_GOOGLE_TYPES: string[] = ['oauth', 'token', 'agy_acp'];
 
 export interface AccountStats {
   totalRequests: number;
@@ -14,6 +25,7 @@ export interface AccountStats {
   lastUsedAt?: number;
   cooldownUntil?: number;
   isBanned?: boolean;
+  blockType?: ProfileBlockType;
 }
 
 export interface AccountCredentials {
@@ -39,6 +51,17 @@ export interface SwitchPortInfo {
   isServingNow: boolean;
   isDisabled: boolean;
   isBlockedAntigravity?: boolean;
+  blockType?: ProfileBlockType;
+  blockReason?: string;
+  blockedAt?: number;
+  appealSubmittedAt?: number;
+  nextProbeAt?: number;
+  probeCount?: number;
+  fallbackProfile?: string;
+  isUsingFallback?: boolean;
+  effectiveProfile?: string;
+  fallbackReason?: string;
+  originalType?: ProfileType;
   isUpgradingWeb?: boolean;
   planTier?: string;
   planExpiresAt?: string;
@@ -63,6 +86,8 @@ export class AccountRotator {
   private stats: Map<string, AccountStats> = new Map();
   private disabledProfiles: Set<string> = new Set();
   private upgradingProfiles: Set<string> = new Set();
+  private probingProfiles: Set<string> = new Set();
+  private lastFallbackLogAt: Map<string, number> = new Map();
   private currentlyServingAccount: string | null = null;
   private lastServedAt: number = 0;
 
@@ -83,6 +108,7 @@ export class AccountRotator {
     this.sqlite = manager.getStorage().getSqlite();
     this.loadDisabledProfiles();
     this.startBackgroundTokenPrewarmer();
+    this.startBackgroundPolicyProber();
   }
 
   private loadDisabledProfiles(): void {
@@ -138,6 +164,148 @@ export class AccountRotator {
     }, 60 * 1000).unref();
   }
 
+  /**
+   * Background Policy Prober: quét định kỳ các tài khoản đang policy block có nextProbeAt đã đến hạn
+   * (backoff 6h → 24h → 72h → 7d). Nếu health check nhẹ trả về OK -> tự động mở khóa.
+   */
+  private startBackgroundPolicyProber(): void {
+    setInterval(() => {
+      this.probeBlockedAccounts().catch(() => {});
+    }, 5 * 60 * 1000).unref();
+  }
+
+  public async probeBlockedAccounts(now = Date.now()): Promise<{ probed: string[]; recovered: string[] }> {
+    const profiles = this.manager.listProfiles();
+    const probed: string[] = [];
+    const recovered: string[] = [];
+    for (const p of profiles) {
+      if (!p.isBlockedAntigravity || p.blockType !== 'policy') continue;
+      if (p.type !== 'oauth' && p.type !== 'token') continue;
+      if (this.disabledProfiles.has(p.name) || this.probingProfiles.has(p.name)) continue;
+      if (!p.nextProbeAt || p.nextProbeAt > now) continue;
+
+      this.probingProfiles.add(p.name);
+      probed.push(p.name);
+      try {
+        const tokenData = await this.manager.getTokenForProfile(p.name);
+        const health = await this.manager.checkAntigravityHealth(tokenData.access_token);
+        if (health.ok) {
+          this.unbanAccount(p.name);
+          recovered.push(p.name);
+          console.log(`[PortHealth] ✓ Probe OK: tài khoản [${p.name}] đã được Google mở khóa, tự động đưa trở lại vòng xoay.`);
+        } else {
+          const cls = classifyAntigravityError(health.status, health.message);
+          if (cls.isPolicyBlock) {
+            this.manager.recordPolicyProbeFailure(p.name, cls.reason);
+            console.log(`[PortHealth] Probe vẫn bị policy block cho [${p.name}] — đã tăng backoff kiểm tra lại.`);
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[PortHealth] Probe lỗi cho [${p.name}]: ${err.message}`);
+      } finally {
+        this.probingProfiles.delete(p.name);
+      }
+    }
+    return { probed, recovered };
+  }
+
+  /**
+   * Chọn transport thực tế cho một port logic: port chính nếu khỏe, hoặc fallbackProfile nếu port chính bị khóa/ban.
+   */
+  public resolvePortTransport(profileName: string, now = Date.now()): ResolvedPortTransport {
+    let allProfiles: Record<string, GoogleProfile> = {};
+    try {
+      const storage = this.manager.getStorage();
+      if (storage && typeof (storage as any).load === 'function') {
+        allProfiles = (storage as any).load().profiles || {};
+      }
+    } catch (_) {}
+    const rawPrimary = this.manager.getRawProfile(profileName);
+    if (rawPrimary && !allProfiles[profileName]) {
+      allProfiles[profileName] = rawPrimary;
+    }
+    const primary = allProfiles[profileName] || rawPrimary;
+    if (!primary) {
+      return {
+        logicalProfile: profileName,
+        effectiveProfile: profileName,
+        transport: 'other',
+        viaFallback: false,
+        fallbackReason: 'Không tìm thấy profile'
+      };
+    }
+    const toSummary = (p: GoogleProfile) => ({
+      name: p.name,
+      type: p.type || 'oauth',
+      isBlockedAntigravity: p.isBlockedAntigravity,
+      bannedUntil: p.bannedUntil,
+      blockType: p.blockType
+    });
+    return resolvePortTransportFromProfiles(primary, allProfiles, {
+      now,
+      isPrimaryBlocked: (p) => this.isAccountBanned(toSummary(p), now),
+      isFallbackBlocked: (p) => isProfileBlockedPersisted(p, now) || this.isAccountBanned(toSummary(p), now),
+      isDisabled: (name) => this.disabledProfiles.has(name)
+    });
+  }
+
+  /** Trạng thái sức khỏe đầy đủ của một port cho API/UI. */
+  public getPortHealth(profileName: string) {
+    const raw = this.manager.getRawProfile(profileName);
+    if (!raw) return null;
+    const now = Date.now();
+    const summary = this.manager.listProfiles().find((p) => p.name === profileName);
+    const blocked = summary
+      ? this.isAccountBanned(summary, now)
+      : isProfileBlockedPersisted(raw, now);
+    const resolved = this.resolvePortTransport(profileName, now);
+    return {
+      profile: profileName,
+      email: raw.email,
+      type: raw.type || 'oauth',
+      blocked,
+      blockType: raw.blockType,
+      blockReason: raw.blockReason,
+      blockedAt: raw.blockedAt,
+      appealSubmittedAt: raw.appealSubmittedAt,
+      nextProbeAt: raw.nextProbeAt,
+      probeCount: raw.probeCount,
+      fallbackProfile: raw.fallbackProfile,
+      isUpgradingWeb: this.upgradingProfiles.has(profileName),
+      isProbing: this.probingProfiles.has(profileName),
+      transport: resolved.transport,
+      effectiveProfile: resolved.effectiveProfile,
+      viaFallback: resolved.viaFallback,
+      fallbackReason: resolved.fallbackReason
+    };
+  }
+
+  /** Kích hoạt phục hồi nền (single-flight) cho một port cụ thể; trả về trạng thái hiện tại. */
+  public async recoverProfile(profileName: string): Promise<{ started: boolean; state: string; message: string }> {
+    const raw = this.manager.getRawProfile(profileName);
+    if (!raw) {
+      return { started: false, state: 'not_found', message: `Profile '${profileName}' không tồn tại.` };
+    }
+    if (raw.type === 'web_session') {
+      return { started: false, state: 'already_web', message: 'Cổng đã ở Web Mode, không cần phục hồi.' };
+    }
+    if (raw.type !== 'oauth' && raw.type !== 'token') {
+      return { started: false, state: 'not_supported', message: 'Chỉ hỗ trợ phục hồi Web Mode cho tài khoản OAuth/Token.' };
+    }
+    if (this.upgradingProfiles.has(profileName)) {
+      return { started: false, state: 'upgrading', message: 'Đang có tiến trình phục hồi Web Mode cho cổng này.' };
+    }
+    if (!raw.isBlockedAntigravity) {
+      return { started: false, state: 'healthy', message: 'Cổng đang khỏe mạnh, không cần phục hồi.' };
+    }
+    void this.triggerAutoUpgradeToWeb(profileName);
+    return {
+      started: true,
+      state: 'upgrading',
+      message: `Đã bắt đầu phục hồi [${profileName}] sang Web Mode (chạy nền, không chặn request).`
+    };
+  }
+
   public async triggerAutoUpgradeToWeb(profileName: string): Promise<void> {
     if (this.upgradingProfiles.has(profileName)) {
       return;
@@ -170,7 +338,11 @@ export class AccountRotator {
     const profiles = this.manager.listProfiles();
     const triggered: string[] = [];
     for (const p of profiles) {
-      if (p.isBlockedAntigravity && p.type === 'oauth' && !this.upgradingProfiles.has(p.name)) {
+      if (
+        p.isBlockedAntigravity &&
+        WEB_UPGRADABLE_TYPES.includes(p.type) &&
+        !this.upgradingProfiles.has(p.name)
+      ) {
         triggered.push(p.name);
         this.triggerAutoUpgradeToWeb(p.name);
         break; // Tự động phục hồi từng tài khoản một để không mở nhiều trình duyệt cùng lúc
@@ -265,6 +437,8 @@ export class AccountRotator {
       const s = this.stats.get(p.name);
       const isBanned = this.isAccountBanned(p, now);
       const isDisabled = this.disabledProfiles.has(p.name);
+      const resolvedTransport = this.resolvePortTransport(p.name, now);
+      const isUsingFallback = !isDisabled && resolvedTransport.viaFallback;
       const effectiveBanUntil = Math.max(s?.cooldownUntil || 0, p.bannedUntil || 0);
       const acpCooldownSec = p.type === 'agy_acp' ? agyAcpPool.getCooldownRemainingSeconds(p.name) : 0;
       const isCooldown = (!isBanned && ((s?.cooldownUntil && s.cooldownUntil > now) || acpCooldownSec > 0)) || false;
@@ -277,7 +451,7 @@ export class AccountRotator {
 
       let linkStatus: 'up' | 'cooldown' | 'banned' | 'down' = 'up';
       if (isDisabled) linkStatus = 'down';
-      else if (isBanned) linkStatus = 'banned';
+      else if (isBanned && !isUsingFallback) linkStatus = 'banned';
       else if (isCooldown) linkStatus = 'cooldown';
 
       const accountTokens = usage.tokensByAccount[p.name] || (p.email ? usage.tokensByAccount[p.email] : 0) || 0;
@@ -298,6 +472,17 @@ export class AccountRotator {
         isServingNow: p.name === this.currentlyServingAccount || (now - this.lastServedAt < 3500 && p.name === this.currentlyServingAccount),
         isDisabled,
         isBlockedAntigravity: p.isBlockedAntigravity || false,
+        blockType: p.blockType,
+        blockReason: p.blockReason,
+        blockedAt: p.blockedAt,
+        appealSubmittedAt: p.appealSubmittedAt,
+        nextProbeAt: p.nextProbeAt,
+        probeCount: p.probeCount,
+        fallbackProfile: p.fallbackProfile,
+        isUsingFallback,
+        effectiveProfile: resolvedTransport.viaFallback ? resolvedTransport.effectiveProfile : undefined,
+        fallbackReason: resolvedTransport.fallbackReason,
+        originalType: p.originalType,
         isUpgradingWeb,
         linkStatus,
         cooldownRemainingSeconds,
@@ -447,16 +632,55 @@ export class AccountRotator {
     }
   }
 
-  public markBanned(profileName: string, durationMs: number = 86400 * 1000): void {
+  /**
+   * Khóa tài khoản có thời hạn (mặc định 24h). Hết thời hạn sẽ tự mở lại.
+   * Với policy block (vi phạm ToS/Google khóa dịch vụ) hãy dùng `markPolicyBlocked` —
+   * khóa này KHÔNG tự hết hạn theo thời gian.
+   */
+  public markBanned(
+    profileName: string,
+    durationMs: number = 86400 * 1000,
+    blockType: ProfileBlockType = 'time'
+  ): void {
+    if (blockType === 'policy') {
+      this.markPolicyBlocked(profileName);
+      return;
+    }
     const s = this.getOrCreateStats(profileName);
     const bannedUntil = Date.now() + durationMs;
     s.failedRequests += 1;
     s.isBanned = true;
+    s.blockType = 'time';
     s.cooldownUntil = bannedUntil;
     // Lưu bền vững vào SQLite để không gọi lại kể cả sau khi daemon restart
-    this.manager.setBlockedAntigravity(profileName, true, bannedUntil);
+    this.manager.setBlockedAntigravity(profileName, true, bannedUntil, 'time');
     const hours = Math.round((durationMs / 3600_000) * 10) / 10;
     console.warn(`[Rotator] Tài khoản [${profileName}] bị hạn chế/ban — đã khóa khỏi vòng xoay trong ${hours}h (không gọi lại cho đến khi hết hạn hoặc khôi phục).`);
+    if (this.currentTurnAccount === profileName) {
+      this.currentTurnAccount = null;
+      this.currentTurnRequests = 0;
+      this.currentTurnTokens = 0;
+    }
+  }
+
+  /**
+   * Khóa tài khoản do Google policy block (TOS_VIOLATION / service disabled / verify account...).
+   * Không đặt thời hạn tự mở lại: chỉ mở khi health-probe thành công, người dùng gỡ thủ công,
+   * hoặc chuyển sang transport khác (Web Mode) thành công.
+   */
+  public markPolicyBlocked(profileName: string, reason?: string): void {
+    const s = this.getOrCreateStats(profileName);
+    s.failedRequests += 1;
+    s.isBanned = true;
+    s.blockType = 'policy';
+    s.cooldownUntil = undefined;
+    this.manager.setBlockedAntigravity(profileName, true, undefined, 'policy', {
+      reason: reason ? String(reason).slice(0, 500) : undefined
+    });
+    console.warn(
+      `[Rotator] ⛔ Tài khoản [${profileName}] bị Google khóa theo chính sách (policy block${reason ? `: ${reason.slice(0, 120)}` : ''}). ` +
+      'Không tự mở khóa theo thời gian — cần kháng nghị, kiểm tra lại, hoặc chuyển sang Web Mode / API Key.'
+    );
     if (this.currentTurnAccount === profileName) {
       this.currentTurnAccount = null;
       this.currentTurnRequests = 0;
@@ -469,6 +693,7 @@ export class AccountRotator {
     if (s) {
       s.isBanned = false;
       s.cooldownUntil = 0;
+      s.blockType = undefined;
     }
     quotaTracker.clearThrottled(profileName);
     this.manager.setBlockedAntigravity(profileName, false);
@@ -476,28 +701,40 @@ export class AccountRotator {
 
   /**
    * Kiểm tra tài khoản có đang bị ban / hạn chế dịch vụ hay không.
-   * - Nếu còn thời hạn ban (`cooldownUntil` trong RAM hoặc `bannedUntil` trong SQLite > now) -> khóa tuyệt đối, không gọi lại.
-   * - Khi đã hết thời hạn ban (`now >= effectiveUntil`) -> tự động gỡ ban và mở lại vào vòng xoay.
-   * - Nếu bị gắn cờ `isBlockedAntigravity = true` mà không có `bannedUntil` (ban vĩnh viễn / khóa thủ công) -> giữ khóa cho đến khi gỡ ban hoặc chuyển Web Mode.
+   * - Policy block (`blockType === 'policy'`): khóa vĩnh viễn cho tới khi gỡ thủ công / probe OK / chuyển transport.
+   * - Tạm khóa có thời hạn (`blockType === 'time'` hoặc legacy có `bannedUntil`): khi `now >= effectiveUntil` tự mở lại.
+   * - Nếu bị gắn cờ `isBlockedAntigravity = true` mà không có `bannedUntil` (khóa thủ công) -> giữ khóa.
    */
   public isAccountBanned(
-    profile: { name: string; type: string; isBlockedAntigravity?: boolean; bannedUntil?: number },
+    profile: {
+      name: string;
+      type: string;
+      isBlockedAntigravity?: boolean;
+      bannedUntil?: number;
+      blockType?: ProfileBlockType;
+    },
     now = Date.now()
   ): boolean {
     const s = this.stats.get(profile.name);
-    const persistedBlocked = Boolean(profile.isBlockedAntigravity && (profile.type === 'oauth' || profile.type === 'token'));
+    const persistedBlocked = Boolean(profile.isBlockedAntigravity && BLOCKABLE_GOOGLE_TYPES.includes(profile.type));
     const inMemBanned = Boolean(s?.isBanned);
 
     if (!inMemBanned && !persistedBlocked) {
       return false;
     }
 
+    const isPolicyBlock = s?.blockType === 'policy' || profile.blockType === 'policy';
+    if (isPolicyBlock) {
+      return true;
+    }
+
     const effectiveUntil = Math.max(s?.cooldownUntil || 0, profile.bannedUntil || 0);
     if (effectiveUntil > 0 && now >= effectiveUntil) {
-      // Hết thời hạn ban -> tự động mở lại
+      // Hết thời hạn tạm khóa -> tự động mở lại
       if (s) {
         s.isBanned = false;
         s.cooldownUntil = 0;
+        s.blockType = undefined;
       }
       if (profile.isBlockedAntigravity) {
         this.manager.setBlockedAntigravity(profile.name, false);
@@ -517,6 +754,7 @@ export class AccountRotator {
       if (s) {
         s.isBanned = false;
         s.cooldownUntil = 0;
+        s.blockType = undefined;
         s.failedRequests = 0;
       }
       this.manager.setBlockedAntigravity(p.name, false);
@@ -625,9 +863,15 @@ export class AccountRotator {
     const eligible = portKeys.filter(isEligible);
     if (eligible.length === 0) return [];
 
-    // Chế độ Cố Định (fixed): nếu cổng mặc định nằm trong nhóm port chứa model này -> ghim duy nhất cổng đó
+    // Chế độ Cố Định (fixed): nếu cổng mặc định nằm trong nhóm port chứa model này -> ghim duy nhất cổng đó.
+    // Nếu cổng ghim không khả dụng: strict trả rỗng (không nhảy cổng), resilient cho phép chọn cổng khác khả dụng.
     if (config.strategy === 'fixed' && activeName && portKeys.includes(activeName)) {
-      return eligible.includes(activeName) ? [activeName] : [];
+      if (eligible.includes(activeName)) {
+        return [activeName];
+      }
+      if (config.fixedFallbackPolicy !== 'resilient') {
+        return [];
+      }
     }
 
     // Lưu phiên hội thoại (Sticky Session): ưu tiên giữ đúng cổng đang phục vụ phiên
@@ -696,13 +940,14 @@ export class AccountRotator {
       });
     const now = Date.now();
     const config = this.getRotationConfig();
+    const isStrictFixed = config.strategy === 'fixed' && config.fixedFallbackPolicy !== 'resilient';
 
     const filterValid = (list: typeof profiles) =>
       list
         .filter((p) => {
           if (this.disabledProfiles.has(p.name)) return false;
           if (p.type === 'web_session' && p.isExpired) return false;
-          if (this.isAccountBanned(p, now)) return false;
+          if (this.isAccountBanned(p, now) && !this.resolvePortTransport(p.name, now).viaFallback) return false;
           const s = this.stats.get(p.name);
           if (s?.cooldownUntil && s.cooldownUntil > now) return false;
           // Quota Check: Nếu tài khoản đang bị cạn hạn mức (health score = 0), tạm bỏ qua
@@ -712,7 +957,7 @@ export class AccountRotator {
         .map((p) => p.name);
 
     const applySafeGuardOrder = (names: string[]): string[] => {
-      if (config.safeGuardEnabled === false || config.strategy === 'fixed' || names.length === 0) {
+      if (config.safeGuardEnabled === false || isStrictFixed || names.length === 0) {
         return names;
       }
       // Hard Guard: TUYỆT ĐỐI không đẩy request vào tài khoản đã chạm trần Concurrency hoặc RPM
@@ -745,7 +990,12 @@ export class AccountRotator {
     if (config.strategy === 'fixed' && activeName) {
       const pinnedProfile = profiles.find((p) => p.name === activeName);
       if (pinnedProfile) {
-        return filterValid([pinnedProfile]);
+        const pinnedValid = filterValid([pinnedProfile]);
+        // Cổng ghim khả dụng -> luôn ưu tiên cổng ghim.
+        // Cổng ghim không khả dụng: strict khóa cứng (trả rỗng), resilient rơi xuống pool khả dụng khác.
+        if (pinnedValid.length > 0 || isStrictFixed) {
+          return pinnedValid;
+        }
       }
     }
 
@@ -837,7 +1087,8 @@ export class AccountRotator {
     const activeName =
       typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
     const pinnedProfile = activeName ? allProfiles.find((p) => p.name === activeName) : undefined;
-    const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
+    const isStrictFixed = config.strategy === 'fixed' && config.fixedFallbackPolicy !== 'resilient';
+    const isFixedPinned = isStrictFixed && Boolean(pinnedProfile);
 
     const availableNames = (await this.getAvailableAccounts(options)).filter(
       (name) => !excludedAccounts.includes(name)
@@ -892,18 +1143,18 @@ export class AccountRotator {
 
     // Lưu phiên hội thoại (Sticky Session): ưu tiên giữ đúng cổng của phiên trước khi chưa bị fixed/lỗi
     const preferredAccount =
-      config.strategy !== 'fixed' &&
+      !isStrictFixed &&
       options?.preferredAccount &&
       availableNames.includes(options.preferredAccount)
         ? options.preferredAccount
         : null;
 
     // Kiểm tra xem có cấu hình turn nhiều lượt liên tiếp không (requestsPerTurn > 1)
-    // Khi đang ở chế độ Cố Định (fixed), luôn bỏ qua turn cũ để bám chặt cổng mặc định.
+    // Khi đang ở chế độ Cố Định strict, luôn bỏ qua turn cũ để bám chặt cổng mặc định.
     const isMultiTurn = config.requestsPerTurn > 1;
     const canContinueCurrentTurn =
       !preferredAccount &&
-      config.strategy !== 'fixed' &&
+      !isStrictFixed &&
       isMultiTurn &&
       this.currentTurnAccount &&
       availableNames.includes(this.currentTurnAccount) &&
@@ -941,7 +1192,10 @@ export class AccountRotator {
         });
         targetName = sortedByTraffic[0];
       } else if (config.strategy === 'fixed') {
-        targetName = pinnedProfile ? activeName! : availableNames[0];
+        targetName =
+          pinnedProfile && availableNames.includes(activeName!)
+            ? activeName!
+            : availableNames[0];
       } else if (config.strategy === 'fallback') {
         targetName = activeName && availableNames.includes(activeName) ? activeName : availableNames[0];
       } else {
@@ -957,6 +1211,28 @@ export class AccountRotator {
       this.currentTurnAccount = targetName;
       this.currentTurnRequests = 1;
       this.currentTurnTokens = 0;
+    }
+
+    const resolvedTransport = this.resolvePortTransport(targetName, now);
+    if (resolvedTransport.viaFallback && resolvedTransport.effectiveProfile !== targetName) {
+      const fallbackData = await this.manager.getTokenForProfile(resolvedTransport.effectiveProfile);
+      const lastLog = this.lastFallbackLogAt.get(targetName) || 0;
+      if (now - lastLog > 60000) {
+        this.lastFallbackLogAt.set(targetName, now);
+        console.log(
+          `[PortHealth] Cổng [${targetName}] đang bị khóa/ban — tự động định tuyến qua transport dự phòng [${resolvedTransport.effectiveProfile}] (${resolvedTransport.transport}).`
+        );
+      }
+      return {
+        profile: targetName,
+        email: allProfiles.find((p) => p.name === targetName)?.email || fallbackData.email,
+        type: fallbackData.type,
+        apiKey: fallbackData.apiKey,
+        cookies: (fallbackData as any).cookies,
+        deviceProfile: fallbackData.deviceProfile,
+        access_token: fallbackData.access_token,
+        expiry_date: fallbackData.expiry_date
+      };
     }
 
     const tokenData = await this.manager.getTokenForProfile(targetName);
@@ -986,7 +1262,8 @@ export class AccountRotator {
         return p.type !== 'agy_acp' && p.type !== 'deepseek_web_session';
       });
     const pinnedProfile = activeName ? allMatchingProfiles.find((p) => p.name === activeName) : undefined;
-    const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
+    const isStrictFixed = config.strategy === 'fixed' && config.fixedFallbackPolicy !== 'resilient';
+    const isFixedPinned = isStrictFixed && Boolean(pinnedProfile);
 
     const validAvailable = await this.getAvailableAccounts(options);
     if (isFixedPinned && !validAvailable.includes(activeName!)) {
@@ -1037,8 +1314,9 @@ export class AccountRotator {
       }
       throw new Error('Không có tài khoản nào khả dụng trong pool.');
     }
-    const maxAttempts = isFixedPinned ? 1 : Math.max(1, validAvailable.length);
+    let maxAttempts = isFixedPinned ? 1 : Math.max(1, validAvailable.length);
     const triedAccounts: string[] = [];
+    const fallbackRetryUsed: Set<string> = new Set();
     let lastError: any = null;
     let notFoundCount = 0;
     let thirdPartyQuotaCount = 0;
@@ -1103,33 +1381,35 @@ export class AccountRotator {
           this.markCooldown(creds.profile, 1800);
           continue;
         }
+        const classification = classifyAntigravityError(err.status, errMsg);
         const errMsgLower = errMsg.toLowerCase();
         const isInsufficientScope = errMsgLower.includes('insufficient authentication scopes');
-        const isBannedIssue =
-          errMsg.includes('TOS_VIOLATION') ||
-          errMsg.includes('VALIDATION_REQUIRED') ||
-          errMsg.includes('Terms of Service') ||
-          errMsg.includes('ACCOUNT_SUSPENDED') ||
-          errMsgLower.includes('this service has been disabled in this account') ||
-          errMsgLower.includes('service has been disabled') ||
-          errMsgLower.includes('account has been disabled') ||
-          errMsgLower.includes('verify your account') ||
-          errMsgLower.includes('violation of terms of service');
-        if (isBannedIssue) {
-          this.markBanned(creds.profile);
+        if (classification.isPolicyBlock) {
+          // Policy block (TOS_VIOLATION / service disabled / verify account...):
+          // khóa vĩnh viễn cho tới khi kháng nghị / probe OK / chuyển transport — KHÔNG tự mở sau 24h.
+          this.markPolicyBlocked(creds.profile, classification.reason);
+          // Nếu port có transport dự phòng hợp lệ -> thử lại ngay qua transport dự phòng (tối đa 1 lần/port).
+          const resolvedNow = this.resolvePortTransport(creds.profile, Date.now());
+          if (resolvedNow.viaFallback && resolvedNow.effectiveProfile !== creds.profile) {
+            if (!fallbackRetryUsed.has(creds.profile)) {
+              fallbackRetryUsed.add(creds.profile);
+              triedAccounts.pop();
+              maxAttempts += 1;
+              continue;
+            }
+            // Transport dự phòng cũng bị policy block -> khóa luôn profile dự phòng
+            this.markPolicyBlocked(resolvedNow.effectiveProfile, classification.reason);
+          }
           // KHÔNG tự động bật cửa sổ Chrome chạy ngầm khi request gặp 403 TOS_VIOLATION:
           // Việc auto-spawn Chrome bất ngờ dễ gây kẹt phiên "Đang có tiến trình đăng nhập Web Mode khác đang mở"
           // khi người dùng chủ động bấm "Chuyển Sang Gemini Web Mode (1-Click)" trên Dashboard.
-          console.warn(
-            `[Rotator] ⛔ Tài khoản [${creds.profile}] bị Google khóa/ban hoặc yêu cầu xác minh danh tính. Đã khóa 24h (lưu SQLite) và sẽ không gọi lại cho đến khi hết hạn.`
-          );
         } else if (isInsufficientScope) {
           this.markCooldown(creds.profile, 3600);
           console.warn(
             `[Rotator] ⚠️ Tài khoản [${creds.profile}] thiếu quyền OAuth Scope (403 insufficient authentication scopes). Tạm nghỉ 60 phút — cần đăng nhập lại với đủ scope hoặc chuyển sang API Key.`
           );
-        } else if (err.status === 401 || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('ACCESS_TOKEN_EXPIRED')) {
-          console.warn(`[Failover] Tài khoản [${creds.profile}] gặp lỗi 401/Expired. Kích hoạt làm mới token...`);
+        } else if (classification.type === 'auth') {
+          console.warn(`[Failover] Tài khoản [${creds.profile}] gặp lỗi xác thực (401/Expired). Kích hoạt làm mới token...`);
           try {
             await this.manager.getTokenForProfile(creds.profile, true);
           } catch (refErr: any) {
@@ -1137,6 +1417,7 @@ export class AccountRotator {
           }
           this.markCooldown(creds.profile, 30);
         } else {
+          // quota / eligibility / network: tạm cooldown, không khóa vĩnh viễn
           const isThirdPartyQuota =
             err.status === 429 && errMsg.includes('Third-party quota reached');
           let cooldownTime = 20;

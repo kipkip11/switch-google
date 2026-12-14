@@ -350,10 +350,14 @@ describe('webAuthAutomator', () => {
         })
       ).rejects.toThrow('TOS_VIOLATION');
 
+      // Policy block (TOS_VIOLATION) phải được lưu là khóa vĩnh viễn (blockType='policy', không có bannedUntil)
+      // để không tự mở khóa lại sau 24h, đồng thời KHÔNG tự spawn Chrome.
       expect(mockManager.setBlockedAntigravity).toHaveBeenCalledWith(
         'banned-acc',
         true,
-        expect.any(Number)
+        undefined,
+        'policy',
+        expect.objectContaining({ reason: expect.stringContaining('TOS_VIOLATION') })
       );
       expect(spyAutoUpgrade).not.toHaveBeenCalled();
     });

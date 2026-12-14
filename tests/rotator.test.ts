@@ -551,6 +551,114 @@ describe('AccountRotator', () => {
     expect(rotator.orderPoolPortKeys(scope, ports)).toEqual([]);
   });
 
+  test('policy block (403 TOS / service disabled) is permanent: no time-based auto-unban, survives restart, cleared only explicitly', async () => {
+    rotator.setStrategy('round-robin');
+    const tried: string[] = [];
+    const { accountUsed } = await rotator.executeWithFailover(async (creds) => {
+      tried.push(creds.profile);
+      if (creds.profile === 'acc1') {
+        const err: any = new Error('403 TOS_VIOLATION: violation of Terms of Service');
+        err.status = 403;
+        throw err;
+      }
+      return 'ok';
+    });
+
+    expect(accountUsed).toBe('acc3');
+    expect(tried).toEqual(['acc1', 'acc3']);
+
+    const raw = manager.getRawProfile('acc1')!;
+    expect(raw.isBlockedAntigravity).toBe(true);
+    expect(raw.blockType).toBe('policy');
+    expect(raw.bannedUntil).toBeUndefined();
+
+    // Kể cả khi có ai đó ghi bannedUntil trong quá khứ, policy block vẫn không được tự mở
+    manager.setBlockedAntigravity('acc1', true, Date.now() - 1000, 'policy');
+    const restartedRotator = new AccountRotator(manager);
+    expect(await restartedRotator.getAvailableAccounts()).toEqual(['acc2', 'acc3']);
+    const acc1Summary = manager.listProfiles().find((p) => p.name === 'acc1')!;
+    expect(restartedRotator.isAccountBanned(acc1Summary, Date.now() + 365 * 86400 * 1000)).toBe(true);
+
+    // Chỉ khi gỡ thủ công / probe OK / chuyển transport mới mở lại
+    restartedRotator.unbanAccount('acc1');
+    expect(await restartedRotator.getAvailableAccounts()).toEqual(['acc1', 'acc2', 'acc3']);
+    expect(manager.getRawProfile('acc1')!.blockType).toBeUndefined();
+  });
+
+  test('autoRecoverBlockedAccounts includes blocked token accounts (not only oauth)', async () => {
+    const data = storage.load();
+    data.profiles['blocked-token'] = {
+      name: 'blocked-token',
+      email: 'blockedtoken@gmail.com',
+      type: 'token',
+      isBlockedAntigravity: true,
+      blockType: 'policy',
+      tokens: { access_token: 'tok' },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    storage.save(data);
+
+    jest.spyOn(rotator, 'triggerAutoUpgradeToWeb').mockImplementation(async () => {});
+    const res = await rotator.autoRecoverBlockedAccounts();
+    expect(res.triggered).toContain('blocked-token');
+  });
+
+  test('upgrade to Web Mode preserves original transport/tokens and restoreOauthFromWebSession brings it back', () => {
+    manager.addDirectTokenProfile('tok1', 'tok1@gmail.com', 'access-original', 'refresh-original');
+    const upgraded = manager.upgradeOauthToWebSession('tok1', '__Secure-1PSID=abc');
+    expect(upgraded.type).toBe('web_session');
+    expect(upgraded.originalType).toBe('token');
+    expect(upgraded.originalTokens?.access_token).toBe('access-original');
+
+    // Phải lưu bền vững qua SQLite (giả lập đọc lại từ đĩa)
+    storage.invalidateCache();
+    const persisted = manager.getRawProfile('tok1')!;
+    expect(persisted.originalType).toBe('token');
+    expect(persisted.originalTokens?.refresh_token).toBe('refresh-original');
+    expect(persisted.blockType).toBeUndefined();
+
+    const restored = manager.restoreOauthFromWebSession('tok1');
+    expect(restored.type).toBe('token');
+    expect(restored.cookies).toBeUndefined();
+    expect(restored.tokens.access_token).toBe('access-original');
+    expect(restored.tokens.refresh_token).toBe('refresh-original');
+    expect(restored.originalType).toBeUndefined();
+    expect(restored.originalTokens).toBeUndefined();
+
+    // Profile Web thuần (không có token gốc) thì không thể khôi phục
+    manager.addWebSessionProfile('webonly', '__Secure-1PSID=zzz', 'webonly@gmail.com');
+    expect(() => manager.restoreOauthFromWebSession('webonly')).toThrow(/không còn token/i);
+  });
+
+  test('fixedFallbackPolicy: strict blocks fallback, resilient falls back when pinned port is unavailable (rotator + pool)', async () => {
+    manager.setActiveProfile('acc2');
+    rotator.setRotationConfig({ strategy: 'fixed', fixedFallbackPolicy: 'strict' });
+    rotator.toggleProfileDisabled('acc2', true);
+    await expect(rotator.getNextAccount()).rejects.toMatchObject({ status: 503 });
+
+    rotator.setRotationConfig({ fixedFallbackPolicy: 'resilient' });
+    expect(rotator.getRotationConfig().fixedFallbackPolicy).toBe('resilient');
+    // Lưu bền vững qua SQLite
+    expect(new AccountRotator(manager).getRotationConfig().fixedFallbackPolicy).toBe('resilient');
+
+    const avail = await rotator.getAvailableAccounts();
+    expect(avail).toEqual(['acc1', 'acc3']);
+    const next = await rotator.getNextAccount();
+    expect(['acc1', 'acc3']).toContain(next.profile);
+
+    // orderPoolPortKeys: resilient ưu tiên cổng ghim nếu khả dụng, fallback khi cổng ghim bị rút cáp
+    manager.setActiveProfile('ext:p2');
+    rotator.setRotationConfig({ strategy: 'fixed', fixedFallbackPolicy: 'resilient' });
+    expect(rotator.orderPoolPortKeys('ext_model:x', ['ext:p1', 'ext:p2', 'ext:p3'])).toEqual(['ext:p2']);
+    rotator.toggleProfileDisabled('ext:p2', true);
+    expect(rotator.orderPoolPortKeys('ext_model:x', ['ext:p1', 'ext:p2', 'ext:p3'])).toEqual(['ext:p1', 'ext:p3']);
+
+    // strict: cổng ghim không khả dụng -> trả rỗng, không nhảy cổng
+    rotator.setRotationConfig({ fixedFallbackPolicy: 'strict' });
+    expect(rotator.orderPoolPortKeys('ext_model:x', ['ext:p1', 'ext:p2', 'ext:p3'])).toEqual([]);
+  });
+
   test('Google default pool excludes agy_acp and deepseek_web_session accounts', async () => {
     storage.getSqlite().saveProfile({
       name: 'acp-only',
