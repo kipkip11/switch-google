@@ -33,6 +33,7 @@ import { TunnelManager } from '../services/tunnelManager';
 import { checkAgyCliStatus, DEFAULT_AGY_MODELS, parseAgyModelSpec, resolveAgyBinaryPath, toAcpModelId } from '../services/agyCliProvider';
 import { agyAcpPool } from '../services/agyAcpPool';
 import { hubSecurity } from '../services/hubSecurity';
+import { CostCalculator } from '../services/costCalculator';
 import { createAdminAuthMiddleware, registerHubRoutes } from './hubRoutes';
 import { Agent, setGlobalDispatcher } from 'undici';
 import dns from 'dns';
@@ -276,7 +277,7 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
   app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token, X-Session-Token, X-Client-Machine, X-Client-Platform');
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
       return;
@@ -472,7 +473,9 @@ export function startApiServer(port = Number(process.env.PORT) || 1909): void {
       });
 
       const totalAllTokens = allLogs.reduce((acc, l) => acc + (l.totalTokens || 0), 0);
-      const totalCostVnd = Math.round((totalAllTokens / 1_000_000) * 9000);
+      const totalCostVnd = Math.round(
+        allLogs.reduce((acc, l) => acc + CostCalculator.calculateCost(sqlite, l).costVnd, 0)
+      );
       const activeProfiles = manager.listProfiles().filter(p => !p.isBlockedAntigravity);
       const poolCapacity = Math.max(1, activeProfiles.length);
       const portStatuses = rotator.getPortStatuses();

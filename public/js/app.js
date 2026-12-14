@@ -371,7 +371,11 @@
     }
 
     if (e.key === 'Escape') {
-      document.querySelectorAll('.modal-backdrop.open').forEach((m) => m.classList.remove('open'));
+      document.querySelectorAll('.modal-backdrop.open').forEach((m) => {
+        if (m.id !== 'admin-login-overlay' && m.id !== 'client-portal-overlay') {
+          m.classList.remove('open');
+        }
+      });
       window.closePortInspector?.();
       window.closeMobileSidebar();
     }
@@ -379,11 +383,128 @@
 
   document.addEventListener('click', (e) => {
     if (e.target && e.target.classList && e.target.classList.contains('modal-backdrop')) {
-      e.target.classList.remove('open');
+      if (e.target.id !== 'admin-login-overlay' && e.target.id !== 'client-portal-overlay') {
+        e.target.classList.remove('open');
+      }
     }
   });
 
-  /* --- Account Auth Guard & Client Portal cho Dashboard --- */
+  /* --- Account Auth Guard, Registration & User Profile Portal --- */
+  function renderPortalData(data) {
+    const esc = window.SG.escapeHtml;
+    const user = data.user || {};
+    const billing = data.billing || {};
+    const userEl = document.getElementById('portal-username');
+    const urlEl = document.getElementById('portal-openai-url');
+    const keyEl = document.getElementById('portal-api-key');
+    const brokerSec = document.getElementById('portal-token-broker-section');
+
+    if (userEl) userEl.textContent = `${user.displayName || user.username || 'user'} (@${user.username || 'user'})`;
+    if (urlEl) urlEl.value = data.openAiUrl || `${window.location.origin}/v1`;
+    if (keyEl) keyEl.value = data.apiKey || '(Chưa gắn Client Key — liên hệ Admin)';
+    if (brokerSec) brokerSec.style.display = data.allowTokenBroker ? 'block' : 'none';
+
+    const costVndEl = document.getElementById('portal-stat-cost-vnd');
+    const costUsdEl = document.getElementById('portal-stat-cost-usd');
+    const tokEl = document.getElementById('portal-stat-tokens');
+    const tokIoEl = document.getElementById('portal-stat-tokens-io');
+    const reqEl = document.getElementById('portal-stat-requests');
+    const machEl = document.getElementById('portal-stat-machines');
+    const budgetEl = document.getElementById('portal-stat-budget');
+
+    if (costVndEl) costVndEl.textContent = `${Math.round(billing.costVnd || 0).toLocaleString('vi-VN')} đ`;
+    if (costUsdEl) costUsdEl.textContent = `~$${Number(billing.costUsd || 0).toFixed(4)}`;
+    if (tokEl) tokEl.textContent = window.SG.formatTokens(billing.totalTokens || 0);
+    if (tokIoEl) tokIoEl.textContent = `In: ${window.SG.formatTokens(billing.promptTokens || 0)} · Out: ${window.SG.formatTokens(billing.completionTokens || 0)}`;
+    if (reqEl) reqEl.textContent = Number(billing.totalRequests || 0).toLocaleString();
+    if (machEl) machEl.textContent = `${billing.machinesCount || 0} (${billing.onlineMachinesCount || 0} online)`;
+    if (budgetEl) {
+      budgetEl.textContent =
+        billing.budgetLimitVnd > 0
+          ? `Hạn mức: ${Number(billing.budgetLimitVnd).toLocaleString('vi-VN')} đ (${billing.budgetPercent || 0}%)`
+          : 'Không giới hạn ngân sách';
+    }
+
+    const svcBox = document.getElementById('portal-services-list');
+    const modelSel = document.getElementById('portal-preferred-model');
+    const services = data.availableServices || [];
+    const combos = data.availableCombos || [];
+
+    if (svcBox) {
+      if (services.length === 0) {
+        svcBox.innerHTML = '<div style="font-size:0.78rem;color:var(--text-muted);">Admin chưa cấp quyền dịch vụ nào cho tài khoản này.</div>';
+      } else {
+        svcBox.innerHTML = services
+          .map((s) => {
+            const priceText = s.isFree
+              ? 'Miễn phí'
+              : `${Number(s.inputPer1MVnd || 0).toLocaleString('vi-VN')}đ / ${Number(s.outputPer1MVnd || 0).toLocaleString('vi-VN')}đ / 1M`;
+            return `
+              <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-surface);border:1px solid var(--border-default);cursor:pointer;${s.ready ? '' : 'opacity:0.65;'}">
+                <input type="checkbox" class="portal-service-cb" value="${esc(s.id)}" ${s.selected ? 'checked' : ''} style="margin-top:3px;" />
+                <span style="flex:1;min-width:0;">
+                  <span style="display:block;font-size:0.8rem;font-weight:600;color:var(--text-primary);">${esc(s.name)}</span>
+                  <span style="display:block;font-size:0.7rem;color:var(--text-muted);">${s.ready ? '🟢 Sẵn sàng' : '⚪ Chưa kích hoạt trên máy chủ'} · ${esc(priceText)}</span>
+                </span>
+              </label>
+            `;
+          })
+          .join('');
+      }
+    }
+
+    if (modelSel) {
+      let opts = '<option value="">-- Tự động theo máy chủ --</option>';
+      if (combos.length > 0) {
+        opts += `<optgroup label="Model Combos được cấp">`;
+        combos.forEach((c) => {
+          opts += `<option value="${esc(c.name)}">📦 ${esc(c.name)} (${esc(c.strategy)})</option>`;
+        });
+        opts += `</optgroup>`;
+      }
+      services.forEach((s) => {
+        if (s.models && s.models.length > 0) {
+          opts += `<optgroup label="${esc(s.name)}">`;
+          s.models.forEach((m) => {
+            opts += `<option value="${esc(m)}">${esc(m)}</option>`;
+          });
+          opts += `</optgroup>`;
+        }
+      });
+      modelSel.innerHTML = opts;
+      modelSel.value = user.preferredModel || '';
+    }
+
+    const machBody = document.getElementById('portal-machines-tbody');
+    if (machBody) {
+      const machines = data.machines || [];
+      if (machines.length === 0) {
+        machBody.innerHTML = '<tr><td colspan="6" class="table-empty">Chưa có máy nào gọi API bằng Profile này.</td></tr>';
+      } else {
+        machBody.innerHTML = machines
+          .map((m) => {
+            const stBadge =
+              m.status === 'online'
+                ? '<span class="badge badge-success">Online</span>'
+                : m.status === 'idle'
+                  ? '<span class="badge badge-neutral">Nghỉ</span>'
+                  : '<span class="badge badge-neutral">Offline</span>';
+            return `
+              <tr>
+                <td>${stBadge}</td>
+                <td><strong>${esc(m.machineName)}</strong><br/><span style="font-size:0.7rem;color:var(--text-muted);">${esc(m.lastIp)} · ${esc(m.platform || '')}</span></td>
+                <td style="font-family:var(--font-mono);font-size:0.74rem;">${esc(m.lastModel || '—')}</td>
+                <td>${Number(m.requestCount || 0).toLocaleString()}</td>
+                <td>${window.SG.formatTokens(m.totalTokens || 0)}</td>
+                <td><strong style="color:var(--brand);">${Math.round(m.costVnd || 0).toLocaleString('vi-VN')} đ</strong><br/><span style="font-size:0.68rem;color:var(--text-muted);">~$${Number(m.costUsd || 0).toFixed(4)}</span></td>
+              </tr>
+            `;
+          })
+          .join('');
+      }
+    }
+  }
+
   window.openClientPortalView = async function () {
     const portal = document.getElementById('client-portal-overlay');
     if (!portal) return;
@@ -391,16 +512,30 @@
       const res = await fetch('/api/portal/me');
       if (!res.ok) return;
       const data = await res.json();
-      const userEl = document.getElementById('portal-username');
-      const urlEl = document.getElementById('portal-openai-url');
-      const keyEl = document.getElementById('portal-api-key');
-      const brokerSec = document.getElementById('portal-token-broker-section');
-      if (userEl) userEl.textContent = `${data.user?.username || 'user'} (${data.user?.role || 'user'})`;
-      if (urlEl) urlEl.value = data.openAiUrl || `${window.location.origin}/v1`;
-      if (keyEl) keyEl.value = data.apiKey || '(Chưa gắn Client Key — liên hệ Admin)';
-      if (brokerSec) brokerSec.style.display = data.allowTokenBroker ? 'block' : 'none';
+      renderPortalData(data);
       portal.classList.add('open');
     } catch (_) {}
+  };
+
+  window.saveUserPortalPreferences = async function () {
+    const selectedServices = [...document.querySelectorAll('.portal-service-cb:checked')].map((el) => el.value);
+    const preferredModel = document.getElementById('portal-preferred-model')?.value || '';
+    try {
+      const res = await fetch('/api/portal/preferences', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ selectedServices, preferredModel })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        renderPortalData(data);
+        window.SG.toast(data.message || 'Đã lưu lựa chọn dịch vụ cho Profile');
+      } else {
+        window.SG.toast(data.error || 'Không thể lưu lựa chọn dịch vụ', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
   };
 
   window.portalPullTokenNow = async function () {
@@ -424,6 +559,74 @@
 
   let currentAuthOverlayMode = 'login'; // 'login' | 'setup'
 
+  window.switchAuthOverlayTab = function (tab) {
+    const loginPane = document.getElementById('auth-login-pane');
+    const regPane = document.getElementById('auth-register-pane');
+    const btnLogin = document.getElementById('auth-tab-login');
+    const btnReg = document.getElementById('auth-tab-register');
+    const titleEl = document.getElementById('admin-login-title');
+    const subEl = document.getElementById('admin-login-subtitle');
+
+    const isReg = tab === 'register';
+    if (loginPane) loginPane.style.display = isReg ? 'none' : 'block';
+    if (regPane) regPane.style.display = isReg ? 'block' : 'none';
+    if (btnLogin) btnLogin.className = `btn btn-xs ${!isReg ? 'btn-primary' : ''}`;
+    if (btnReg) btnReg.className = `btn btn-xs ${isReg ? 'btn-primary' : ''}`;
+    if (titleEl) titleEl.textContent = isReg ? 'Đăng Ký Tài Khoản Mới' : 'Đăng Nhập Switch Google';
+    if (subEl) {
+      subEl.textContent = isReg
+        ? 'Tạo tài khoản mới để nhận Profile riêng, chọn dịch vụ theo cấu hình Admin và theo dõi chi phí từng máy.'
+        : 'Nhập tên đăng nhập và mật khẩu tài khoản của bạn để tiếp tục.';
+    }
+  };
+
+  window.submitUserRegistration = async function () {
+    const uEl = document.getElementById('reg-username');
+    const dEl = document.getElementById('reg-displayname');
+    const pEl = document.getElementById('reg-password');
+    const errEl = document.getElementById('auth-register-error');
+    const username = uEl?.value.trim() || '';
+    const displayName = dEl?.value.trim() || username;
+    const password = pEl?.value || '';
+    if (!username || password.length < 4) {
+      if (errEl) {
+        errEl.textContent = 'Nhập tên đăng nhập (≥3 ký tự) và mật khẩu (≥4 ký tự).';
+        errEl.style.display = 'block';
+      }
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, displayName, password })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (errEl) {
+          errEl.textContent = data.error || 'Không thể đăng ký tài khoản.';
+          errEl.style.display = 'block';
+        }
+        return;
+      }
+      if (errEl) errEl.style.display = 'none';
+      if (pEl) pEl.value = '';
+      if (data.pendingApproval) {
+        window.SG.toast(data.message || 'Đã đăng ký thành công, vui lòng chờ Admin kích hoạt.');
+        window.switchAuthOverlayTab('login');
+        return;
+      }
+      document.getElementById('admin-login-overlay')?.classList.remove('open');
+      window.SG.toast(data.message || `Đăng ký & tạo Profile [${username}] thành công!`);
+      await window.checkAdminAuthGate();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = `Lỗi kết nối: ${err.message}`;
+        errEl.style.display = 'block';
+      }
+    }
+  };
+
   window.checkAdminAuthGate = async function () {
     try {
       const res = await fetch('/api/auth/me');
@@ -437,6 +640,7 @@
       const subEl = document.getElementById('admin-login-subtitle');
       const btnEl = document.getElementById('admin-login-submit-btn');
       const userInput = document.getElementById('admin-login-username');
+      const authTabs = document.getElementById('auth-mode-tabs');
 
       if (data.user && data.enabled) {
         if (userChip) userChip.style.display = 'inline-flex';
@@ -448,6 +652,8 @@
       // Nếu truy cập từ tên miền ngoài (https://toke.hoangquoc.click) mà chưa có tài khoản Admin nào -> hiện màn hình khởi tạo Admin ngay!
       if (!data.isLocalhost && !data.hasAdminUser) {
         currentAuthOverlayMode = 'setup';
+        if (authTabs) authTabs.style.display = 'none';
+        window.switchAuthOverlayTab('login');
         if (titleEl) titleEl.textContent = 'Khởi Tạo Tài Khoản Admin Đầu Tiên';
         if (subEl) {
           subEl.textContent =
@@ -462,8 +668,8 @@
       }
 
       currentAuthOverlayMode = 'login';
-      if (titleEl) titleEl.textContent = 'Đăng Nhập Switch Google';
-      if (subEl) subEl.textContent = 'Nhập tên đăng nhập và mật khẩu tài khoản của bạn để tiếp tục.';
+      if (authTabs) authTabs.style.display = data.hasAdminUser && data.allowSelfRegister ? 'flex' : 'none';
+      window.switchAuthOverlayTab('login');
       if (btnEl) btnEl.textContent = 'Đăng Nhập';
 
       if (data.enabled && !data.authenticated) {

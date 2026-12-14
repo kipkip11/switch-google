@@ -1,9 +1,13 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.buildServicesCatalog = buildServicesCatalog;
 exports.createAdminAuthMiddleware = createAdminAuthMiddleware;
 exports.registerHubRoutes = registerHubRoutes;
 const hubSecurity_1 = require("../services/hubSecurity");
 const clientMode_1 = require("../services/clientMode");
+const externalProviders_1 = require("../services/externalProviders");
+const costCalculator_1 = require("../services/costCalculator");
+const agyCliProvider_1 = require("../services/agyCliProvider");
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const pkg = require('../../package.json');
 function isSecureRequest(req) {
@@ -33,8 +37,72 @@ function resolveBearerClientKey(manager, req) {
     return keys.find((k) => k.key === raw) || null;
 }
 /**
+ * Xây dựng danh mục dịch vụ đang có trên máy chủ (kèm trạng thái sẵn sàng và đơn giá VNĐ).
+ */
+function buildServicesCatalog(manager) {
+    const sqlite = manager.getStorage().getSqlite();
+    const profiles = manager.listProfiles();
+    const pricingCfg = costCalculator_1.CostCalculator.getConfig(sqlite);
+    const catalog = [];
+    const hasAgy = Boolean((0, agyCliProvider_1.resolveAgyBinaryPath)()) || profiles.some((p) => p.type === 'agy_acp');
+    const agyRate = pricingCfg.serviceRates['agy_acp'] || { inputPer1MVnd: 8000, outputPer1MVnd: 24000 };
+    catalog.push({
+        id: 'agy_acp',
+        name: 'Antigravity ACP Chính Chủ (Gemini / Claude)',
+        category: 'acp',
+        ready: hasAgy,
+        isFree: agyRate.inputPer1MVnd === 0 && agyRate.outputPer1MVnd === 0,
+        models: agyCliProvider_1.DEFAULT_AGY_MODELS.map((m) => `agy::${m}`),
+        inputPer1MVnd: agyRate.inputPer1MVnd,
+        outputPer1MVnd: agyRate.outputPer1MVnd
+    });
+    const hasOfficialKey = profiles.some((p) => p.type === 'api_key');
+    const officialRate = pricingCfg.serviceRates['google_official'] || { inputPer1MVnd: 7500, outputPer1MVnd: 25000 };
+    catalog.push({
+        id: 'google_official',
+        name: 'Google Official API Key',
+        category: 'google',
+        ready: hasOfficialKey,
+        isFree: officialRate.inputPer1MVnd === 0 && officialRate.outputPer1MVnd === 0,
+        models: ['google_official::gemini-2.5-pro', 'google_official::gemini-2.5-flash', 'google_official::gemini-2.5-flash-lite'],
+        inputPer1MVnd: officialRate.inputPer1MVnd,
+        outputPer1MVnd: officialRate.outputPer1MVnd
+    });
+    const hasGoogleCloud = profiles.some((p) => p.type === 'oauth' || p.type === 'token' || p.type === 'web_session');
+    const cloudRate = pricingCfg.serviceRates['google_cloudcode'] || { inputPer1MVnd: 9000, outputPer1MVnd: 9000 };
+    catalog.push({
+        id: 'google_cloudcode',
+        name: 'Google CloudCode (OAuth / Token Pool)',
+        category: 'google',
+        ready: hasGoogleCloud,
+        isFree: cloudRate.inputPer1MVnd === 0 && cloudRate.outputPer1MVnd === 0,
+        models: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-flash', 'claude-3-7-sonnet'],
+        inputPer1MVnd: cloudRate.inputPer1MVnd,
+        outputPer1MVnd: cloudRate.outputPer1MVnd
+    });
+    const extProviders = externalProviders_1.ExternalProviderManager.getProviders(sqlite);
+    for (const ep of extProviders) {
+        const rate = pricingCfg.serviceRates[ep.id] || {
+            inputPer1MVnd: ep.isFree ? 0 : pricingCfg.defaultInputPer1MVnd,
+            outputPer1MVnd: ep.isFree ? 0 : pricingCfg.defaultOutputPer1MVnd,
+            isFree: ep.isFree
+        };
+        catalog.push({
+            id: ep.id,
+            name: ep.name,
+            category: 'external',
+            ready: Boolean(ep.enabled && (ep.apiKey || ep.baseUrl.includes('localhost'))),
+            isFree: Boolean(ep.isFree || (rate.inputPer1MVnd === 0 && rate.outputPer1MVnd === 0)),
+            models: (ep.models || []).map((m) => `${ep.id}::${m}`),
+            inputPer1MVnd: rate.inputPer1MVnd,
+            outputPer1MVnd: rate.outputPer1MVnd
+        });
+    }
+    return catalog;
+}
+/**
  * Middleware khóa bảo mật toàn bộ `/api/*` khi hệ thống tài khoản / Admin Auth được bật.
- * - Miễn trừ: `/api/auth/status`, `/api/auth/me`, `/api/auth/setup-admin`, `/api/auth/login`, `/api/auth/logout`, `/api/client/*` (dùng Client Key riêng), và `/api/portal/*` (tự kiểm tra phiên đăng nhập của cả `admin` và `user`).
+ * - Miễn trừ: `/api/auth/*` (public endpoints), `/api/client/*` (Client Key riêng), `/api/portal/*` (Session User/Admin).
  * - Tài khoản `role: 'user'` gọi vào API quản trị (`/api/profiles`, `/api/users`, `/api/system`, ...) bị chặn `403`.
  */
 function createAdminAuthMiddleware(manager, security = hubSecurity_1.hubSecurity) {
@@ -45,6 +113,8 @@ function createAdminAuthMiddleware(manager, security = hubSecurity_1.hubSecurity
         if (req.path === '/api/auth/status' ||
             req.path === '/api/auth/me' ||
             req.path === '/api/auth/setup-admin' ||
+            req.path === '/api/auth/registration-policy' ||
+            req.path === '/api/auth/register' ||
             req.path === '/api/auth/login' ||
             req.path === '/api/auth/logout' ||
             req.path.startsWith('/api/client/') ||
@@ -69,18 +139,11 @@ function createAdminAuthMiddleware(manager, security = hubSecurity_1.hubSecurity
         });
     };
 }
-/**
- * Đăng ký các endpoint:
- * - `/api/auth/*`: Khởi tạo Admin, Đăng nhập (Username + Password), Đăng xuất, Trạng thái phiên
- * - `/api/users/*`: Quản lý tài khoản đăng nhập (`admin` / `user`)
- * - `/api/portal/*`: Cổng tự phục vụ cho tài khoản `user` (xem Client Key riêng & lấy Token nếu có quyền)
- * - `/api/client/*`: Token Broker API bảo mật bằng Client Key (cho máy Client kéo `access_token`)
- * - `/api/hub/*`: Cấu hình chế độ Máy Chủ / Máy Client (`standalone | server | client`) & Client Telemetry
- */
 function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSecurity) {
     const buildAuthState = (req) => {
         const sqlite = manager.getStorage().getSqlite();
         const cfg = security.getAdminAuthConfig(sqlite);
+        const regPolicy = security.getRegistrationPolicy(sqlite);
         const isLocalhost = hubSecurity_1.HubSecurityManager.isDirectLoopbackRequest(req);
         const sess = security.getRequestSession(sqlite, req);
         const adminBypassed = cfg.enabled && cfg.allowLocalhostBypass && isLocalhost && !sess;
@@ -95,19 +158,29 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             hasAdminUser: cfg.hasAdminUser,
             usersCount: cfg.usersCount,
             allowLocalhostBypass: cfg.allowLocalhostBypass,
+            allowSelfRegister: regPolicy.allowSelfRegister,
+            autoApproveRegister: regPolicy.autoApprove,
             authenticated,
             isLocalhost,
             user: currentUser
         };
     };
     /* ========================================================================
-       1. AUTHENTICATION (`/api/auth/*`)
+       1. AUTHENTICATION & SELF-REGISTRATION (`/api/auth/*`)
        ======================================================================== */
     app.get('/api/auth/status', (req, res) => {
         res.json(buildAuthState(req));
     });
     app.get('/api/auth/me', (req, res) => {
         res.json(buildAuthState(req));
+    });
+    app.get('/api/auth/registration-policy', (_req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const policy = security.getRegistrationPolicy(sqlite);
+        res.json({
+            allowSelfRegister: policy.allowSelfRegister,
+            autoApprove: policy.autoApprove
+        });
     });
     app.post('/api/auth/setup-admin', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
@@ -140,6 +213,62 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
         }
         catch (err) {
             res.status(400).json({ error: err?.message || 'Không thể khởi tạo tài khoản Admin.' });
+        }
+    });
+    app.post('/api/auth/register', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const policy = security.getRegistrationPolicy(sqlite);
+        if (!policy.allowSelfRegister) {
+            res.status(403).json({
+                error: 'Admin đang tạm tắt tính năng tự đăng ký tài khoản mới.',
+                code: 'registration_disabled'
+            });
+            return;
+        }
+        const username = String(req.body?.username || '').trim();
+        const displayName = String(req.body?.displayName || username).trim();
+        const password = String(req.body?.password || '').trim();
+        try {
+            const createdKey = manager.createApiKey(`User:${username.toLowerCase()}`);
+            security.setKeyScope(sqlite, createdKey.id, {
+                allowTokenBroker: policy.defaultAllowTokenBroker
+            });
+            const user = security.createUser(sqlite, {
+                username,
+                displayName,
+                password,
+                role: 'user',
+                enabled: policy.autoApprove,
+                allowTokenBroker: policy.defaultAllowTokenBroker,
+                linkedKeyId: createdKey.id,
+                allowedServices: policy.defaultAllowedServices,
+                allowedCombos: policy.defaultAllowedCombos,
+                budgetLimitVnd: policy.defaultBudgetLimitVnd
+            });
+            if (!policy.autoApprove) {
+                res.json({
+                    success: true,
+                    pendingApproval: true,
+                    user,
+                    message: `Đã đăng ký tài khoản [${user.username}]. Vui lòng chờ Admin duyệt kích hoạt trước khi đăng nhập.`
+                });
+                return;
+            }
+            const login = security.verifyLogin(sqlite, user.username, password, hubSecurity_1.HubSecurityManager.getClientIp(req));
+            if (login.sessionToken) {
+                res.setHeader('Set-Cookie', buildSessionCookie(login.sessionToken, 7 * 24 * 3600, isSecureRequest(req)));
+            }
+            res.json({
+                success: true,
+                pendingApproval: false,
+                user,
+                token: login.sessionToken || null,
+                createdKey: { id: createdKey.id, name: createdKey.name, key: createdKey.key },
+                message: `Đăng ký tài khoản [${user.username}] thành công! Profile riêng của bạn đã sẵn sàng.`
+            });
+        }
+        catch (err) {
+            res.status(400).json({ error: err?.message || 'Không thể đăng ký tài khoản mới.' });
         }
     });
     app.post('/api/auth/login', (req, res) => {
@@ -205,26 +334,28 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
         }
     });
     /* ========================================================================
-       2. QUẢN LÝ TÀI KHOẢN ĐĂNG NHẬP (`/api/users`, CHỈ ADMIN)
+       2. QUẢN LÝ TÀI KHOẢN ĐĂNG NHẬP & PHÂN QUYỀN DỊCH VỤ (`/api/users`, CHỈ ADMIN)
        ======================================================================== */
     app.get('/api/users', (_req, res) => {
         const sqlite = manager.getStorage().getSqlite();
         const allKeys = new Map(manager.getApiKeys().map((k) => [k.id, k]));
         const users = security.listUsersSafe(sqlite).map((u) => {
             const linked = u.linkedKeyId ? allKeys.get(u.linkedKeyId) : undefined;
+            const billing = security.getUserBillingSummary(sqlite, u.id);
             return {
                 ...u,
                 linkedKeyName: linked?.name || null,
                 linkedKeyPreview: linked?.key
                     ? `${linked.key.slice(0, 12)}••••${linked.key.slice(-4)}`
-                    : null
+                    : null,
+                billing
             };
         });
         res.json({ users });
     });
     app.post('/api/users', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
-        const { username, password, role, allowTokenBroker, autoCreateKey } = req.body || {};
+        const { username, displayName, password, role, allowTokenBroker, autoCreateKey, allowedServices, allowedCombos, budgetLimitVnd } = req.body || {};
         try {
             const userRole = role === 'admin' ? 'admin' : 'user';
             let linkedKeyId = null;
@@ -239,10 +370,14 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             }
             const user = security.createUser(sqlite, {
                 username,
+                displayName,
                 password,
                 role: userRole,
                 allowTokenBroker: Boolean(allowTokenBroker),
-                linkedKeyId
+                linkedKeyId,
+                allowedServices,
+                allowedCombos,
+                budgetLimitVnd
             });
             res.json({
                 success: true,
@@ -256,13 +391,17 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
     });
     app.put('/api/users/:id', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
-        const { password, role, enabled, allowTokenBroker } = req.body || {};
+        const { displayName, password, role, enabled, allowTokenBroker, allowedServices, allowedCombos, budgetLimitVnd } = req.body || {};
         try {
             const updated = security.updateUser(sqlite, req.params.id, {
+                displayName,
                 password,
                 role,
                 enabled,
-                allowTokenBroker
+                allowTokenBroker,
+                allowedServices,
+                allowedCombos,
+                budgetLimitVnd
             });
             if (!updated) {
                 res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
@@ -299,8 +438,56 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
         }
     });
     /* ========================================================================
-       3. CLIENT PORTAL CHO TÀI KHOẢN `user` ĐÃ ĐĂNG NHẬP (`/api/portal/*`)
+       3. USER PROFILE WORKSPACE (`/api/portal/*`)
+       - Mỗi User đăng nhập có không gian Profile riêng:
+         xem & chọn dịch vụ được Admin cấp, theo dõi máy đang dùng và chi phí VNĐ/USD
        ======================================================================== */
+    const buildPortalData = (req, user) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const safeUser = hubSecurity_1.HubSecurityManager.toSafeUser(user);
+        const hubCfg = clientMode_1.ClientModeManager.getConfig(sqlite);
+        const originFallback = `${isSecureRequest(req) ? 'https' : 'http'}://${req.headers.host || 'localhost:1909'}`;
+        const baseUrl = hubCfg.publicUrl || originFallback;
+        const linkedKey = user.linkedKeyId
+            ? manager.getApiKeys().find((k) => k.id === user.linkedKeyId) || null
+            : null;
+        const fullCatalog = buildServicesCatalog(manager);
+        const availableServices = fullCatalog
+            .filter((svc) => hubSecurity_1.HubSecurityManager.isServiceAllowedForUser(user, svc.id))
+            .map((svc) => ({
+            ...svc,
+            selected: safeUser.selectedServices.includes('*') || safeUser.selectedServices.includes(svc.id)
+        }));
+        const availableCombos = manager
+            .getCombos()
+            .filter((c) => hubSecurity_1.HubSecurityManager.isComboAllowedForUser(user, c))
+            .map((c) => ({
+            id: c.id,
+            name: c.name,
+            strategy: c.strategy,
+            models: (c.models || []).filter((m) => hubSecurity_1.HubSecurityManager.isModelAllowedForUser(user, m))
+        }));
+        const machines = security.getMachineTelemetry(sqlite, user.id);
+        const billing = security.getUserBillingSummary(sqlite, user.id);
+        const budgetPercent = safeUser.budgetLimitVnd > 0
+            ? Math.min(100, Math.round((billing.costVnd / safeUser.budgetLimitVnd) * 100))
+            : 0;
+        return {
+            user: safeUser,
+            apiKey: linkedKey?.key || null,
+            openAiUrl: `${baseUrl}/v1`,
+            tokenBrokerUrl: `${baseUrl}/api/client/token`,
+            allowTokenBroker: user.allowTokenBroker,
+            availableServices,
+            availableCombos,
+            machines,
+            billing: {
+                ...billing,
+                budgetLimitVnd: safeUser.budgetLimitVnd,
+                budgetPercent
+            }
+        };
+    };
     app.get('/api/portal/me', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();
         const sess = security.getRequestSession(sqlite, req);
@@ -313,18 +500,45 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             res.status(401).json({ error: 'Tài khoản không tồn tại.' });
             return;
         }
-        const hubCfg = clientMode_1.ClientModeManager.getConfig(sqlite);
-        const originFallback = `${isSecureRequest(req) ? 'https' : 'http'}://${req.headers.host || 'localhost:1909'}`;
-        const baseUrl = hubCfg.publicUrl || originFallback;
-        const linkedKey = user.linkedKeyId
-            ? manager.getApiKeys().find((k) => k.id === user.linkedKeyId) || null
-            : null;
+        res.json(buildPortalData(req, user));
+    });
+    app.put('/api/portal/preferences', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const sess = security.getRequestSession(sqlite, req);
+        if (!sess) {
+            res.status(401).json({ error: 'Vui lòng đăng nhập tài khoản.', code: 'login_required' });
+            return;
+        }
+        const user = security.getUserById(sqlite, sess.userId);
+        if (!user || !user.enabled) {
+            res.status(403).json({ error: 'Tài khoản đã bị khóa.' });
+            return;
+        }
+        const { displayName, selectedServices, preferredModel } = req.body || {};
+        if (preferredModel && typeof preferredModel === 'string' && preferredModel.trim()) {
+            const target = preferredModel.trim();
+            const comboMatch = manager.getCombos().find((c) => c.name === target || c.id === target);
+            if (comboMatch) {
+                if (!hubSecurity_1.HubSecurityManager.isComboAllowedForUser(user, comboMatch)) {
+                    res.status(403).json({ error: 'Combo này không nằm trong danh sách được Admin cấp phép.' });
+                    return;
+                }
+            }
+            else if (!hubSecurity_1.HubSecurityManager.isModelAllowedForUser(user, target)) {
+                res.status(403).json({ error: 'Model này thuộc dịch vụ chưa được Admin cấp phép.' });
+                return;
+            }
+        }
+        security.updateUser(sqlite, user.id, {
+            displayName,
+            selectedServices,
+            preferredModel
+        });
+        const refreshed = security.getUserById(sqlite, user.id);
         res.json({
-            user: hubSecurity_1.HubSecurityManager.toSafeUser(user),
-            apiKey: linkedKey?.key || null,
-            openAiUrl: `${baseUrl}/v1`,
-            tokenBrokerUrl: `${baseUrl}/api/client/token`,
-            allowTokenBroker: user.allowTokenBroker
+            success: true,
+            ...buildPortalData(req, refreshed),
+            message: 'Đã lưu lựa chọn dịch vụ cho Profile của bạn!'
         });
     });
     app.post('/api/portal/pull-token', async (req, res) => {
@@ -349,6 +563,18 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             const expiresInSeconds = typeof nextAcc.expiry_date === 'number' && nextAcc.expiry_date > 0
                 ? Math.max(0, Math.floor((nextAcc.expiry_date - now) / 1000))
                 : null;
+            if (user.linkedKeyId) {
+                const mach = hubSecurity_1.HubSecurityManager.extractMachineIdentity(req, user.linkedKeyId);
+                security.recordClientActivity(user.linkedKeyId, `User:${user.username}`, mach.ip, '/api/portal/pull-token', {
+                    sqlite,
+                    machineKey: mach.machineKey,
+                    machineName: mach.machineName,
+                    platform: mach.platform,
+                    userAgent: mach.userAgent,
+                    userId: user.id,
+                    username: user.username
+                });
+            }
             res.json({
                 success: true,
                 token: {
@@ -379,8 +605,15 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             });
             return;
         }
-        security.recordClientActivity(keyRecord.id, keyRecord.name, hubSecurity_1.HubSecurityManager.getClientIp(req), '/api/client/ping');
         const sqlite = manager.getStorage().getSqlite();
+        const mach = hubSecurity_1.HubSecurityManager.extractMachineIdentity(req, keyRecord.id);
+        security.recordClientActivity(keyRecord.id, keyRecord.name, mach.ip, '/api/client/ping', {
+            sqlite,
+            machineKey: mach.machineKey,
+            machineName: mach.machineName,
+            platform: mach.platform,
+            userAgent: mach.userAgent
+        });
         const scope = security.getKeyScope(sqlite, keyRecord.id);
         const hubCfg = clientMode_1.ClientModeManager.getConfig(sqlite);
         const profiles = manager.listProfiles();
@@ -391,6 +624,7 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             mode: hubCfg.mode,
             keyId: keyRecord.id,
             keyName: keyRecord.name,
+            machineName: mach.machineName,
             scopes: {
                 openAiGateway: true,
                 tokenBroker: scope.allowTokenBroker
@@ -415,7 +649,14 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             });
             return;
         }
-        security.recordClientActivity(keyRecord.id, keyRecord.name, hubSecurity_1.HubSecurityManager.getClientIp(req), '/api/client/profiles');
+        const mach = hubSecurity_1.HubSecurityManager.extractMachineIdentity(req, keyRecord.id);
+        security.recordClientActivity(keyRecord.id, keyRecord.name, mach.ip, '/api/client/profiles', {
+            sqlite,
+            machineKey: mach.machineKey,
+            machineName: mach.machineName,
+            platform: mach.platform,
+            userAgent: mach.userAgent
+        });
         const profiles = manager.listProfiles().map((p) => ({
             name: p.name,
             email: p.email,
@@ -441,7 +682,14 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             });
             return;
         }
-        security.recordClientActivity(keyRecord.id, keyRecord.name, hubSecurity_1.HubSecurityManager.getClientIp(req), '/api/client/token');
+        const mach = hubSecurity_1.HubSecurityManager.extractMachineIdentity(req, keyRecord.id);
+        security.recordClientActivity(keyRecord.id, keyRecord.name, mach.ip, '/api/client/token', {
+            sqlite,
+            machineKey: mach.machineKey,
+            machineName: mach.machineName,
+            platform: mach.platform,
+            userAgent: mach.userAgent
+        });
         const requestedProfile = typeof req.query.profile === 'string' ? req.query.profile.trim() : '';
         const requestedType = typeof req.query.type === 'string' ? req.query.type.trim() : '';
         try {
@@ -510,7 +758,14 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
             res.status(400).json({ error: 'Thiếu trường "profile".' });
             return;
         }
-        security.recordClientActivity(keyRecord.id, keyRecord.name, hubSecurity_1.HubSecurityManager.getClientIp(req), '/api/client/report');
+        const mach = hubSecurity_1.HubSecurityManager.extractMachineIdentity(req, keyRecord.id);
+        security.recordClientActivity(keyRecord.id, keyRecord.name, mach.ip, '/api/client/report', {
+            sqlite,
+            machineKey: mach.machineKey,
+            machineName: mach.machineName,
+            platform: mach.platform,
+            userAgent: mach.userAgent
+        });
         const numStatus = Number(status || 200);
         if (numStatus === 429) {
             rotator.markCooldown(profile, Math.max(30, Number(durationSeconds || 120)));
@@ -521,18 +776,65 @@ function registerHubRoutes(app, manager, rotator, security = hubSecurity_1.hubSe
         res.json({ success: true, profile, status: numStatus });
     });
     /* ========================================================================
-       5. CẤU HÌNH CHẾ ĐỘ MÁY CHỦ / MÁY CLIENT & CLIENT TELEMETRY (`/api/hub/*`)
+       5. CẤU HÌNH HUB, GIÁM SÁT MÁY, BẢNG GIÁ & CHÍNH SÁCH ĐĂNG KÝ (`/api/hub/*`)
        ======================================================================== */
     app.get('/api/hub/config', (_req, res) => {
         const sqlite = manager.getStorage().getSqlite();
         res.json({
             ...clientMode_1.ClientModeManager.getMaskedConfig(sqlite),
             adminAuth: security.getAdminAuthConfig(sqlite),
-            activeClients: security.getClientTelemetry()
+            registrationPolicy: security.getRegistrationPolicy(sqlite),
+            activeClients: security.getClientTelemetry(),
+            machines: security.getMachineTelemetry(sqlite)
         });
     });
     app.get('/api/hub/clients', (_req, res) => {
-        res.json({ clients: security.getClientTelemetry() });
+        const sqlite = manager.getStorage().getSqlite();
+        res.json({
+            clients: security.getClientTelemetry(),
+            machines: security.getMachineTelemetry(sqlite)
+        });
+    });
+    app.get('/api/hub/machines', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const userId = typeof req.query.userId === 'string' && req.query.userId.trim() ? req.query.userId.trim() : undefined;
+        const machines = security.getMachineTelemetry(sqlite, userId);
+        const totalCostVnd = Math.round(machines.reduce((acc, m) => acc + (m.costVnd || 0), 0) * 100) / 100;
+        const totalTokens = machines.reduce((acc, m) => acc + (m.totalTokens || 0), 0);
+        const onlineCount = machines.filter((m) => m.status === 'online').length;
+        res.json({
+            machines,
+            summary: {
+                totalMachines: machines.length,
+                onlineCount,
+                totalTokens,
+                totalCostVnd
+            }
+        });
+    });
+    app.get('/api/hub/services-catalog', (_req, res) => {
+        res.json({
+            services: buildServicesCatalog(manager),
+            combos: manager.getCombos().map((c) => ({ id: c.id, name: c.name, strategy: c.strategy, models: c.models }))
+        });
+    });
+    app.get('/api/hub/registration-policy', (_req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        res.json({ policy: security.getRegistrationPolicy(sqlite) });
+    });
+    app.put('/api/hub/registration-policy', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const policy = security.saveRegistrationPolicy(sqlite, req.body || {});
+        res.json({ success: true, policy });
+    });
+    app.get('/api/hub/pricing', (_req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        res.json({ pricing: costCalculator_1.CostCalculator.getConfig(sqlite) });
+    });
+    app.put('/api/hub/pricing', (req, res) => {
+        const sqlite = manager.getStorage().getSqlite();
+        const pricing = costCalculator_1.CostCalculator.saveConfig(sqlite, req.body || {});
+        res.json({ success: true, pricing });
     });
     app.put('/api/hub/config', (req, res) => {
         const sqlite = manager.getStorage().getSqlite();

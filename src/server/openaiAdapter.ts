@@ -20,8 +20,9 @@ import { usageTracker } from '../usage/tracker';
 import { ModelFallbackManager } from '../services/modelFallback';
 import { ExternalProviderManager } from '../services/externalProviders';
 import { SmartRouter } from '../services/smartRouter';
-import { HubSecurityManager, hubSecurity } from '../services/hubSecurity';
+import { HubSecurityManager, hubSecurity, HubUser } from '../services/hubSecurity';
 import { ClientModeManager } from '../services/clientMode';
+import { CostCalculator } from '../services/costCalculator';
 import {
   parseAgyModelSpec,
   toAcpModelId,
@@ -964,7 +965,10 @@ export function createOpenAiRouter(
       const sqlite = manager.getStorage().getSqlite();
       const hubCfg = ClientModeManager.getConfig(sqlite);
       if (hubCfg.mode === 'client' && hubCfg.forwardOpenAiToServer && hubCfg.remoteServerUrl) {
-        const headers: Record<string, string> = { Accept: 'application/json' };
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          ...ClientModeManager.buildClientMachineHeaders()
+        };
         if (hubCfg.remoteClientKey) {
           headers['Authorization'] = `Bearer ${hubCfg.remoteClientKey}`;
         }
@@ -1075,13 +1079,95 @@ export function createOpenAiRouter(
       }
     } catch (_) {}
 
+    // Nếu request truyền Bearer Key của một User bị giới hạn dịch vụ -> chỉ liệt kê đúng model/combo Admin cho phép
+    let filteredList: any[] = modelList;
+    try {
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const tok = authHeader.slice(7).trim();
+        const keyRec = manager.getApiKeys().find((k) => k.key === tok);
+        if (keyRec) {
+          const sqlite = manager.getStorage().getSqlite();
+          const owner = hubSecurity.getUserByKeyId(sqlite, keyRec.id);
+          if (owner && owner.role !== 'admin') {
+            const comboByName = new Map(combos.map((c) => [c.name, c]));
+            filteredList = modelList.filter((m) => {
+              const comboObj = comboByName.get(m.id);
+              if (comboObj) {
+                return HubSecurityManager.isComboAllowedForUser(owner, comboObj);
+              }
+              return HubSecurityManager.isModelAllowedForUser(owner, m.id);
+            });
+          }
+        }
+      }
+    } catch (_) {}
+
     res.json({
       object: 'list',
-      data: modelList
+      data: filteredList
     });
   });
 
-  // Authentication Middleware for Virtual API Keys
+  // Helper ghi nhận Usage + Chi phí VNĐ/USD + Telemetry từng máy bền vững trong SQLite
+  const recordGatewayUsage = (
+    req: Request,
+    payload: {
+      profile: string;
+      email: string;
+      model: string;
+      costModelSpec?: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      latencyMs: number;
+      stream: boolean;
+    }
+  ): void => {
+    try {
+      const vk = (req as any).__sgVirtualKey;
+      const mach = (req as any).__sgMachine;
+      const reqUser = (req as any).__sgUser as HubUser | null | undefined;
+      const rawAuth = (req.headers['authorization'] || '').replace('Bearer ', '').trim();
+      const virtualKeyRef = vk?.id || (rawAuth ? rawAuth.slice(0, 64) : '');
+
+      usageTracker.record({
+        profile: payload.profile,
+        email: payload.email,
+        model: payload.model,
+        virtualKey: virtualKeyRef,
+        promptTokens: payload.promptTokens,
+        completionTokens: payload.completionTokens,
+        totalTokens: payload.totalTokens,
+        latencyMs: payload.latencyMs,
+        statusCode: 200,
+        stream: payload.stream
+      });
+
+      if (vk) {
+        const sqlite = manager.getStorage().getSqlite();
+        const machineInfo = mach || HubSecurityManager.extractMachineIdentity(req, vk.id);
+        hubSecurity.recordClientActivity(vk.id, vk.name, machineInfo.ip, '/v1/chat/completions', {
+          sqlite,
+          machineKey: machineInfo.machineKey,
+          machineName: machineInfo.machineName,
+          platform: machineInfo.platform,
+          userAgent: machineInfo.userAgent,
+          userId: reqUser?.id,
+          username: reqUser?.username,
+          model: payload.costModelSpec || payload.model,
+          promptTokens: payload.promptTokens,
+          completionTokens: payload.completionTokens,
+          totalTokens: payload.totalTokens,
+          incrementRequest: true
+        });
+      }
+    } catch {
+      /* lỗi thống kê không được làm hỏng response */
+    }
+  };
+
+  // Authentication Middleware for Virtual API Keys & User Quota/RBAC
   router.use((req: Request, res: Response, next: NextFunction) => {
     const keys = manager.getApiKeys();
     if (keys.length === 0) {
@@ -1119,7 +1205,49 @@ export function createOpenAiRouter(
 
     if (matched) {
       manager.touchApiKey(token);
-      hubSecurity.recordClientActivity(matched.id, matched.name, HubSecurityManager.getClientIp(req), `/v1${req.path}`);
+      const sqlite = manager.getStorage().getSqlite();
+      const linkedUser = hubSecurity.getUserByKeyId(sqlite, matched.id);
+      if (linkedUser && !linkedUser.enabled) {
+        res.status(403).json({
+          error: {
+            message: 'Tài khoản hoặc Client Key này đang bị khóa bởi Admin.',
+            type: 'invalid_request_error',
+            code: 'user_disabled'
+          }
+        });
+        return;
+      }
+      if (linkedUser && (linkedUser.budgetLimitVnd || 0) > 0) {
+        const billing = hubSecurity.getUserBillingSummary(sqlite, linkedUser.id);
+        if (billing.costVnd >= (linkedUser.budgetLimitVnd || 0)) {
+          res.status(402).json({
+            error: {
+              message: `Tài khoản [${linkedUser.username}] đã đạt giới hạn chi phí (${billing.costVnd.toLocaleString('vi-VN')}đ / ${Number(linkedUser.budgetLimitVnd).toLocaleString('vi-VN')}đ). Liên hệ Admin để nâng hạn mức.`,
+              type: 'invalid_request_error',
+              code: 'budget_exceeded'
+            }
+          });
+          return;
+        }
+      }
+
+      const mach = HubSecurityManager.extractMachineIdentity(req, matched.id);
+      (req as any).__sgVirtualKey = matched;
+      (req as any).__sgUser = linkedUser || null;
+      (req as any).__sgMachine = mach;
+
+      // Đối với /chat/completions, tokens & chi phí sẽ được ghi trong recordGatewayUsage() để tránh đếm 2 lần
+      if (req.path !== '/chat/completions') {
+        hubSecurity.recordClientActivity(matched.id, matched.name, mach.ip, `/v1${req.path}`, {
+          sqlite,
+          machineKey: mach.machineKey,
+          machineName: mach.machineName,
+          platform: mach.platform,
+          userAgent: mach.userAgent,
+          userId: linkedUser?.id,
+          username: linkedUser?.username
+        });
+      }
     }
     next();
   });
@@ -1145,7 +1273,8 @@ export function createOpenAiRouter(
       const hubCfg = ClientModeManager.getConfig(sqliteForHub);
       if (hubCfg.mode === 'client' && hubCfg.forwardOpenAiToServer && hubCfg.remoteServerUrl) {
         const headers: Record<string, string> = {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...ClientModeManager.buildClientMachineHeaders()
         };
         if (hubCfg.remoteClientKey) {
           headers['Authorization'] = `Bearer ${hubCfg.remoteClientKey}`;
@@ -1206,14 +1335,38 @@ export function createOpenAiRouter(
 
       // Check if requested model is a Model Combo or System Active Combo Override
       // Lưu ý: nếu client chỉ định đích danh `agy::<model>`, giữ nguyên để chạy thẳng qua Antigravity CLI chính chủ
-      const isDirectAgyRequest = parseAgyModelSpec(model).isAgy;
+      const reqUser = (req as any).__sgUser as HubUser | null | undefined;
+      const requestedModelRaw =
+        (model === 'default' || model === 'auto') && reqUser?.preferredModel
+          ? reqUser.preferredModel
+          : model;
+
+      const isDirectAgyRequest = parseAgyModelSpec(requestedModelRaw).isAgy;
       const combos = manager.getCombos();
-      let combo = isDirectAgyRequest
+      const explicitCombo = isDirectAgyRequest
         ? undefined
-        : combos.find((c) => c.name.toLowerCase() === model.toLowerCase());
+        : combos.find((c) => c.name.toLowerCase() === requestedModelRaw.toLowerCase());
+      let combo = explicitCombo;
       if (!combo && !isDirectAgyRequest) {
         // Nếu người dùng đã bật "Kích Hoạt Hệ Thống" cho một Combo, tự động điều phối qua Combo đó
-        combo = manager.getActiveSystemCombo() || undefined;
+        const sysCombo = manager.getActiveSystemCombo() || undefined;
+        if (
+          sysCombo &&
+          (!reqUser || reqUser.role === 'admin' || HubSecurityManager.isComboAllowedForUser(reqUser, sysCombo))
+        ) {
+          combo = sysCombo;
+        }
+      }
+
+      if (explicitCombo && reqUser && reqUser.role !== 'admin' && !HubSecurityManager.isComboAllowedForUser(reqUser, explicitCombo)) {
+        res.status(403).json({
+          error: {
+            message: `Combo [${explicitCombo.name}] không nằm trong danh sách dịch vụ Admin cấp cho tài khoản [${reqUser.username}].`,
+            type: 'invalid_request_error',
+            code: 'service_not_allowed'
+          }
+        });
+        return;
       }
 
       let modelCandidates: string[] = [];
@@ -1279,10 +1432,26 @@ export function createOpenAiRouter(
           }
         }
       } else if (isDirectAgyRequest) {
-        modelCandidates = [model];
+        modelCandidates = [requestedModelRaw];
       } else {
         const fallbackMgr = new ModelFallbackManager(manager);
-        modelCandidates = fallbackMgr.getFallbackChain(model);
+        modelCandidates = fallbackMgr.getFallbackChain(requestedModelRaw);
+      }
+
+      // Lọc modelCandidates theo đúng danh sách dịch vụ Admin đã cấp phép cho User này
+      if (reqUser && reqUser.role !== 'admin') {
+        const allowedCandidates = modelCandidates.filter((m) => HubSecurityManager.isModelAllowedForUser(reqUser, m));
+        if (allowedCandidates.length === 0) {
+          res.status(403).json({
+            error: {
+              message: `Dịch vụ của model [${requestedModelRaw}] chưa được Admin cấp phép cho tài khoản [${reqUser.username}].`,
+              type: 'invalid_request_error',
+              code: 'service_not_allowed'
+            }
+          });
+          return;
+        }
+        modelCandidates = allowedCandidates;
       }
 
       // Luôn ghi nhận Live Routing Trace thực tế cho Sơ Đồ Chuyển Động Định Tuyến Model
@@ -1600,23 +1769,17 @@ export function createOpenAiRouter(
                   });
                 }
 
-                // Thống kê sử dụng: ghi nhận theo tài khoản web đang phục vụ
-                try {
-                  usageTracker.record({
-                    profile: account.name,
-                    email: account.email || '',
-                    model: targetModel,
-                    virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
-                    promptTokens: dsUsage.prompt_tokens,
-                    completionTokens: dsUsage.completion_tokens,
-                    totalTokens: dsUsage.total_tokens,
-                    latencyMs: Date.now() - requestStartTime,
-                    statusCode: 200,
-                    stream
-                  });
-                } catch {
-                  /* lỗi thống kê không được làm hỏng response */
-                }
+                // Thống kê sử dụng: ghi nhận theo tài khoản web, máy và chi phí
+                recordGatewayUsage(req, {
+                  profile: account.name,
+                  email: account.email || '',
+                  model: targetModel,
+                  promptTokens: dsUsage.prompt_tokens,
+                  completionTokens: dsUsage.completion_tokens,
+                  totalTokens: dsUsage.total_tokens,
+                  latencyMs: Date.now() - requestStartTime,
+                  stream
+                });
                 return;
               } catch (err: any) {
                 if (dsClientGone || dsAbort.signal.aborted) return;
@@ -1968,16 +2131,14 @@ export function createOpenAiRouter(
               }
 
               rotator.setCurrentlyServing(agyRes.accountKey);
-              usageTracker.record({
+              recordGatewayUsage(req, {
                 profile: agyRes.accountKey,
                 email: agyRes.accountEmail,
                 model: targetModel,
-                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
                 promptTokens: agyRes.usage.promptTokens,
                 completionTokens: agyRes.usage.completionTokens,
                 totalTokens: agyRes.usage.totalTokens,
                 latencyMs: Date.now() - requestStartTime,
-                statusCode: 200,
                 stream: true
               });
               rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
@@ -2038,16 +2199,14 @@ export function createOpenAiRouter(
             });
 
             rotator.setCurrentlyServing(agyRes.accountKey);
-            usageTracker.record({
+            recordGatewayUsage(req, {
               profile: agyRes.accountKey,
               email: agyRes.accountEmail,
               model: targetModel,
-              virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
               promptTokens: agyRes.usage.promptTokens,
               completionTokens: agyRes.usage.completionTokens,
               totalTokens: agyRes.usage.totalTokens,
               latencyMs: Date.now() - requestStartTime,
-              statusCode: 200,
               stream: false
             });
             rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
@@ -2189,16 +2348,15 @@ export function createOpenAiRouter(
                 res.end();
                 const usedTok = providerTokens || 120;
                 rotator.recordSuccess(providerKey, usedTok);
-                usageTracker.record({
+                recordGatewayUsage(req, {
                   profile: providerKey,
                   email: extProv.name,
                   model: chosenExtModel,
-                  virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                  costModelSpec: `${extProv.id}::${chosenExtModel}`,
                   promptTokens: Math.round(usedTok * 0.4),
                   completionTokens: Math.round(usedTok * 0.6),
                   totalTokens: usedTok,
                   latencyMs: Date.now() - requestStartTime,
-                  statusCode: 200,
                   stream: true
                 });
                 if (routingTraceId) {
@@ -2224,16 +2382,15 @@ export function createOpenAiRouter(
               res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
               const usedTok = resJson.usage?.total_tokens || 150;
               rotator.recordSuccess(providerKey, usedTok);
-              usageTracker.record({
+              recordGatewayUsage(req, {
                 profile: providerKey,
                 email: extProv.name,
                 model: chosenExtModel,
-                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                costModelSpec: `${extProv.id}::${chosenExtModel}`,
                 promptTokens: resJson.usage?.prompt_tokens || Math.round(usedTok * 0.4),
                 completionTokens: resJson.usage?.completion_tokens || Math.round(usedTok * 0.6),
                 totalTokens: usedTok,
                 latencyMs: Date.now() - requestStartTime,
-                statusCode: 200,
                 stream: false
               });
               if (routingTraceId) {
@@ -2476,16 +2633,14 @@ export function createOpenAiRouter(
 
             // Record token usage
             const streamTotalTokens = streamPromptTokens + streamCompletionTokens;
-            usageTracker.record({
+            recordGatewayUsage(req, {
               profile: account,
               email: account,
               model: targetModel,
-              virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
               promptTokens: streamPromptTokens,
               completionTokens: streamCompletionTokens,
               totalTokens: streamTotalTokens,
               latencyMs: Date.now() - requestStartTime,
-              statusCode: 200,
               stream: true
             });
             rotator.recordSuccess(account, streamTotalTokens);
@@ -2597,16 +2752,14 @@ export function createOpenAiRouter(
           });
 
           // Record token usage
-          usageTracker.record({
+          recordGatewayUsage(req, {
             profile: accountUsed,
             email: accountUsed,
             model: targetModel,
-            virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
             promptTokens,
             completionTokens,
             totalTokens: nonStreamTotal,
             latencyMs: Date.now() - requestStartTime,
-            statusCode: 200,
             stream: false
           });
           rotator.recordSuccess(accountUsed, nonStreamTotal);
@@ -2722,16 +2875,15 @@ export function createOpenAiRouter(
                 res.end();
                 const usedTok = providerTokens || 120;
                 rotator.recordSuccess(providerKey, usedTok);
-                usageTracker.record({
+                recordGatewayUsage(req, {
                   profile: providerKey,
                   email: fallbackProvider.name,
                   model: fallbackBody.model,
-                  virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                  costModelSpec: `${fallbackProvider.id}::${fallbackBody.model}`,
                   promptTokens: Math.round(usedTok * 0.4),
                   completionTokens: Math.round(usedTok * 0.6),
                   totalTokens: usedTok,
                   latencyMs: Date.now() - requestStartTime,
-                  statusCode: 200,
                   stream: true
                 });
                 if (routingTraceId) {
@@ -2750,16 +2902,15 @@ export function createOpenAiRouter(
               res.setHeader('X-Model-Used', sanitizeHeaderValue(fallbackBody.model));
               const usedTok = data.usage?.total_tokens || 100;
               rotator.recordSuccess(providerKey, usedTok);
-              usageTracker.record({
+              recordGatewayUsage(req, {
                 profile: providerKey,
                 email: fallbackProvider.name,
                 model: fallbackBody.model,
-                virtualKey: (req.headers['authorization'] || '').replace('Bearer ', '').slice(0, 16),
+                costModelSpec: `${fallbackProvider.id}::${fallbackBody.model}`,
                 promptTokens: data.usage?.prompt_tokens || Math.round(usedTok * 0.4),
                 completionTokens: data.usage?.completion_tokens || Math.round(usedTok * 0.6),
                 totalTokens: usedTok,
                 latencyMs: Date.now() - requestStartTime,
-                statusCode: 200,
                 stream: false
               });
               if (routingTraceId) {

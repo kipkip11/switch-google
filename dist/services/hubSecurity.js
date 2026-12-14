@@ -5,10 +5,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.hubSecurity = exports.HubSecurityManager = exports.ADMIN_COOKIE_NAME = void 0;
 const crypto_1 = __importDefault(require("crypto"));
+const costCalculator_1 = require("./costCalculator");
 const SETTING_ADMIN_HASH = 'hub_admin_password_hash';
 const SETTING_ADMIN_LOCAL_BYPASS = 'hub_admin_local_bypass';
 const SETTING_KEY_SCOPES = 'hub_virtual_key_scopes';
 const SETTING_HUB_USERS = 'hub_users_accounts';
+const SETTING_REGISTRATION_POLICY = 'hub_registration_policy';
+const SETTING_MACHINE_TELEMETRY = 'hub_machine_telemetry';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const LOGIN_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_LOGIN_ATTEMPTS = 10;
@@ -110,13 +113,24 @@ class HubSecurityManager {
         }
     }
     static toSafeUser(u) {
+        const allowedServices = Array.isArray(u.allowedServices) && u.allowedServices.length > 0 ? u.allowedServices : ['*'];
+        const allowedCombos = Array.isArray(u.allowedCombos) && u.allowedCombos.length > 0 ? u.allowedCombos : ['*'];
+        const selectedServices = Array.isArray(u.selectedServices) && u.selectedServices.length > 0
+            ? u.selectedServices
+            : [...allowedServices];
         return {
             id: u.id,
             username: u.username,
+            displayName: u.displayName || u.username,
             role: u.role,
             enabled: u.enabled,
             allowTokenBroker: u.allowTokenBroker,
             linkedKeyId: u.linkedKeyId || null,
+            allowedServices,
+            allowedCombos,
+            selectedServices,
+            preferredModel: u.preferredModel || '',
+            budgetLimitVnd: Math.max(0, Number(u.budgetLimitVnd) || 0),
             createdAt: u.createdAt,
             lastLoginAt: u.lastLoginAt
         };
@@ -126,6 +140,63 @@ class HubSecurityManager {
     }
     getUserById(sqlite, userId) {
         return this.getUsers(sqlite).find((u) => u.id === userId) || null;
+    }
+    getUserByKeyId(sqlite, keyId) {
+        if (!keyId)
+            return null;
+        return this.getUsers(sqlite).find((u) => u.linkedKeyId === keyId) || null;
+    }
+    getRegistrationPolicy(sqlite) {
+        const defaults = {
+            allowSelfRegister: true,
+            autoApprove: true,
+            defaultAllowedServices: ['*'],
+            defaultAllowedCombos: ['*'],
+            defaultAllowTokenBroker: false,
+            defaultBudgetLimitVnd: 0
+        };
+        try {
+            const raw = sqlite.getSetting(SETTING_REGISTRATION_POLICY);
+            if (!raw)
+                return defaults;
+            const parsed = JSON.parse(raw);
+            return {
+                allowSelfRegister: parsed.allowSelfRegister !== false,
+                autoApprove: parsed.autoApprove !== false,
+                defaultAllowedServices: Array.isArray(parsed.defaultAllowedServices) && parsed.defaultAllowedServices.length > 0
+                    ? parsed.defaultAllowedServices
+                    : ['*'],
+                defaultAllowedCombos: Array.isArray(parsed.defaultAllowedCombos) && parsed.defaultAllowedCombos.length > 0
+                    ? parsed.defaultAllowedCombos
+                    : ['*'],
+                defaultAllowTokenBroker: Boolean(parsed.defaultAllowTokenBroker),
+                defaultBudgetLimitVnd: Math.max(0, Number(parsed.defaultBudgetLimitVnd) || 0)
+            };
+        }
+        catch {
+            return defaults;
+        }
+    }
+    saveRegistrationPolicy(sqlite, patch) {
+        const cur = this.getRegistrationPolicy(sqlite);
+        const next = {
+            allowSelfRegister: patch.allowSelfRegister !== undefined ? Boolean(patch.allowSelfRegister) : cur.allowSelfRegister,
+            autoApprove: patch.autoApprove !== undefined ? Boolean(patch.autoApprove) : cur.autoApprove,
+            defaultAllowedServices: Array.isArray(patch.defaultAllowedServices) && patch.defaultAllowedServices.length > 0
+                ? patch.defaultAllowedServices.map((s) => String(s).trim()).filter(Boolean)
+                : cur.defaultAllowedServices,
+            defaultAllowedCombos: Array.isArray(patch.defaultAllowedCombos) && patch.defaultAllowedCombos.length > 0
+                ? patch.defaultAllowedCombos.map((s) => String(s).trim()).filter(Boolean)
+                : cur.defaultAllowedCombos,
+            defaultAllowTokenBroker: patch.defaultAllowTokenBroker !== undefined
+                ? Boolean(patch.defaultAllowTokenBroker)
+                : cur.defaultAllowTokenBroker,
+            defaultBudgetLimitVnd: patch.defaultBudgetLimitVnd !== undefined
+                ? Math.max(0, Number(patch.defaultBudgetLimitVnd) || 0)
+                : cur.defaultBudgetLimitVnd
+        };
+        sqlite.setSetting(SETTING_REGISTRATION_POLICY, JSON.stringify(next));
+        return next;
     }
     createUser(sqlite, params) {
         const cleanUser = String(params.username || '').trim().toLowerCase();
@@ -141,14 +212,29 @@ class HubSecurityManager {
             throw new Error(`Tài khoản "${cleanUser}" đã tồn tại.`);
         }
         const role = params.role === 'admin' ? 'admin' : 'user';
+        const allowedServices = Array.isArray(params.allowedServices) && params.allowedServices.length > 0
+            ? params.allowedServices.map((s) => String(s).trim()).filter(Boolean)
+            : ['*'];
+        const allowedCombos = Array.isArray(params.allowedCombos) && params.allowedCombos.length > 0
+            ? params.allowedCombos.map((s) => String(s).trim()).filter(Boolean)
+            : ['*'];
+        const selectedServices = Array.isArray(params.selectedServices) && params.selectedServices.length > 0
+            ? params.selectedServices.map((s) => String(s).trim()).filter(Boolean)
+            : [...allowedServices];
         const user = {
             id: `usr_${Date.now().toString(36)}_${crypto_1.default.randomBytes(3).toString('hex')}`,
             username: cleanUser,
+            displayName: String(params.displayName || cleanUser).trim().slice(0, 60),
             passwordHash: HubSecurityManager.hashPassword(cleanPw),
             role,
-            enabled: true,
+            enabled: params.enabled !== undefined ? Boolean(params.enabled) : true,
             allowTokenBroker: Boolean(params.allowTokenBroker ?? (role === 'admin')),
             linkedKeyId: params.linkedKeyId || null,
+            allowedServices,
+            allowedCombos,
+            selectedServices,
+            preferredModel: String(params.preferredModel || '').trim(),
+            budgetLimitVnd: Math.max(0, Number(params.budgetLimitVnd) || 0),
             createdAt: Date.now()
         };
         users.push(user);
@@ -161,6 +247,9 @@ class HubSecurityManager {
         if (idx === -1)
             return null;
         const target = { ...users[idx] };
+        if (patch.displayName !== undefined) {
+            target.displayName = String(patch.displayName).trim().slice(0, 60) || target.username;
+        }
         if (patch.password !== undefined && String(patch.password).trim().length > 0) {
             const pw = String(patch.password).trim();
             if (pw.length < 4)
@@ -194,6 +283,32 @@ class HubSecurityManager {
         }
         if (patch.linkedKeyId !== undefined) {
             target.linkedKeyId = patch.linkedKeyId;
+        }
+        if (Array.isArray(patch.allowedServices)) {
+            const cleanAllowed = patch.allowedServices.map((s) => String(s).trim()).filter(Boolean);
+            target.allowedServices = cleanAllowed.length > 0 ? cleanAllowed : ['*'];
+            // Lọc selectedServices để không vượt quá allowedServices mới
+            if (!target.allowedServices.includes('*') && Array.isArray(target.selectedServices)) {
+                const filtered = target.selectedServices.filter((s) => target.allowedServices.includes(s));
+                target.selectedServices = filtered.length > 0 ? filtered : [...target.allowedServices];
+            }
+        }
+        if (Array.isArray(patch.allowedCombos)) {
+            const cleanCombos = patch.allowedCombos.map((s) => String(s).trim()).filter(Boolean);
+            target.allowedCombos = cleanCombos.length > 0 ? cleanCombos : ['*'];
+        }
+        if (Array.isArray(patch.selectedServices)) {
+            const allowed = target.allowedServices && target.allowedServices.length > 0 ? target.allowedServices : ['*'];
+            const cleanSel = patch.selectedServices
+                .map((s) => String(s).trim())
+                .filter((s) => s && (allowed.includes('*') || allowed.includes(s)));
+            target.selectedServices = cleanSel;
+        }
+        if (patch.preferredModel !== undefined) {
+            target.preferredModel = String(patch.preferredModel || '').trim();
+        }
+        if (patch.budgetLimitVnd !== undefined) {
+            target.budgetLimitVnd = Math.max(0, Number(patch.budgetLimitVnd) || 0);
         }
         users[idx] = target;
         this.saveUsers(sqlite, users);
@@ -385,14 +500,46 @@ class HubSecurityManager {
         if (!cfg.enabled) {
             return true;
         }
+        // Ưu tiên kiểm tra phiên đăng nhập hiện tại trước: nếu đang giữ session `user` trên localhost thì vẫn phải bị từ chối quyền Admin!
+        const sess = this.getRequestSession(sqlite, req);
+        if (sess) {
+            return sess.role === 'admin';
+        }
         if (cfg.allowLocalhostBypass && HubSecurityManager.isDirectLoopbackRequest(req)) {
             return true;
         }
-        const sess = this.getRequestSession(sqlite, req);
-        return Boolean(sess && sess.role === 'admin');
+        return false;
+    }
+    /**
+     * Kiểm tra một model cụ thể có thuộc danh sách dịch vụ Admin cấp cho User (và User đã chọn nếu bật lọc) hay không.
+     */
+    static isServiceAllowedForUser(user, serviceId) {
+        if (!user || user.role === 'admin')
+            return true;
+        const allowed = Array.isArray(user.allowedServices) && user.allowedServices.length > 0
+            ? user.allowedServices
+            : ['*'];
+        if (!allowed.includes('*') && !allowed.includes(serviceId)) {
+            return false;
+        }
+        return true;
+    }
+    static isModelAllowedForUser(user, modelSpec) {
+        if (!user || user.role === 'admin')
+            return true;
+        const serviceId = (0, costCalculator_1.resolveServiceIdFromModelSpec)(modelSpec);
+        return HubSecurityManager.isServiceAllowedForUser(user, serviceId);
+    }
+    static isComboAllowedForUser(user, combo) {
+        if (!user || user.role === 'admin')
+            return true;
+        const allowed = Array.isArray(user.allowedCombos) && user.allowedCombos.length > 0
+            ? user.allowedCombos
+            : ['*'];
+        return allowed.includes('*') || allowed.includes(combo.id) || allowed.includes(combo.name);
     }
     /* ======================================================================
-       VIRTUAL API KEY SCOPES & CLIENT TELEMETRY
+       VIRTUAL API KEY SCOPES & PERSISTENT MACHINE TELEMETRY
        ====================================================================== */
     getKeyScopesMap(sqlite) {
         try {
@@ -428,16 +575,156 @@ class HubSecurityManager {
             sqlite.setSetting(SETTING_KEY_SCOPES, JSON.stringify(map));
         }
     }
-    recordClientActivity(keyId, keyName, clientIp, reqPath) {
-        const existing = this.clientTelemetry.get(keyId);
-        this.clientTelemetry.set(keyId, {
+    static extractMachineIdentity(req, keyId) {
+        const ip = HubSecurityManager.getClientIp(req);
+        const headerMachine = String(req.headers['x-client-machine'] || req.headers['x-machine-name'] || '').trim();
+        const headerPlatform = String(req.headers['x-client-platform'] || '').trim();
+        const userAgent = String(req.headers['user-agent'] || '').trim().slice(0, 140);
+        const fallbackLabel = headerMachine || (ip === '127.0.0.1' || ip === '::1' ? 'localhost' : ip);
+        const machineKey = `${keyId}:${fallbackLabel}`.slice(0, 120);
+        return {
+            machineKey,
+            machineName: headerMachine || `Máy (${ip})`,
+            platform: headerPlatform || (userAgent.includes('Windows') ? 'win32' : userAgent.includes('Mac') ? 'darwin' : 'unknown'),
+            userAgent,
+            ip
+        };
+    }
+    loadPersistedMachines(sqlite) {
+        try {
+            const raw = sqlite.getSetting(SETTING_MACHINE_TELEMETRY);
+            if (!raw)
+                return {};
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        }
+        catch {
+            return {};
+        }
+    }
+    savePersistedMachines(sqlite, map) {
+        const entries = Object.values(map).sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, 200);
+        const trimmed = {};
+        for (const e of entries)
+            trimmed[e.machineKey] = e;
+        sqlite.setSetting(SETTING_MACHINE_TELEMETRY, JSON.stringify(trimmed));
+    }
+    recordClientActivity(keyId, keyName, clientIp, reqPath, options) {
+        const now = Date.now();
+        if (options?.incrementRequest !== false) {
+            const existing = this.clientTelemetry.get(keyId);
+            this.clientTelemetry.set(keyId, {
+                keyId,
+                keyName,
+                lastIp: clientIp,
+                lastPath: reqPath,
+                lastUsedAt: now,
+                requestCount: (existing?.requestCount || 0) + 1
+            });
+        }
+        if (!options?.sqlite)
+            return;
+        const sqlite = options.sqlite;
+        const machineKey = options.machineKey || `${keyId}:${clientIp}`;
+        const map = this.loadPersistedMachines(sqlite);
+        const cur = map[machineKey];
+        const pTok = Math.max(0, Number(options.promptTokens || 0));
+        const cTok = Math.max(0, Number(options.completionTokens || 0));
+        const tTok = Math.max(0, Number(options.totalTokens || (pTok + cTok)));
+        const cost = tTok > 0 && options.model
+            ? costCalculator_1.CostCalculator.calculateCost(sqlite, {
+                model: options.model,
+                promptTokens: pTok,
+                completionTokens: cTok,
+                totalTokens: tTok
+            })
+            : { costVnd: 0, costUsd: 0, serviceId: cur?.lastService || '' };
+        const owner = options.userId ? { id: options.userId, username: options.username || '' } : this.getUserByKeyId(sqlite, keyId);
+        map[machineKey] = {
+            machineKey,
+            machineName: options.machineName || cur?.machineName || `Máy (${clientIp})`,
+            platform: options.platform || cur?.platform || 'unknown',
+            userId: owner?.id || cur?.userId || null,
+            username: owner?.username || cur?.username || null,
             keyId,
-            keyName,
+            keyName: keyName || cur?.keyName || keyId,
             lastIp: clientIp,
-            lastPath: reqPath,
-            lastUsedAt: Date.now(),
-            requestCount: (existing?.requestCount || 0) + 1
-        });
+            userAgent: options.userAgent || cur?.userAgent || '',
+            lastPath: reqPath || cur?.lastPath || '/',
+            lastModel: options.model || cur?.lastModel || '',
+            lastService: options.model ? (0, costCalculator_1.resolveServiceIdFromModelSpec)(options.model) : (cur?.lastService || ''),
+            firstSeenAt: cur?.firstSeenAt || now,
+            lastUsedAt: now,
+            requestCount: (cur?.requestCount || 0) + (options.incrementRequest === false ? 0 : 1),
+            promptTokens: (cur?.promptTokens || 0) + pTok,
+            completionTokens: (cur?.completionTokens || 0) + cTok,
+            totalTokens: (cur?.totalTokens || 0) + tTok,
+            costVnd: Math.round(((cur?.costVnd || 0) + cost.costVnd) * 100) / 100,
+            costUsd: Math.round(((cur?.costUsd || 0) + cost.costUsd) * 1_000_000) / 1_000_000
+        };
+        this.savePersistedMachines(sqlite, map);
+    }
+    getMachineTelemetry(sqlite, filterUserId) {
+        const map = this.loadPersistedMachines(sqlite);
+        const now = Date.now();
+        let list = Object.values(map);
+        if (filterUserId) {
+            const user = this.getUserById(sqlite, filterUserId);
+            list = list.filter((m) => m.userId === filterUserId || (user?.linkedKeyId && m.keyId === user.linkedKeyId));
+        }
+        return list
+            .map((m) => {
+            const ageMs = now - (m.lastUsedAt || 0);
+            const status = ageMs < 5 * 60_000 ? 'online' : ageMs < 60 * 60_000 ? 'idle' : 'offline';
+            return { ...m, status };
+        })
+            .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+    }
+    getUserBillingSummary(sqlite, userId) {
+        const machines = this.getMachineTelemetry(sqlite, userId);
+        const user = this.getUserById(sqlite, userId);
+        // Kết hợp usage_logs cho các request có ghi exact virtualKey (nhưng ưu tiên tránh đếm trùng với machines nếu machines đã ghi)
+        // Thực tế recordClientActivity ghi trực tiếp từ các request /v1 đã hoàn tất + /api/client/* nên machines là nguồn chính xác theo máy!
+        let totalRequests = 0;
+        let promptTokens = 0;
+        let completionTokens = 0;
+        let totalTokens = 0;
+        let costVnd = 0;
+        let costUsd = 0;
+        let onlineMachinesCount = 0;
+        for (const m of machines) {
+            totalRequests += m.requestCount || 0;
+            promptTokens += m.promptTokens || 0;
+            completionTokens += m.completionTokens || 0;
+            totalTokens += m.totalTokens || 0;
+            costVnd += m.costVnd || 0;
+            costUsd += m.costUsd || 0;
+            if (m.status === 'online')
+                onlineMachinesCount += 1;
+        }
+        // Nếu chưa có bản ghi machine token (ví dụ log cũ từ usage_logs có virtualKey khớp linkedKeyId), fallback tính từ usage_logs
+        if (totalTokens === 0 && user?.linkedKeyId) {
+            const logs = sqlite.getUsageLogs(10000).filter((l) => l.virtualKey === user.linkedKeyId);
+            for (const l of logs) {
+                totalRequests += 1;
+                promptTokens += l.promptTokens || 0;
+                completionTokens += l.completionTokens || 0;
+                totalTokens += l.totalTokens || 0;
+                const c = costCalculator_1.CostCalculator.calculateCost(sqlite, l);
+                costVnd += c.costVnd;
+                costUsd += c.costUsd;
+            }
+        }
+        return {
+            totalRequests,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            costVnd: Math.round(costVnd * 100) / 100,
+            costUsd: Math.round(costUsd * 1_000_000) / 1_000_000,
+            machinesCount: machines.length,
+            onlineMachinesCount
+        };
     }
     getClientTelemetry() {
         return Array.from(this.clientTelemetry.values()).sort((a, b) => b.lastUsedAt - a.lastUsedAt);

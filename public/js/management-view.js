@@ -1164,8 +1164,111 @@
     if (clientBox) clientBox.style.display = mode === 'client' ? 'flex' : 'none';
   };
 
+  let cachedServicesCatalog = [];
+  let cachedCombosCatalog = [];
+  let cachedHubUsersList = [];
+  let currentEditingUserId = null;
+
+  async function ensureHubCatalogsLoaded() {
+    try {
+      const [catRes, priceRes] = await Promise.all([fetch('/api/hub/services-catalog'), fetch('/api/hub/pricing')]);
+      if (catRes.ok) {
+        const catData = await catRes.json();
+        cachedServicesCatalog = catData.services || [];
+        cachedCombosCatalog = catData.combos || [];
+      }
+      if (priceRes.ok) {
+        const priceData = await priceRes.json();
+        renderHubPricingGrid(priceData.pricing || {});
+      }
+    } catch (_) {}
+  }
+
+  function renderDefaultRegServicesBox(policy) {
+    const box = document.getElementById('hub-reg-default-services-box');
+    if (!box) return;
+    const esc = window.SG.escapeHtml;
+    const defs = Array.isArray(policy?.defaultAllowedServices) ? policy.defaultAllowedServices : ['*'];
+    const isAll = defs.includes('*');
+    const items = cachedServicesCatalog.map((s) => {
+      const checked = isAll || defs.includes(s.id);
+      return `<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--bg-surface);font-size:0.75rem;cursor:pointer;">` +
+        `<input type="checkbox" class="hub-reg-svc-cb" value="${esc(s.id)}" ${checked ? 'checked' : ''} />` +
+        `<span>${esc(s.name)}</span></label>`;
+    });
+    box.innerHTML =
+      `<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid var(--brand-border);border-radius:var(--radius-sm);background:var(--brand-soft);font-size:0.75rem;font-weight:600;cursor:pointer;">` +
+      `<input type="checkbox" id="hub-reg-svc-all" ${isAll ? 'checked' : ''} onchange="document.querySelectorAll('.hub-reg-svc-cb').forEach(cb=>cb.checked=this.checked)" />` +
+      `<span>Tất cả dịch vụ (*)</span></label>` +
+      items.join('');
+  }
+
+  function renderHubMachinesTable(machines) {
+    const tbody = document.getElementById('hub-machines-tbody');
+    const badge = document.getElementById('hub-machines-summary-badge');
+    if (!tbody) return;
+    const list = Array.isArray(machines) ? machines : [];
+    const totalCost = Math.round(list.reduce((a, m) => a + (m.costVnd || 0), 0));
+    const onlineCnt = list.filter((m) => m.status === 'online').length;
+    if (badge) badge.textContent = `${list.length} máy (${onlineCnt} online) · ${totalCost.toLocaleString('vi-VN')} đ`;
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Chưa ghi nhận máy nào gọi dịch vụ.</td></tr>';
+      return;
+    }
+    const esc = window.SG.escapeHtml;
+    tbody.innerHTML = list
+      .map((m) => {
+        const stBadge =
+          m.status === 'online'
+            ? '<span class="badge badge-success">Online</span>'
+            : m.status === 'idle'
+              ? '<span class="badge badge-neutral">Nghỉ</span>'
+              : '<span class="badge badge-neutral">Offline</span>';
+        return `
+          <tr>
+            <td>${stBadge}</td>
+            <td><strong>${esc(m.machineName)}</strong><br/><span style="font-size:0.7rem;color:var(--text-muted);">${esc(m.lastIp)} · ${esc(m.platform || '')}</span></td>
+            <td><strong>${esc(m.username || '—')}</strong><br/><span style="font-size:0.7rem;color:var(--text-muted);">${esc(m.keyName || m.keyId)}</span></td>
+            <td style="font-family:var(--font-mono);font-size:0.74rem;">${esc(m.lastModel || m.lastPath || '—')}</td>
+            <td>${window.SG.formatTokens(m.totalTokens || 0)}<br/><span style="font-size:0.68rem;color:var(--text-muted);">In: ${window.SG.formatTokens(m.promptTokens || 0)} · Out: ${window.SG.formatTokens(m.completionTokens || 0)} (${m.requestCount || 0} req)</span></td>
+            <td><strong style="color:var(--brand);">${Math.round(m.costVnd || 0).toLocaleString('vi-VN')} đ</strong><br/><span style="font-size:0.68rem;color:var(--text-muted);">~$${Number(m.costUsd || 0).toFixed(4)}</span></td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  function renderHubPricingGrid(pricing) {
+    const grid = document.getElementById('hub-pricing-grid');
+    if (!grid) return;
+    const rates = pricing.serviceRates || {};
+    const esc = window.SG.escapeHtml;
+    const rows = cachedServicesCatalog.length > 0
+      ? cachedServicesCatalog.map((s) => ({ id: s.id, label: s.name, ...(rates[s.id] || { inputPer1MVnd: s.inputPer1MVnd, outputPer1MVnd: s.outputPer1MVnd }) }))
+      : Object.entries(rates).map(([id, r]) => ({ id, label: r.label || id, ...r }));
+
+    grid.innerHTML = rows
+      .map(
+        (r) => `
+          <div style="padding:8px 10px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-subtle);display:flex;flex-direction:column;gap:6px;">
+            <strong style="font-size:0.76rem;color:var(--text-primary);">${esc(r.label || r.id)}</strong>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <label style="font-size:0.7rem;color:var(--text-muted);flex:1;">In (đ/1M):
+                <input type="number" class="input-control input-sm hub-price-in" data-svc="${esc(r.id)}" min="0" step="500" value="${Number(r.inputPer1MVnd || 0)}" style="width:100%;margin-top:2px;" />
+              </label>
+              <label style="font-size:0.7rem;color:var(--text-muted);flex:1;">Out (đ/1M):
+                <input type="number" class="input-control input-sm hub-price-out" data-svc="${esc(r.id)}" min="0" step="500" value="${Number(r.outputPer1MVnd || 0)}" style="width:100%;margin-top:2px;" />
+              </label>
+            </div>
+          </div>`
+      )
+      .join('');
+  }
+
   window.fetchHubConfig = async function () {
     try {
+      await ensureHubCatalogsLoaded();
       const res = await fetch('/api/hub/config');
       if (!res.ok) return;
       const data = await res.json();
@@ -1191,23 +1294,18 @@
       if (fwdCb) fwdCb.checked = data.forwardOpenAiToServer !== false;
       if (autoSyncCb) autoSyncCb.checked = Boolean(data.autoSyncToken);
 
-      const clientsBox = document.getElementById('hub-active-clients-list');
-      if (clientsBox) {
-        const list = data.activeClients || [];
-        if (list.length === 0) {
-          clientsBox.textContent = 'Chưa ghi nhận kết nối từ máy Client nào trong phiên này.';
-        } else {
-          const esc = window.SG.escapeHtml;
-          clientsBox.innerHTML = list
-            .map(
-              (c) =>
-                `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);margin-bottom:4px;background:var(--bg-subtle);">` +
-                `<span><strong>${esc(c.keyName)}</strong> · <code>${esc(c.lastIp)}</code> · <code>${esc(c.lastPath)}</code></span>` +
-                `<span>${c.requestCount} lượt · ${esc(new Date(c.lastUsedAt).toLocaleTimeString())}</span></div>`
-            )
-            .join('');
-        }
-      }
+      const reg = data.registrationPolicy || {};
+      const regAllowEl = document.getElementById('hub-reg-allow-self');
+      const regAutoEl = document.getElementById('hub-reg-auto-approve');
+      const regTokEl = document.getElementById('hub-reg-allow-token');
+      const regBudgetEl = document.getElementById('hub-reg-default-budget');
+      if (regAllowEl) regAllowEl.checked = reg.allowSelfRegister !== false;
+      if (regAutoEl) regAutoEl.checked = reg.autoApprove !== false;
+      if (regTokEl) regTokEl.checked = Boolean(reg.defaultAllowTokenBroker);
+      if (regBudgetEl) regBudgetEl.value = String(reg.defaultBudgetLimitVnd || 0);
+      renderDefaultRegServicesBox(reg);
+
+      renderHubMachinesTable(data.machines || []);
 
       const authBadge = document.getElementById('hub-admin-auth-badge');
       const bypassCb = document.getElementById('hub-admin-local-bypass');
@@ -1222,6 +1320,65 @@
       if (disableBtn) disableBtn.style.display = adminAuth.enabled ? '' : 'none';
       if (logoutBtn) logoutBtn.style.display = adminAuth.enabled ? '' : 'none';
     } catch (_) {}
+  };
+
+  window.saveHubRegistrationPolicy = async function () {
+    const allowSelfRegister = Boolean(document.getElementById('hub-reg-allow-self')?.checked);
+    const autoApprove = Boolean(document.getElementById('hub-reg-auto-approve')?.checked);
+    const defaultAllowTokenBroker = Boolean(document.getElementById('hub-reg-allow-token')?.checked);
+    const defaultBudgetLimitVnd = Math.max(0, Number(document.getElementById('hub-reg-default-budget')?.value) || 0);
+    const allChecked = Boolean(document.getElementById('hub-reg-svc-all')?.checked);
+    const checkedSvcs = [...document.querySelectorAll('.hub-reg-svc-cb:checked')].map((el) => el.value);
+    const defaultAllowedServices = allChecked || checkedSvcs.length === 0 ? ['*'] : checkedSvcs;
+    try {
+      const res = await fetch('/api/hub/registration-policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          allowSelfRegister,
+          autoApprove,
+          defaultAllowTokenBroker,
+          defaultBudgetLimitVnd,
+          defaultAllowedServices
+        })
+      });
+      if (res.ok) {
+        window.SG.toast('Đã lưu chính sách đăng ký & dịch vụ mặc định');
+        window.fetchHubConfig();
+      } else {
+        const err = await res.json();
+        window.SG.toast(err.error || 'Không thể lưu chính sách', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
+  window.saveHubPricingConfig = async function () {
+    const serviceRates = {};
+    document.querySelectorAll('.hub-price-in').forEach((inEl) => {
+      const svc = inEl.dataset.svc;
+      const outEl = document.querySelector(`.hub-price-out[data-svc="${svc}"]`);
+      if (svc) {
+        const inVal = Math.max(0, Number(inEl.value) || 0);
+        const outVal = Math.max(0, Number(outEl?.value) || 0);
+        serviceRates[svc] = { inputPer1MVnd: inVal, outputPer1MVnd: outVal, isFree: inVal === 0 && outVal === 0 };
+      }
+    });
+    try {
+      const res = await fetch('/api/hub/pricing', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serviceRates })
+      });
+      if (res.ok) {
+        window.SG.toast('Đã cập nhật bảng đơn giá dịch vụ');
+      } else {
+        window.SG.toast('Không thể lưu bảng đơn giá', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
   };
 
   window.saveHubNodeConfig = async function () {
@@ -1366,6 +1523,7 @@
       if (!res.ok) return;
       const data = await res.json();
       const users = data.users || [];
+      cachedHubUsersList = users;
       if (users.length === 0) {
         tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Chưa có tài khoản đăng nhập nào.</td></tr>';
         return;
@@ -1374,18 +1532,31 @@
       tbody.innerHTML = users
         .map((u) => {
           const safeId = window.SG.encodeArg(u.id);
+          const svcs = Array.isArray(u.allowedServices) ? u.allowedServices : ['*'];
+          const svcLabel = svcs.includes('*') ? 'Tất cả (*)' : `${svcs.length} dịch vụ`;
+          const bill = u.billing || {};
+          const costStr = `${Math.round(bill.costVnd || 0).toLocaleString('vi-VN')} đ`;
+          const limitStr = u.budgetLimitVnd > 0 ? ` / ${Number(u.budgetLimitVnd).toLocaleString('vi-VN')} đ` : '';
           return `
             <tr>
-              <td><strong>${esc(u.username)}</strong></td>
-              <td><span class="badge ${u.role === 'admin' ? 'badge-primary' : 'badge-neutral'}">${esc(u.role)}</span></td>
-              <td style="font-family: var(--font-mono); font-size: 0.75rem;">${esc(u.linkedKeyPreview || '—')}</td>
               <td>
-                <input type="checkbox" ${u.allowTokenBroker ? 'checked' : ''} onchange="toggleHubUserField(decodeURIComponent('${safeId}'), { allowTokenBroker: this.checked })" aria-label="Quyền Token Broker cho ${esc(u.username)}" />
+                <strong>${esc(u.username)}</strong>
+                ${u.linkedKeyPreview ? `<br/><span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted);">${esc(u.linkedKeyPreview)}</span>` : ''}
+              </td>
+              <td><span class="badge ${u.role === 'admin' ? 'badge-primary' : 'badge-neutral'}">${esc(u.role)}</span></td>
+              <td style="font-size:0.76rem;">
+                <span class="badge badge-neutral">${esc(svcLabel)}</span>
+                ${u.allowTokenBroker ? ' <span class="badge badge-success" title="Được lấy Token">Token</span>' : ''}
+              </td>
+              <td style="font-size:0.76rem;">
+                <strong style="color:var(--brand);">${costStr}</strong><span style="color:var(--text-muted);">${limitStr}</span>
+                <br/><span style="font-size:0.7rem;color:var(--text-muted);">${window.SG.formatTokens(bill.totalTokens || 0)} tok · ${bill.machinesCount || 0} máy</span>
               </td>
               <td>
                 <span class="badge ${u.enabled ? 'badge-success' : 'badge-danger'}">${u.enabled ? 'Hoạt động' : 'Đã khóa'}</span>
               </td>
-              <td style="display: flex; gap: 4px;">
+              <td style="display: flex; gap: 4px; flex-wrap: wrap;">
+                <button type="button" class="btn btn-xs" onclick="openUserAccessModal(decodeURIComponent('${safeId}'))">Phân quyền</button>
                 <button type="button" class="btn btn-xs" onclick="toggleHubUserField(decodeURIComponent('${safeId}'), { enabled: ${!u.enabled} })">${u.enabled ? 'Khóa' : 'Mở'}</button>
                 <button type="button" class="btn btn-danger btn-xs" onclick="deleteHubUser(decodeURIComponent('${safeId}'))">Xóa</button>
               </td>
@@ -1396,14 +1567,100 @@
     } catch (_) {}
   };
 
+  window.openUserAccessModal = async function (userId) {
+    await ensureHubCatalogsLoaded();
+    const user = cachedHubUsersList.find((u) => u.id === userId);
+    if (!user) return;
+    currentEditingUserId = userId;
+    const esc = window.SG.escapeHtml;
+    const titleEl = document.getElementById('modal-user-access-title');
+    const budgetEl = document.getElementById('edit-user-budget');
+    const tokCb = document.getElementById('edit-user-allow-token');
+    const svcBox = document.getElementById('edit-user-services-box');
+    const comboBox = document.getElementById('edit-user-combos-box');
+
+    if (titleEl) titleEl.textContent = `Phân quyền dịch vụ — ${user.username}`;
+    if (budgetEl) budgetEl.value = String(user.budgetLimitVnd || 0);
+    if (tokCb) tokCb.checked = Boolean(user.allowTokenBroker);
+
+    const allowedSvcs = Array.isArray(user.allowedServices) ? user.allowedServices : ['*'];
+    const allSvcs = allowedSvcs.includes('*');
+    if (svcBox) {
+      svcBox.innerHTML =
+        `<label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">` +
+        `<input type="checkbox" id="edit-user-svc-all" ${allSvcs ? 'checked' : ''} onchange="document.querySelectorAll('.edit-user-svc-cb').forEach(cb=>cb.checked=this.checked)" />` +
+        `<span>Tất cả dịch vụ (*)</span></label>` +
+        cachedServicesCatalog
+          .map(
+            (s) =>
+              `<label style="display:flex;align-items:center;gap:8px;font-size:0.78rem;cursor:pointer;">` +
+              `<input type="checkbox" class="edit-user-svc-cb" value="${esc(s.id)}" ${allSvcs || allowedSvcs.includes(s.id) ? 'checked' : ''} />` +
+              `<span>${esc(s.name)} ${s.ready ? '🟢' : '⚪'}</span></label>`
+          )
+          .join('');
+    }
+
+    const allowedCombos = Array.isArray(user.allowedCombos) ? user.allowedCombos : ['*'];
+    const allCombos = allowedCombos.includes('*');
+    if (comboBox) {
+      comboBox.innerHTML =
+        `<label style="display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;font-weight:600;cursor:pointer;">` +
+        `<input type="checkbox" id="edit-user-combo-all" ${allCombos ? 'checked' : ''} onchange="document.querySelectorAll('.edit-user-combo-cb').forEach(cb=>cb.checked=this.checked)" />` +
+        `<span>Tất cả Combos (*)</span></label>` +
+        cachedCombosCatalog
+          .map(
+            (c) =>
+              `<label style="display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;cursor:pointer;">` +
+              `<input type="checkbox" class="edit-user-combo-cb" value="${esc(c.id)}" ${allCombos || allowedCombos.includes(c.id) || allowedCombos.includes(c.name) ? 'checked' : ''} />` +
+              `<span>${esc(c.name)}</span></label>`
+          )
+          .join('');
+    }
+
+    window.openModalById('modal-user-access');
+  };
+
+  window.saveUserAccessModal = async function () {
+    if (!currentEditingUserId) return;
+    const budgetLimitVnd = Math.max(0, Number(document.getElementById('edit-user-budget')?.value) || 0);
+    const allowTokenBroker = Boolean(document.getElementById('edit-user-allow-token')?.checked);
+    const allSvcs = Boolean(document.getElementById('edit-user-svc-all')?.checked);
+    const pickedSvcs = [...document.querySelectorAll('.edit-user-svc-cb:checked')].map((el) => el.value);
+    const allowedServices = allSvcs || pickedSvcs.length === 0 ? ['*'] : pickedSvcs;
+
+    const allCombos = Boolean(document.getElementById('edit-user-combo-all')?.checked);
+    const pickedCombos = [...document.querySelectorAll('.edit-user-combo-cb:checked')].map((el) => el.value);
+    const allowedCombos = allCombos || pickedCombos.length === 0 ? ['*'] : pickedCombos;
+
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(currentEditingUserId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ budgetLimitVnd, allowTokenBroker, allowedServices, allowedCombos })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        window.SG.toast('Đã lưu phân quyền & ngân sách User');
+        window.closeModalById('modal-user-access');
+        window.fetchHubUsers();
+      } else {
+        window.SG.toast(data.error || 'Không thể lưu phân quyền', 'error');
+      }
+    } catch (err) {
+      window.SG.toast(`Lỗi kết nối: ${err.message}`, 'error');
+    }
+  };
+
   window.submitCreateHubUser = async function () {
     const uEl = document.getElementById('new-hub-username');
     const pEl = document.getElementById('new-hub-password');
     const rEl = document.getElementById('new-hub-role');
+    const bEl = document.getElementById('new-hub-budget');
     const tEl = document.getElementById('new-hub-allow-token');
     const username = uEl?.value.trim() || '';
     const password = pEl?.value || '';
     const role = rEl?.value || 'user';
+    const budgetLimitVnd = Math.max(0, Number(bEl?.value) || 0);
     const allowTokenBroker = Boolean(tEl?.checked);
     if (!username || !password) {
       return window.SG.toast('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu', 'error');
@@ -1412,12 +1669,13 @@
       const res = await fetch('/api/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, role, allowTokenBroker, autoCreateKey: role === 'user' })
+        body: JSON.stringify({ username, password, role, budgetLimitVnd, allowTokenBroker, autoCreateKey: role === 'user' })
       });
       const data = await res.json();
       if (res.ok) {
         if (uEl) uEl.value = '';
         if (pEl) pEl.value = '';
+        if (bEl) bEl.value = '';
         window.SG.toast(`Đã tạo tài khoản [${username}]${data.createdKey ? ' kèm Client Key riêng' : ''}`);
         window.fetchHubUsers();
         window.fetchApiKeys();

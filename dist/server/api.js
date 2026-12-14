@@ -61,6 +61,7 @@ const tunnelManager_1 = require("../services/tunnelManager");
 const agyCliProvider_1 = require("../services/agyCliProvider");
 const agyAcpPool_1 = require("../services/agyAcpPool");
 const hubSecurity_1 = require("../services/hubSecurity");
+const costCalculator_1 = require("../services/costCalculator");
 const hubRoutes_1 = require("./hubRoutes");
 const undici_1 = require("undici");
 const dns_1 = __importDefault(require("dns"));
@@ -270,7 +271,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
     app.use((req, res, next) => {
         res.header('Access-Control-Allow-Origin', '*');
         res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token');
+        res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Admin-Token, X-Session-Token, X-Client-Machine, X-Client-Platform');
         if (req.method === 'OPTIONS') {
             res.sendStatus(204);
             return;
@@ -466,7 +467,7 @@ function startApiServer(port = Number(process.env.PORT) || 1909) {
                 recent24hModelAccountMap[m][a].requests += 1;
             });
             const totalAllTokens = allLogs.reduce((acc, l) => acc + (l.totalTokens || 0), 0);
-            const totalCostVnd = Math.round((totalAllTokens / 1_000_000) * 9000);
+            const totalCostVnd = Math.round(allLogs.reduce((acc, l) => acc + costCalculator_1.CostCalculator.calculateCost(sqlite, l).costVnd, 0));
             const activeProfiles = manager.listProfiles().filter(p => !p.isBlockedAntigravity);
             const poolCapacity = Math.max(1, activeProfiles.length);
             const portStatuses = rotator.getPortStatuses();

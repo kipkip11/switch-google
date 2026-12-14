@@ -1,8 +1,12 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ClientModeManager = void 0;
 exports.normalizeBaseUrl = normalizeBaseUrl;
 exports.maskSecret = maskSecret;
+const os_1 = __importDefault(require("os"));
 const SETTING_HUB_CONFIG = 'hub_node_mode_config';
 function normalizeBaseUrl(raw) {
     const trimmed = String(raw || '').trim();
@@ -86,12 +90,28 @@ class ClientModeManager {
         sqlite.setSetting(SETTING_HUB_CONFIG, JSON.stringify(updated));
         return updated;
     }
+    static buildClientMachineHeaders() {
+        let hostname = 'client-node';
+        try {
+            hostname = os_1.default.hostname() || 'client-node';
+        }
+        catch {
+            // ignore
+        }
+        return {
+            'X-Client-Machine': hostname,
+            'X-Client-Platform': `${process.platform}/${process.arch}`
+        };
+    }
     static async testRemoteConnection(serverUrl, clientKey) {
         const base = normalizeBaseUrl(serverUrl);
         if (!base) {
             return { ok: false, status: 400, latencyMs: 0, error: 'Thiếu URL Máy Chủ (ví dụ: https://toke.hoangquoc.click).' };
         }
-        const headers = { Accept: 'application/json' };
+        const headers = {
+            Accept: 'application/json',
+            ...ClientModeManager.buildClientMachineHeaders()
+        };
         if (clientKey && clientKey.trim()) {
             headers['Authorization'] = `Bearer ${clientKey.trim()}`;
         }
@@ -149,7 +169,8 @@ class ClientModeManager {
                 method: 'GET',
                 headers: {
                     Authorization: `Bearer ${clientKey.trim()}`,
-                    Accept: 'application/json'
+                    Accept: 'application/json',
+                    ...ClientModeManager.buildClientMachineHeaders()
                 },
                 signal: AbortSignal.timeout(15000)
             });

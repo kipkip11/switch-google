@@ -1,3 +1,4 @@
+import os from 'os';
 import { SqliteStorage } from '../storage/sqliteStorage';
 
 const SETTING_HUB_CONFIG = 'hub_node_mode_config';
@@ -121,6 +122,19 @@ export class ClientModeManager {
     return updated;
   }
 
+  public static buildClientMachineHeaders(): Record<string, string> {
+    let hostname = 'client-node';
+    try {
+      hostname = os.hostname() || 'client-node';
+    } catch {
+      // ignore
+    }
+    return {
+      'X-Client-Machine': hostname,
+      'X-Client-Platform': `${process.platform}/${process.arch}`
+    };
+  }
+
   public static async testRemoteConnection(serverUrl: string, clientKey: string): Promise<{
     ok: boolean;
     status: number;
@@ -132,7 +146,10 @@ export class ClientModeManager {
     if (!base) {
       return { ok: false, status: 400, latencyMs: 0, error: 'Thiếu URL Máy Chủ (ví dụ: https://toke.hoangquoc.click).' };
     }
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...ClientModeManager.buildClientMachineHeaders()
+    };
     if (clientKey && clientKey.trim()) {
       headers['Authorization'] = `Bearer ${clientKey.trim()}`;
     }
@@ -194,7 +211,8 @@ export class ClientModeManager {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${clientKey.trim()}`,
-          Accept: 'application/json'
+          Accept: 'application/json',
+          ...ClientModeManager.buildClientMachineHeaders()
         },
         signal: AbortSignal.timeout(15000)
       });
