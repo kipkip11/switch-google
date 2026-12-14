@@ -664,12 +664,12 @@ function compactMessagesWindow(messages, maxNonSystem = 35) {
 }
 // Bộ nhớ tạm lưu thời điểm model bị cạn quota toàn cục (modelName -> hết hạn lúc timestamp)
 const exhaustedModelsCache = new Map();
-// Bộ nhớ Sticky Pinning: ghim model đang phục vụ phiên hội thoại/chuỗi tool để bảo toàn KV-Cache và không nhảy model giữa chừng
+// Bộ nhớ Sticky Pinning: ghim cặp (model + port/account) đang phục vụ phiên hội thoại/chuỗi tool để bảo toàn KV-Cache và giữ nguyên port trong cùng phiên
 const stickySessionModelCache = new Map();
 const STICKY_SESSION_TTL_MS = 20 * 60 * 1000;
 /**
  * Tạo khóa định danh ổn định cho một phiên hội thoại (conversation prefix) dựa trên system prompt + user message đầu tiên.
- * Các lượt gọi tool nối tiếp trong cùng 1 phiên sẽ luôn ra cùng sessionKey -> ghim đúng 1 model.
+ * Các lượt gọi nối tiếp trong cùng 1 phiên sẽ luôn ra cùng sessionKey -> ghim đúng model & port.
  */
 function computeStickySessionKey(comboId, messages) {
     if (!Array.isArray(messages) || messages.length === 0)
@@ -684,17 +684,20 @@ function computeStickySessionKey(comboId, messages) {
     return hash;
 }
 /**
- * Kiểm tra xem request hiện tại có đang nằm trong chuỗi tool calling hoặc hội thoại nhiều lượt hay không.
+ * Kiểm tra xem request hiện tại có đang nằm trong chuỗi tool calling hoặc hội thoại nhiều lượt (đã có lượt trả lời trước) hay không.
  */
 function isMidToolOrMultiTurnConversation(messages) {
-    if (!Array.isArray(messages) || messages.length < 3)
+    if (!Array.isArray(messages) || messages.length < 2)
         return false;
     const last = messages[messages.length - 1];
     if (last && last.role === 'tool')
         return true;
-    return messages.some((m) => m && (m.role === 'tool' || (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0)));
+    return messages.some((m) => m &&
+        (m.role === 'tool' ||
+            m.role === 'assistant' ||
+            (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)));
 }
-function getStickyPinnedModel(sessionKey, allowedModels) {
+function getStickyPinnedEntry(sessionKey, allowedModels) {
     if (!sessionKey)
         return null;
     const entry = stickySessionModelCache.get(sessionKey);
@@ -704,14 +707,18 @@ function getStickyPinnedModel(sessionKey, allowedModels) {
         stickySessionModelCache.delete(sessionKey);
         return null;
     }
-    if (!allowedModels.includes(entry.model))
+    if (allowedModels.length > 0 && !allowedModels.includes(entry.model))
         return null;
-    return entry.model;
+    return { model: entry.model, accountKey: entry.accountKey || null };
 }
-function setStickyPinnedModel(sessionKey, model) {
+function setStickyPinnedModel(sessionKey, model, accountKey) {
     if (!sessionKey || !model)
         return;
-    stickySessionModelCache.set(sessionKey, { model, updatedAt: Date.now() });
+    stickySessionModelCache.set(sessionKey, {
+        model,
+        accountKey: accountKey || null,
+        updatedAt: Date.now()
+    });
     // Dọn bớt nếu cache quá lớn
     if (stickySessionModelCache.size > 500) {
         const now = Date.now();
@@ -721,6 +728,15 @@ function setStickyPinnedModel(sessionKey, model) {
             }
         }
     }
+}
+function isLikelyNonGoogleThirdPartyModel(modelSpec) {
+    const { providerId, modelName } = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(modelSpec);
+    if (providerId) {
+        const pid = providerId.toLowerCase();
+        return pid !== 'google' && pid !== 'google_official';
+    }
+    const clean = (modelName || '').toLowerCase();
+    return /^(gpt-|o1-|o3-|o4-|chatgpt-|deepseek|qwen|llama|grok|mistral|mixtral|yi-|command-|ernie-|glm-|kimi-|moonshot-)/.test(clean);
 }
 function clearRoutingCachesForTesting() {
     exhaustedModelsCache.clear();
@@ -1289,7 +1305,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const chosen = combo.activeModel && combo.models.includes(combo.activeModel) ? combo.activeModel : combo.models[0];
                     const remaining = combo.models.filter((m) => m !== chosen);
                     modelCandidates = [chosen, ...remaining];
-                    // Chỉ xoay lượt khi KHÔNG đang nằm giữa chuỗi tool calling đã ghim
+                    // Chỉ xoay lượt khi KHÔNG đang nằm giữa phiên hội thoại đang ghim
                     if (!stickyPinningEnabled || !isMidToolOrMultiTurnConversation(messages)) {
                         const nextIdx = (combo.models.indexOf(chosen) + 1) % combo.models.length;
                         setImmediate(() => {
@@ -1306,14 +1322,6 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const remaining = combo.models.filter((m) => m !== chosen);
                     modelCandidates = [chosen, ...remaining];
                 }
-                // Sticky Pinning: Nếu phiên hội thoại/chuỗi tool đã ghim 1 model còn khỏe (chưa cạn quota), giữ nguyên model đó lên đầu để bảo toàn KV-Cache & không làm model mất mạch
-                if (stickyPinningEnabled && stickySessionKey && isMidToolOrMultiTurnConversation(messages)) {
-                    const pinned = getStickyPinnedModel(stickySessionKey, modelCandidates);
-                    if (pinned && (exhaustedModelsCache.get(pinned) || 0) <= nowTs) {
-                        modelCandidates = [pinned, ...modelCandidates.filter((m) => m !== pinned)];
-                        console.log(`[StickyPinning] 📌 Giữ nguyên model [${pinned}] cho chuỗi hội thoại/tool của Combo "${combo.name}" (bảo toàn KV-Cache)`);
-                    }
-                }
             }
             else if (isDirectAgyRequest) {
                 modelCandidates = [requestedModelRaw];
@@ -1321,6 +1329,14 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             else {
                 const fallbackMgr = new modelFallback_1.ModelFallbackManager(manager);
                 modelCandidates = fallbackMgr.getFallbackChain(requestedModelRaw);
+            }
+            // Sticky Pinning: Nếu phiên hội thoại/chuỗi tool đã ghim cặp (model + port) còn khỏe, giữ nguyên model + port đó để bảo toàn KV-Cache
+            const stickyEntry = stickyPinningEnabled && stickySessionKey && isMidToolOrMultiTurnConversation(messages)
+                ? getStickyPinnedEntry(stickySessionKey, combo?.models || modelCandidates)
+                : null;
+            if (combo && stickyEntry && (exhaustedModelsCache.get(stickyEntry.model) || 0) <= nowTs) {
+                modelCandidates = [stickyEntry.model, ...modelCandidates.filter((m) => m !== stickyEntry.model)];
+                console.log(`[StickyPinning] 📌 Giữ nguyên model [${stickyEntry.model}]${stickyEntry.accountKey ? ` · port [${stickyEntry.accountKey}]` : ''} cho phiên của Combo "${combo.name}" (bảo toàn KV-Cache)`);
             }
             // Lọc modelCandidates theo đúng danh sách dịch vụ Admin đã cấp phép cho User này
             if (reqUser && reqUser.role !== 'admin') {
@@ -1373,14 +1389,14 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             if (dedupedCandidates.length > 0) {
                 modelCandidates = dedupedCandidates;
             }
-            // Đưa các model đang bị cạn quota toàn cục hoặc External Provider đang cooldown xuống cuối danh sách ưu tiên
+            // Đưa các model đang bị cạn quota toàn cục hoặc tất cả External Provider chứa model đó đang cooldown xuống cuối danh sách ưu tiên
             const readyModels = [];
             const exhaustedModels = [];
             for (const m of modelCandidates) {
-                const extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, m);
-                const extCooldownKey = extResolved ? `ext:${extResolved.provider.id}:${extResolved.modelName}` : null;
+                const extMatches = externalProviders_1.ExternalProviderManager.resolveAllProvidersForModel(sqlite, m);
                 const isModelExhausted = (exhaustedModelsCache.get(m) || 0) > nowTs;
-                const isExtExhausted = extCooldownKey ? (exhaustedModelsCache.get(extCooldownKey) || 0) > nowTs : false;
+                const isExtExhausted = extMatches.length > 0 &&
+                    extMatches.every((em) => (exhaustedModelsCache.get(`ext:${em.provider.id}:${em.modelName}`) || 0) > nowTs);
                 if (isModelExhausted || isExtExhausted) {
                     exhaustedModels.push(m);
                 }
@@ -1412,6 +1428,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
             let lastError = null;
             const triedExternalProviderModels = new Set();
             for (const targetModel of modelCandidates) {
+                const sessionPreferredAccount = stickyEntry && stickyEntry.model === targetModel ? stickyEntry.accountKey || null : null;
                 /* ===== 0. DeepSeek Web — tài khoản web đăng nhập tay (deepseek_web::default | deepseek_web::expert) =====
                  * Bất biến (spec): KHÔNG rơi xuống OpenRouter/Meta/Google khi phiên web hết hạn.
                  * Hết phiên -> 401 "DeepSeek Web session expired, re-login required".
@@ -1491,17 +1508,18 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const dsPrompt = buildDsPrompt();
                     const dsCompletionId = `chatcmpl-dsweb-${Date.now()}`;
                     const dsCreated = Math.floor(Date.now() / 1000);
-                    // Nếu bật Cố Định vào đúng cổng DeepSeek Web (dsAccounts.length === 1), giữ nguyên tài khoản đó.
-                    // Nếu đang bật Dự Phòng, ưu tiên cổng mặc định lên đầu; ngược lại xoay vòng để chia tải.
-                    let orderedAccounts = dsAccounts;
-                    if (dsAccounts.length > 1) {
-                        if (rotCfgForDs.strategy === 'fallback' && pinnedDs) {
-                            orderedAccounts = [pinnedDs, ...dsAccounts.filter((a) => a.name !== pinnedDs.name)];
-                        }
-                        else {
-                            const rotationStart = Date.now() % dsAccounts.length;
-                            orderedAccounts = [...dsAccounts.slice(rotationStart), ...dsAccounts.slice(0, rotationStart)];
-                        }
+                    // Áp dụng đầy đủ chiến lược Switch (round-robin, least-traffic, fallback, fixed, requestsPerTurn & Sticky Session)
+                    const orderedDsKeys = rotator.orderPoolPortKeys('deepseek_web', dsAccounts.map((a) => a.name), { preferredAccount: sessionPreferredAccount });
+                    const dsByName = new Map(dsAccounts.map((a) => [a.name, a]));
+                    const orderedAccounts = orderedDsKeys.map((k) => dsByName.get(k)).filter(Boolean);
+                    if (orderedAccounts.length === 0) {
+                        return res.status(429).json({
+                            error: {
+                                message: 'Các cổng DeepSeek Web chứa model này đang tạm nghỉ cooldown hoặc bị tắt.',
+                                type: 'rate_limit_error',
+                                code: 'deepseek_web_cooldown'
+                            }
+                        });
                     }
                     const dsAbort = new AbortController();
                     let dsClientGone = false;
@@ -1661,7 +1679,9 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                         usage: dsUsage
                                     });
                                 }
-                                // Thống kê sử dụng: ghi nhận theo tài khoản web, máy và chi phí
+                                // Thống kê sử dụng: ghi nhận theo tài khoản web, máy và chi phí + giữ lượt/phiên
+                                rotator.recordPoolPortSuccess('deepseek_web', account.name, dsUsage.total_tokens);
+                                setStickyPinnedModel(stickySessionKey, targetModel, account.name);
                                 recordGatewayUsage(req, {
                                     profile: account.name,
                                     email: account.email || '',
@@ -1766,6 +1786,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     const previewRot = {
                         strategy: rotCfgAgy.strategy,
                         activeAccountKey: activeProfileName,
+                        preferredAccountKey: sessionPreferredAccount,
                         requestsPerTurn: rotCfgAgy.requestsPerTurn,
                         tokensPerTurn: rotCfgAgy.tokensPerTurn,
                         tokensByAccount: usageStatsPreview.tokensByAccount,
@@ -1798,6 +1819,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                     rotation: {
                                         strategy: rotCfg.strategy,
                                         activeAccountKey: activeProfileName,
+                                        preferredAccountKey: sessionPreferredAccount,
                                         requestsPerTurn: rotCfg.requestsPerTurn,
                                         tokensPerTurn: rotCfg.tokensPerTurn,
                                         tokensByAccount: usageStats.tokensByAccount,
@@ -2007,7 +2029,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                 stream: true
                             });
                             rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
-                            setStickyPinnedModel(stickySessionKey, targetModel);
+                            setStickyPinnedModel(stickySessionKey, targetModel, agyRes.accountKey);
                             smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                             if (routingTraceId) {
                                 smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
@@ -2069,7 +2091,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             stream: false
                         });
                         rotator.recordSuccess(agyRes.accountKey, agyRes.usage.totalTokens);
-                        setStickyPinnedModel(stickySessionKey, targetModel);
+                        setStickyPinnedModel(stickySessionKey, targetModel, agyRes.accountKey);
                         smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                         if (routingTraceId) {
                             smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
@@ -2114,7 +2136,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                         res.off('close', onClientClose);
                     }
                 }
-                // 1. Kiểm tra xem targetModel có khớp External Provider đang kích hoạt không (hỗ trợ chuẩn "providerId::model" & khớp chính xác)
+                // 1. Tìm TOÀN BỘ các External Provider ports chứa targetModel (hỗ trợ "providerId::model" & nhiều port cùng chứa 1 model)
                 const rotCfgExt = rotator.getRotationConfig();
                 const pinnedExtId = activeProfileName && activeProfileName.startsWith('ext:') ? activeProfileName.slice(4) : null;
                 const allActiveExt = externalProviders_1.ExternalProviderManager.getActiveFallbackProviders(sqlite);
@@ -2134,104 +2156,195 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                         continue;
                     }
                 }
-                let extResolved = externalProviders_1.ExternalProviderManager.resolveProviderForModel(sqlite, targetModel, {
+                let extCandidates = externalProviders_1.ExternalProviderManager.resolveAllProvidersForModel(sqlite, targetModel, {
                     preferredProviderId: rotCfgExt.strategy === 'fixed' || rotCfgExt.strategy === 'fallback' ? pinnedExtId : null,
                     excludeProviderIds: disabledExtIds
                 });
-                if (!extResolved && !combo && !strictOfficialOnly && pinnedExtId && !disabledExtIds.includes(pinnedExtId)) {
+                if (extCandidates.length === 0 && !combo && !strictOfficialOnly && pinnedExtId && !disabledExtIds.includes(pinnedExtId)) {
                     const fallbackActiveProv = allActiveExt.find((p) => p.id === pinnedExtId);
                     if (fallbackActiveProv) {
                         const { modelName } = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
                         const chosenModel = fallbackActiveProv.models.includes(modelName)
                             ? modelName
                             : (fallbackActiveProv.models[0] || modelName);
-                        extResolved = { provider: fallbackActiveProv, modelName: chosenModel };
+                        extCandidates = [{ provider: fallbackActiveProv, modelName: chosenModel }];
                     }
                 }
-                if (extResolved) {
-                    const extProv = extResolved.provider;
-                    const chosenExtModel = extResolved.modelName;
-                    const providerKey = `ext:${extProv.id}`;
-                    const extModelKey = `ext:${extProv.id}:${chosenExtModel}`;
-                    triedExternalProviderModels.add(extModelKey);
-                    // Tôn trọng cooldown của từng cặp (provider, model) để không bắn lặp vào endpoint vừa bị 429
-                    const extCooldownUntil = exhaustedModelsCache.get(extModelKey) || 0;
-                    if (extCooldownUntil > Date.now() && modelCandidates.length > 1 && readyModels.length > 0) {
-                        const remainSec = Math.ceil((extCooldownUntil - Date.now()) / 1000);
-                        console.log(`[Cooldown] ⏳ Bỏ qua tạm thời [${extProv.name} :: ${chosenExtModel}] (đang nghỉ ${remainSec}s)`);
-                        continue;
+                if (extCandidates.length > 0) {
+                    const parsedExtScope = externalProviders_1.ExternalProviderManager.parseProviderModelSpec(targetModel);
+                    const extPoolScope = `ext_model:${(parsedExtScope.modelName || targetModel).toLowerCase()}`;
+                    const candidateByPortKey = new Map(extCandidates.map((c) => [`ext:${c.provider.id}`, c]));
+                    const usageTokensMap = tracker_1.usageTracker.getStats().tokensByAccount || {};
+                    const tokensByExtKey = {};
+                    for (const c of extCandidates) {
+                        const pk = `ext:${c.provider.id}`;
+                        tokensByExtKey[pk] = usageTokensMap[pk] ?? usageTokensMap[c.provider.name] ?? 0;
                     }
-                    console.log(`[Direct Routing] Chuyển tiếp model [${targetModel}] -> [${extProv.name} :: ${chosenExtModel}] (${extProv.baseUrl}) [Full Context 100%]`);
-                    rotator.setCurrentlyServing(providerKey);
-                    try {
-                        const upstreamHeaders = {
-                            'Content-Type': 'application/json'
-                        };
-                        if (extProv.apiKey) {
-                            upstreamHeaders['Authorization'] = `Bearer ${extProv.apiKey}`;
+                    const nowExtTs = Date.now();
+                    const readyExtKeys = Array.from(candidateByPortKey.keys()).filter((pk) => {
+                        const c = candidateByPortKey.get(pk);
+                        return (exhaustedModelsCache.get(`ext:${c.provider.id}:${c.modelName}`) || 0) <= nowExtTs;
+                    });
+                    const coolingExtKeys = Array.from(candidateByPortKey.keys()).filter((pk) => !readyExtKeys.includes(pk));
+                    let orderedExtKeys;
+                    if (rotCfgExt.strategy === 'fixed' && pinnedExtId && candidateByPortKey.has(`ext:${pinnedExtId}`)) {
+                        const pinnedKey = `ext:${pinnedExtId}`;
+                        const pinnedCand = candidateByPortKey.get(pinnedKey);
+                        const pinnedCooling = coolingExtKeys.includes(pinnedKey);
+                        if (pinnedCooling && modelCandidates.length > 1 && readyModels.length > 0) {
+                            continue;
                         }
-                        // Gửi NGUYÊN BẢN req.body (giữ 100% messages, system prompt, tools -> giữ trọn KV-Cache phía provider)
-                        const providerBody = {
-                            ...req.body,
-                            model: chosenExtModel
-                        };
-                        const normalizedBaseUrl = extProv.baseUrl.replace(/\/+$/, '');
-                        const proxyRes = await fetch(`${normalizedBaseUrl}/chat/completions`, {
-                            method: 'POST',
-                            headers: upstreamHeaders,
-                            body: JSON.stringify(providerBody)
+                        orderedExtKeys = rotator.orderPoolPortKeys(extPoolScope, [pinnedKey], {
+                            preferredAccount: sessionPreferredAccount,
+                            tokensByKey: tokensByExtKey
                         });
-                        if (!proxyRes.ok) {
-                            const errText = await proxyRes.text();
-                            const cooldownSec = proxyRes.status === 429 ? 60 : proxyRes.status >= 500 ? 30 : 20;
-                            rotator.markCooldown(providerKey, cooldownSec);
-                            exhaustedModelsCache.set(extModelKey, Date.now() + cooldownSec * 1000);
-                            const extHttpErr = new Error(`Provider ${extProv.name} (${chosenExtModel}) error: ${proxyRes.status} ${errText}`);
-                            extHttpErr.status = proxyRes.status;
-                            throw extHttpErr;
+                        if (orderedExtKeys.length === 0) {
+                            const msg = `Chế độ Cố Định: Cổng dịch vụ [${pinnedCand.provider.name}] đang trong cooldown hoặc bị rút cáp (không tự chuyển sang cổng khác).`;
+                            lastError = Object.assign(new Error(msg), { status: 429 });
+                            continue;
                         }
-                        // Thành công -> gỡ cooldown và cập nhật Sticky Pinning + SmartRouter telemetry
-                        exhaustedModelsCache.delete(extModelKey);
-                        exhaustedModelsCache.delete(targetModel);
-                        setStickyPinnedModel(stickySessionKey, targetModel);
-                        smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
-                        if (stream) {
-                            res.setHeader('Content-Type', 'text/event-stream');
-                            res.setHeader('Cache-Control', 'no-cache');
-                            res.setHeader('Connection', 'keep-alive');
-                            res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
-                            res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
-                            res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
-                            if (proxyRes.body) {
-                                const reader = proxyRes.body.getReader();
-                                let providerTokens = 0;
-                                while (true) {
-                                    const { done, value } = await reader.read();
-                                    if (done)
-                                        break;
-                                    res.write(value);
-                                    try {
-                                        const textChunk = new TextDecoder().decode(value);
-                                        const matches = textChunk.match(/"total_tokens":\s*(\d+)/);
-                                        if (matches && matches[1]) {
-                                            providerTokens = parseInt(matches[1], 10);
+                    }
+                    else if (readyExtKeys.length > 0) {
+                        orderedExtKeys = rotator.orderPoolPortKeys(extPoolScope, readyExtKeys, {
+                            preferredAccount: sessionPreferredAccount,
+                            tokensByKey: tokensByExtKey
+                        });
+                    }
+                    else {
+                        // Tất cả các port chứa model này đều đang cooldown (per-model) -> nhảy sang model khác nếu còn ứng viên khỏe
+                        if (modelCandidates.length > 1 && readyModels.length > 0) {
+                            continue;
+                        }
+                        orderedExtKeys = rotator.orderPoolPortKeys(extPoolScope, coolingExtKeys, {
+                            preferredAccount: sessionPreferredAccount,
+                            tokensByKey: tokensByExtKey
+                        });
+                    }
+                    let extHandled = false;
+                    for (let ei = 0; ei < orderedExtKeys.length; ei++) {
+                        const extResolved = candidateByPortKey.get(orderedExtKeys[ei]);
+                        if (!extResolved)
+                            continue;
+                        const extProv = extResolved.provider;
+                        const chosenExtModel = extResolved.modelName;
+                        const providerKey = `ext:${extProv.id}`;
+                        const extModelKey = `ext:${extProv.id}:${chosenExtModel}`;
+                        triedExternalProviderModels.add(extModelKey);
+                        // Tôn trọng cooldown của từng cặp (provider, model); chỉ skip nếu còn port khác hoặc model khác thay thế
+                        const extCooldownUntil = exhaustedModelsCache.get(extModelKey) || 0;
+                        const hasMorePortsOrModels = ei < orderedExtKeys.length - 1 || (modelCandidates.length > 1 && readyModels.length > 0);
+                        if (extCooldownUntil > Date.now() && hasMorePortsOrModels) {
+                            const remainSec = Math.ceil((extCooldownUntil - Date.now()) / 1000);
+                            console.log(`[Cooldown] ⏳ Bỏ qua tạm thời [${extProv.name} :: ${chosenExtModel}] (đang nghỉ ${remainSec}s)`);
+                            continue;
+                        }
+                        console.log(`[Direct Routing] Chuyển tiếp model [${targetModel}] -> [${extProv.name} :: ${chosenExtModel}] (${extProv.baseUrl}) [Full Context 100%]`);
+                        rotator.setCurrentlyServing(providerKey);
+                        try {
+                            const upstreamHeaders = {
+                                'Content-Type': 'application/json'
+                            };
+                            if (extProv.apiKey) {
+                                upstreamHeaders['Authorization'] = `Bearer ${extProv.apiKey}`;
+                            }
+                            // Gửi NGUYÊN BẢN req.body (giữ 100% messages, system prompt, tools -> giữ trọn KV-Cache phía provider)
+                            const providerBody = {
+                                ...req.body,
+                                model: chosenExtModel
+                            };
+                            const normalizedBaseUrl = extProv.baseUrl.replace(/\/+$/, '');
+                            const proxyRes = await fetch(`${normalizedBaseUrl}/chat/completions`, {
+                                method: 'POST',
+                                headers: upstreamHeaders,
+                                body: JSON.stringify(providerBody)
+                            });
+                            if (!proxyRes.ok) {
+                                const errText = await proxyRes.text();
+                                const cooldownSec = proxyRes.status === 429 ? 60 : proxyRes.status >= 500 ? 30 : 20;
+                                // Ghi nhận cooldown theo cặp (provider, model) để KHÔNG khóa nhầm các model khác chạy chung cổng Gateway (vd OpenRouter / DeepSeek)
+                                exhaustedModelsCache.set(extModelKey, Date.now() + cooldownSec * 1000);
+                                const extHttpErr = new Error(`Provider ${extProv.name} (${chosenExtModel}) error: ${proxyRes.status} ${errText}`);
+                                extHttpErr.status = proxyRes.status;
+                                throw extHttpErr;
+                            }
+                            // Thành công -> gỡ cooldown và cập nhật Sticky Pinning (Model + Port) + lượt/cursor & SmartRouter telemetry
+                            exhaustedModelsCache.delete(extModelKey);
+                            exhaustedModelsCache.delete(targetModel);
+                            setStickyPinnedModel(stickySessionKey, targetModel, providerKey);
+                            smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
+                            if (stream) {
+                                res.setHeader('Content-Type', 'text/event-stream');
+                                res.setHeader('Cache-Control', 'no-cache');
+                                res.setHeader('Connection', 'keep-alive');
+                                res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
+                                res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
+                                res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
+                                if (proxyRes.body) {
+                                    const reader = proxyRes.body.getReader();
+                                    let providerTokens = 0;
+                                    while (true) {
+                                        const { done, value } = await reader.read();
+                                        if (done)
+                                            break;
+                                        res.write(value);
+                                        try {
+                                            const textChunk = new TextDecoder().decode(value);
+                                            const matches = textChunk.match(/"total_tokens":\s*(\d+)/);
+                                            if (matches && matches[1]) {
+                                                providerTokens = parseInt(matches[1], 10);
+                                            }
                                         }
+                                        catch (_) { }
                                     }
-                                    catch (_) { }
+                                    res.end();
+                                    const usedTok = providerTokens || 120;
+                                    rotator.recordPoolPortSuccess(extPoolScope, providerKey, usedTok);
+                                    recordGatewayUsage(req, {
+                                        profile: providerKey,
+                                        email: extProv.name,
+                                        model: chosenExtModel,
+                                        costModelSpec: `${extProv.id}::${chosenExtModel}`,
+                                        promptTokens: Math.round(usedTok * 0.4),
+                                        completionTokens: Math.round(usedTok * 0.6),
+                                        totalTokens: usedTok,
+                                        latencyMs: Date.now() - requestStartTime,
+                                        stream: true
+                                    });
+                                    if (routingTraceId) {
+                                        smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
+                                            chosenModel: `${extProv.id}::${chosenExtModel}`,
+                                            latencyMs: Date.now() - requestStartTime,
+                                            status: targetModel === modelCandidates[0] ? 'success' : 'failover'
+                                        });
+                                    }
+                                    if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
+                                        setImmediate(() => {
+                                            try {
+                                                manager.setActiveModelInCombo(combo.id, targetModel);
+                                            }
+                                            catch (_) { }
+                                        });
+                                    }
                                 }
-                                res.end();
-                                const usedTok = providerTokens || 120;
-                                rotator.recordSuccess(providerKey, usedTok);
+                                return;
+                            }
+                            else {
+                                const resJson = await proxyRes.json();
+                                res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
+                                res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
+                                res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
+                                const usedTok = resJson.usage?.total_tokens || 150;
+                                rotator.recordPoolPortSuccess(extPoolScope, providerKey, usedTok);
                                 recordGatewayUsage(req, {
                                     profile: providerKey,
                                     email: extProv.name,
                                     model: chosenExtModel,
                                     costModelSpec: `${extProv.id}::${chosenExtModel}`,
-                                    promptTokens: Math.round(usedTok * 0.4),
-                                    completionTokens: Math.round(usedTok * 0.6),
+                                    promptTokens: resJson.usage?.prompt_tokens || Math.round(usedTok * 0.4),
+                                    completionTokens: resJson.usage?.completion_tokens || Math.round(usedTok * 0.6),
                                     totalTokens: usedTok,
                                     latencyMs: Date.now() - requestStartTime,
-                                    stream: true
+                                    stream: false
                                 });
                                 if (routingTraceId) {
                                     smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
@@ -2248,52 +2361,28 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                                         catch (_) { }
                                     });
                                 }
+                                res.json(resJson);
+                                return;
                             }
-                            return;
                         }
-                        else {
-                            const resJson = await proxyRes.json();
-                            res.setHeader('X-Account-Used', sanitizeHeaderValue(extProv.name));
-                            res.setHeader('X-Model-Used', sanitizeHeaderValue(chosenExtModel));
-                            res.setHeader('X-Route-Mode', strictOfficialOnly ? 'strict-official-external' : 'external');
-                            const usedTok = resJson.usage?.total_tokens || 150;
-                            rotator.recordSuccess(providerKey, usedTok);
-                            recordGatewayUsage(req, {
-                                profile: providerKey,
-                                email: extProv.name,
-                                model: chosenExtModel,
-                                costModelSpec: `${extProv.id}::${chosenExtModel}`,
-                                promptTokens: resJson.usage?.prompt_tokens || Math.round(usedTok * 0.4),
-                                completionTokens: resJson.usage?.completion_tokens || Math.round(usedTok * 0.6),
-                                totalTokens: usedTok,
-                                latencyMs: Date.now() - requestStartTime,
-                                stream: false
-                            });
-                            if (routingTraceId) {
-                                smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
-                                    chosenModel: `${extProv.id}::${chosenExtModel}`,
-                                    latencyMs: Date.now() - requestStartTime,
-                                    status: targetModel === modelCandidates[0] ? 'success' : 'failover'
-                                });
-                            }
-                            if (combo && combo.strategy === 'smart-routing' && combo.activeModel !== targetModel) {
-                                setImmediate(() => {
+                        catch (extErr) {
+                            lastError = extErr;
+                            smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
+                            if (res.headersSent) {
+                                if (!res.writableEnded) {
                                     try {
-                                        manager.setActiveModelInCombo(combo.id, targetModel);
+                                        res.end();
                                     }
                                     catch (_) { }
-                                });
+                                }
+                                return;
                             }
-                            res.json(resJson);
-                            return;
+                            console.warn(`[Failover] Dịch vụ mở rộng [${extProv.name}] lỗi với model [${targetModel}]: ${extErr.message}. Thử cổng/model kế tiếp...`);
                         }
                     }
-                    catch (extErr) {
-                        lastError = extErr;
-                        smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, false);
-                        console.warn(`[Failover] Dịch vụ mở rộng [${extProv.name}] lỗi với model [${targetModel}]: ${extErr.message}. Thử model kế tiếp...`);
+                    extHandled = true;
+                    if (extHandled)
                         continue;
-                    }
                 }
                 // 2. CHỐNG RÒ RỈ CLOUDCODE (STRICT SAFE MODE):
                 // Nếu Combo bật strictOfficialOnly=true:
@@ -2321,8 +2410,18 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                     lastError = Object.assign(new Error(msg), { status: 503 });
                     continue;
                 }
+                else if (isLikelyNonGoogleThirdPartyModel(targetModel)) {
+                    const msg = `[Direct Routing] Bỏ qua "${targetModel}" vì không có cổng External Provider nào chứa model này đang bật (không đẩy nhầm xuống cổng Google).`;
+                    console.warn(msg);
+                    lastError = Object.assign(new Error(msg), { status: 503 });
+                    continue;
+                }
+                const isExplicitGoogleOfficial = Boolean(parsedSpec.providerId && ['google', 'google_official'].includes(parsedSpec.providerId.toLowerCase()));
                 const actualModel = resolveUpstreamModel(targetModel);
-                const failoverOptions = strictOfficialOnly ? { allowedTypes: ['api_key'] } : undefined;
+                const failoverOptions = {
+                    ...(strictOfficialOnly || isExplicitGoogleOfficial ? { allowedTypes: ['api_key'] } : {}),
+                    preferredAccount: sessionPreferredAccount
+                };
                 try {
                     if (stream) {
                         // Streaming SSE response
@@ -2512,7 +2611,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                             stream: true
                         });
                         rotator.recordSuccess(account, streamTotalTokens);
-                        setStickyPinnedModel(stickySessionKey, targetModel);
+                        setStickyPinnedModel(stickySessionKey, targetModel, account);
                         smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                         if (routingTraceId) {
                             smartRouter_1.SmartRouter.updateTrace(routingTraceId, {
@@ -2619,7 +2718,7 @@ function createOpenAiRouter(manager, rotator, port = 1909, routerOptions) {
                         stream: false
                     });
                     rotator.recordSuccess(accountUsed, nonStreamTotal);
-                    setStickyPinnedModel(stickySessionKey, targetModel);
+                    setStickyPinnedModel(stickySessionKey, targetModel, accountUsed);
                     smartRouter_1.SmartRouter.recordModelOutcome(targetModel, Date.now() - requestStartTime, true);
                     if (routingTraceId) {
                         smartRouter_1.SmartRouter.updateTrace(routingTraceId, {

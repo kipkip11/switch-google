@@ -286,19 +286,17 @@ class ExternalProviderManager {
      *  - Đích danh: "providerId::modelName" (ví dụ: "google_ai_studio::gemini-2.5-pro") -> chỉ khớp đúng providerId đang bật.
      *  - Tên thuần: "modelName" -> chỉ khớp chính xác (case-insensitive) hoặc khớp hậu tố sau "/" (vd "deepseek-r1" khớp "deepseek/deepseek-r1"), KHÔNG dùng .includes() lỏng lẻo dễ định tuyến nhầm hãng.
      */
-    static resolveProviderForModel(sqlite, modelSpec, options) {
+    static resolveAllProvidersForModel(sqlite, modelSpec, options) {
         if (!modelSpec)
-            return null;
+            return [];
         const { providerId, modelName } = this.parseProviderModelSpec(modelSpec);
         if (!modelName)
-            return null;
+            return [];
         const excluded = new Set((options?.excludeProviderIds || []).map((id) => id.toLowerCase()));
         let activeList = this.getActiveFallbackProviders(sqlite).filter((p) => !excluded.has(p.id.toLowerCase()));
         if (providerId) {
             const exactProvider = activeList.find((p) => p.id.toLowerCase() === providerId.toLowerCase());
-            if (!exactProvider)
-                return null;
-            return { provider: exactProvider, modelName };
+            return exactProvider ? [{ provider: exactProvider, modelName }] : [];
         }
         if (options?.preferredProviderId) {
             const prefId = options.preferredProviderId.toLowerCase();
@@ -308,25 +306,36 @@ class ExternalProviderManager {
             }
         }
         const clean = modelName.toLowerCase();
+        const results = [];
+        const seenIds = new Set();
         // 1. Khớp chính xác tên model trong mảng models
         for (const p of activeList) {
+            if (seenIds.has(p.id))
+                continue;
             const matched = (p.models || []).find((m) => m.toLowerCase() === clean);
             if (matched) {
-                return { provider: p, modelName: matched };
+                seenIds.add(p.id);
+                results.push({ provider: p, modelName: matched });
             }
         }
         // 2. Khớp chính xác hậu tố sau dấu "/" (ví dụ "deepseek/deepseek-r1" với "deepseek-r1")
         for (const p of activeList) {
+            if (seenIds.has(p.id))
+                continue;
             const matched = (p.models || []).find((m) => {
                 const ml = m.toLowerCase();
                 const slashIdx = ml.lastIndexOf('/');
                 return slashIdx >= 0 && ml.slice(slashIdx + 1) === clean;
             });
             if (matched) {
-                return { provider: p, modelName: matched };
+                seenIds.add(p.id);
+                results.push({ provider: p, modelName: matched });
             }
         }
-        return null;
+        return results;
+    }
+    static resolveProviderForModel(sqlite, modelSpec, options) {
+        return this.resolveAllProvidersForModel(sqlite, modelSpec, options)[0] || null;
     }
     /**
      * Tìm Provider thích hợp nhất phục vụ một Model cụ thể (tương thích ngược)

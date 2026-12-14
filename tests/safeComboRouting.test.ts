@@ -405,4 +405,146 @@ describe('Model Combo Safe Routing (Strict Official Mode, Sticky Pinning, Provid
     expect(calledUrls[0]).toContain('prov-a.example.com');
     expect(calledUrls.some((u) => u.includes('prov-b.example.com'))).toBe(false);
   });
+
+  test('Combo xoay vòng (round-robin) & lưu phiên (stickyPinning) trên nhiều port cùng chứa 1 model + failover giữa các port đó', async () => {
+    const sqlite = storage.getSqlite();
+    ExternalProviderManager.saveProviders(sqlite, [
+      {
+        id: 'prov_1',
+        name: 'Port 1 (Model X)',
+        baseUrl: 'https://port1.example.com/v1',
+        apiKey: 'sk-1',
+        models: ['claude-3-7-sonnet'],
+        enabled: true,
+        priority: 1,
+        isFree: false
+      },
+      {
+        id: 'prov_2',
+        name: 'Port 2 (Model X)',
+        baseUrl: 'https://port2.example.com/v1',
+        apiKey: 'sk-2',
+        models: ['claude-3-7-sonnet'],
+        enabled: true,
+        priority: 2,
+        isFree: false
+      },
+      {
+        id: 'prov_other',
+        name: 'Port Khác (Không có Model X)',
+        baseUrl: 'https://other.example.com/v1',
+        apiKey: 'sk-3',
+        models: ['gpt-4o'],
+        enabled: true,
+        priority: 3,
+        isFree: false
+      }
+    ]);
+
+    const combo = manager.createCombo(
+      'SharedModelCombo',
+      'round-robin',
+      ['claude-3-7-sonnet'],
+      { strictOfficialOnly: true, stickyPinning: true }
+    );
+    manager.setSystemActiveCombo(combo.id, true);
+    rotator.setRotationConfig({ strategy: 'round-robin', requestsPerTurn: 1 });
+
+    const calledUrls: string[] = [];
+    let failPort1 = false;
+    global.fetch = jest.fn(async (url: any) => {
+      const u = String(url);
+      calledUrls.push(u);
+      if (failPort1 && u.includes('port1.example.com')) {
+        return { ok: false, status: 429, text: async () => 'rate limit' } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'chatcmpl-multiport',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+        })
+      } as any;
+    }) as any;
+
+    // Phiên 1 lượt đầu -> Port 1
+    const r1 = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'SharedModelCombo',
+      messages: [{ role: 'user', content: 'Session A question 1' }]
+    });
+    expect(r1.status).toBe(200);
+    expect(calledUrls[0]).toContain('port1.example.com');
+
+    // Phiên 2 mới hoàn toàn -> Xoay vòng sang Port 2 (KHÔNG đụng prov_other vì prov_other không có claude-3-7-sonnet)
+    const r2 = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'SharedModelCombo',
+      messages: [{ role: 'user', content: 'Session B question 1' }]
+    });
+    expect(r2.status).toBe(200);
+    expect(calledUrls[1]).toContain('port2.example.com');
+
+    // Tiếp nối Phiên 1 (hội thoại thường user -> assistant -> user, không có tool) -> Lưu phiên giữ nguyên Port 1!
+    const r1Follow = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'SharedModelCombo',
+      messages: [
+        { role: 'user', content: 'Session A question 1' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'Session A question 2' }
+      ]
+    });
+    expect(r1Follow.status).toBe(200);
+    expect(calledUrls[2]).toContain('port1.example.com');
+
+    // Nếu Port 1 gặp 429 -> tự failover ngay sang Port 2 (cùng chứa claude-3-7-sonnet)
+    failPort1 = true;
+    const r1Failover = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'SharedModelCombo',
+      messages: [
+        { role: 'user', content: 'Session A question 1' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'Session A question 3' }
+      ]
+    });
+    expect(r1Failover.status).toBe(200);
+    expect(calledUrls[3]).toContain('port1.example.com');
+    expect(calledUrls[4]).toContain('port2.example.com');
+    expect(calledUrls.some((u) => u.includes('other.example.com'))).toBe(false);
+  });
+
+  test('google_official::* luôn chỉ chạy cổng api_key ngay cả khi strictOfficialOnly=false', async () => {
+    manager.addDirectTokenProfile('oauth-risky-2', 'risky2@example.com', 'oauth-acc', 'oauth-ref', Date.now() + 3600000);
+    manager.addApiKeyProfile('google-official-key-2', 'AIzaSyFakeOfficialKey99999', 'official2@example.com');
+
+    const combo = manager.createCombo(
+      'OfficialEvenWhenPermissive',
+      'fallback',
+      ['google_official::gemini-2.5-pro'],
+      { strictOfficialOnly: false, stickyPinning: false }
+    );
+    manager.setSystemActiveCombo(combo.id, true);
+
+    let capturedUrl = '';
+    global.fetch = jest.fn(async (url: any) => {
+      capturedUrl = String(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'Official OK' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }
+        })
+      } as any;
+    }) as any;
+
+    const resp = await requestJson(server, 'POST', '/v1/chat/completions', {
+      model: 'OfficialEvenWhenPermissive',
+      messages: [{ role: 'user', content: 'Hi' }]
+    });
+    expect(resp.status).toBe(200);
+    expect(resp.headers['x-route-mode']).toBe('google-official-api');
+    expect(capturedUrl).toContain('generativelanguage.googleapis.com');
+  });
 });

@@ -432,6 +432,14 @@ class AgyAcpPool {
             }
             return [...available];
         }
+        // Lưu phiên hội thoại (Sticky Session): ưu tiên giữ đúng tài khoản đang phục vụ phiên trước
+        if (rotation?.preferredAccountKey) {
+            const prefIdx = available.findIndex((a) => a.key === rotation.preferredAccountKey);
+            if (prefIdx >= 0) {
+                const prefAcc = available[prefIdx];
+                return [prefAcc, ...available.slice(0, prefIdx), ...available.slice(prefIdx + 1)];
+            }
+        }
         // Kiểm tra Multi-turn (`requestsPerTurn > 1`): giữ nguyên tài khoản đang phục vụ trong lượt nếu chưa chạm ngưỡng
         const requestsPerTurn = Math.max(1, rotation?.requestsPerTurn || 1);
         const tokensPerTurn = Math.max(1, rotation?.tokensPerTurn || 50000);

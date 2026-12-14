@@ -52,6 +52,8 @@ class AccountRotator {
     currentTurnAccount = null;
     currentTurnRequests = 0;
     currentTurnTokens = 0;
+    poolCursors = new Map();
+    poolTurns = new Map();
     // Rate-Limit Guard: Chống gọi song song, giới hạn RPM mềm, giãn cách lượt gọi & circuit breaker
     inFlightCounts = new Map();
     recentRequestTimestamps = new Map();
@@ -174,6 +176,7 @@ class AccountRotator {
         this.currentTurnAccount = null;
         this.currentTurnRequests = 0;
         this.currentTurnTokens = 0;
+        this.poolTurns.clear();
     }
     toggleProfileDisabled(profileName, state) {
         const isCurrentlyDisabled = this.disabledProfiles.has(profileName);
@@ -182,6 +185,10 @@ class AccountRotator {
             this.disabledProfiles.add(profileName);
             if (this.currentTurnAccount === profileName) {
                 this.resetTurnState();
+            }
+            for (const [scope, t] of this.poolTurns.entries()) {
+                if (t.account === profileName)
+                    this.poolTurns.delete(scope);
             }
         }
         else {
@@ -194,6 +201,10 @@ class AccountRotator {
         this.stats.delete(profileName);
         if (this.disabledProfiles.delete(profileName)) {
             this.saveDisabledProfiles();
+        }
+        for (const [scope, t] of this.poolTurns.entries()) {
+            if (t.account === profileName)
+                this.poolTurns.delete(scope);
         }
         this.inFlightCounts.delete(profileName);
         this.recentRequestTimestamps.delete(profileName);
@@ -510,11 +521,95 @@ class AccountRotator {
         }
         return map;
     }
+    /**
+     * Sắp xếp danh sách port cùng chứa 1 model (External Provider ext:* hoặc DeepSeek Web)
+     * theo đúng chiến lược Switch (`round-robin`, `least-traffic`, `fallback`, `fixed`),
+     * tôn trọng `disabledProfiles`, cooldown, `requestsPerTurn` và `preferredAccount` (Lưu phiên).
+     */
+    orderPoolPortKeys(poolScopeKey, portKeys, options) {
+        if (!portKeys || portKeys.length === 0)
+            return [];
+        const now = Date.now();
+        const config = this.getRotationConfig();
+        const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
+        const isEligible = (key) => {
+            if (this.disabledProfiles.has(key))
+                return false;
+            const st = this.stats.get(key);
+            if (st?.isBanned)
+                return false;
+            if (st?.cooldownUntil && st.cooldownUntil > now)
+                return false;
+            if (quotaTracker_1.quotaTracker.getHealthScore(key) <= 0)
+                return false;
+            return true;
+        };
+        const eligible = portKeys.filter(isEligible);
+        if (eligible.length === 0)
+            return [];
+        // Chế độ Cố Định (fixed): nếu cổng mặc định nằm trong nhóm port chứa model này -> ghim duy nhất cổng đó
+        if (config.strategy === 'fixed' && activeName && portKeys.includes(activeName)) {
+            return eligible.includes(activeName) ? [activeName] : [];
+        }
+        // Lưu phiên hội thoại (Sticky Session): ưu tiên giữ đúng cổng đang phục vụ phiên
+        if (options?.preferredAccount && eligible.includes(options.preferredAccount)) {
+            return [options.preferredAccount, ...eligible.filter((k) => k !== options.preferredAccount)];
+        }
+        // Chế độ Dự phòng (fallback): ưu tiên cổng mặc định (nếu có trong nhóm) lên #1
+        if (config.strategy === 'fallback') {
+            if (activeName && eligible.includes(activeName)) {
+                return [activeName, ...eligible.filter((k) => k !== activeName)];
+            }
+            return eligible;
+        }
+        // Multi-turn lock (`requestsPerTurn > 1` / `tokensPerTurn`)
+        const turn = this.poolTurns.get(poolScopeKey);
+        if (config.requestsPerTurn > 1 &&
+            turn &&
+            eligible.includes(turn.account) &&
+            turn.requests < config.requestsPerTurn &&
+            turn.tokens < config.tokensPerTurn) {
+            return [turn.account, ...eligible.filter((k) => k !== turn.account)];
+        }
+        if (config.strategy === 'least-traffic') {
+            const usageTokens = tracker_1.usageTracker.getStats().tokensByAccount || {};
+            const customTokens = options?.tokensByKey || {};
+            return [...eligible].sort((a, b) => {
+                const tokA = customTokens[a] ?? usageTokens[a] ?? 0;
+                const tokB = customTokens[b] ?? usageTokens[b] ?? 0;
+                if (tokA !== tokB)
+                    return tokA - tokB;
+                const lastA = this.stats.get(a)?.lastUsedAt || 0;
+                const lastB = this.stats.get(b)?.lastUsedAt || 0;
+                return lastA - lastB;
+            });
+        }
+        // Mặc định / round-robin: xoay vòng tuần tự qua từng port chứa model này
+        const cursor = (this.poolCursors.get(poolScopeKey) || 0) % eligible.length;
+        this.poolCursors.set(poolScopeKey, (cursor + 1) % eligible.length);
+        return [...eligible.slice(cursor), ...eligible.slice(0, cursor)];
+    }
+    recordPoolPortSuccess(poolScopeKey, portKey, tokensUsed = 0) {
+        this.recordSuccess(portKey, tokensUsed);
+        const cur = this.poolTurns.get(poolScopeKey);
+        if (cur && cur.account === portKey) {
+            cur.requests += 1;
+            cur.tokens += tokensUsed;
+        }
+        else {
+            this.poolTurns.set(poolScopeKey, { account: portKey, requests: 1, tokens: tokensUsed });
+        }
+    }
     async getAvailableAccounts(options) {
         const allowedTypes = options?.allowedTypes;
         const profiles = this.manager
             .listProfiles()
-            .filter((p) => !allowedTypes || allowedTypes.includes(p.type));
+            .filter((p) => {
+            if (allowedTypes)
+                return allowedTypes.includes(p.type);
+            // Mặc định luồng Google/Web không lẫn sang cổng Antigravity ACP hoặc DeepSeek Web
+            return p.type !== 'agy_acp' && p.type !== 'deepseek_web_session';
+        });
         const now = Date.now();
         const config = this.getRotationConfig();
         const filterValid = (list) => list
@@ -579,7 +674,7 @@ class AccountRotator {
                 return guardedDirect;
             }
         }
-        // Dự phòng số 2: Chỉ khi không còn tài khoản Direct API nào khả dụng mới dùng tới Web Session
+        // Dự phòng số 2: Chỉ khi không còn tài khoản Direct API nào khả dụng mới dùng tới Web Session (cùng pool Google)
         const availableAll = filterValid(profiles);
         if (availableAll.length > 0) {
             return applySafeGuardOrder(availableAll);
@@ -621,7 +716,11 @@ class AccountRotator {
         const allowedTypes = options?.allowedTypes;
         const allProfiles = this.manager
             .listProfiles()
-            .filter((p) => !allowedTypes || allowedTypes.includes(p.type));
+            .filter((p) => {
+            if (allowedTypes)
+                return allowedTypes.includes(p.type);
+            return p.type !== 'agy_acp' && p.type !== 'deepseek_web_session';
+        });
         if (allProfiles.length === 0) {
             if (allowedTypes && allowedTypes.length === 1 && allowedTypes[0] === 'api_key') {
                 throw new Error('Strict Safe Mode đang bật: Không có tài khoản Google Official API Key (api_key) nào khả dụng và đã chặn rò rỉ xuống OAuth/CloudCode.');
@@ -674,16 +773,26 @@ class AccountRotator {
             throw new Error('Tất cả tài khoản hợp lệ trong pool đều đã được thử và gặp lỗi.');
         }
         let targetName;
+        // Lưu phiên hội thoại (Sticky Session): ưu tiên giữ đúng cổng của phiên trước khi chưa bị fixed/lỗi
+        const preferredAccount = config.strategy !== 'fixed' &&
+            options?.preferredAccount &&
+            availableNames.includes(options.preferredAccount)
+            ? options.preferredAccount
+            : null;
         // Kiểm tra xem có cấu hình turn nhiều lượt liên tiếp không (requestsPerTurn > 1)
         // Khi đang ở chế độ Cố Định (fixed), luôn bỏ qua turn cũ để bám chặt cổng mặc định.
         const isMultiTurn = config.requestsPerTurn > 1;
-        const canContinueCurrentTurn = config.strategy !== 'fixed' &&
+        const canContinueCurrentTurn = !preferredAccount &&
+            config.strategy !== 'fixed' &&
             isMultiTurn &&
             this.currentTurnAccount &&
             availableNames.includes(this.currentTurnAccount) &&
             this.currentTurnRequests < config.requestsPerTurn &&
             this.currentTurnTokens < config.tokensPerTurn;
-        if (canContinueCurrentTurn) {
+        if (preferredAccount) {
+            targetName = preferredAccount;
+        }
+        else if (canContinueCurrentTurn) {
             targetName = this.currentTurnAccount;
             this.currentTurnRequests += 1;
         }
@@ -751,7 +860,11 @@ class AccountRotator {
         const activeName = typeof this.manager.getActiveProfileName === 'function' ? this.manager.getActiveProfileName() : null;
         const allMatchingProfiles = this.manager
             .listProfiles()
-            .filter((p) => !options?.allowedTypes || options.allowedTypes.includes(p.type));
+            .filter((p) => {
+            if (options?.allowedTypes)
+                return options.allowedTypes.includes(p.type);
+            return p.type !== 'agy_acp' && p.type !== 'deepseek_web_session';
+        });
         const pinnedProfile = activeName ? allMatchingProfiles.find((p) => p.name === activeName) : undefined;
         const isFixedPinned = config.strategy === 'fixed' && Boolean(pinnedProfile);
         const validAvailable = await this.getAvailableAccounts(options);

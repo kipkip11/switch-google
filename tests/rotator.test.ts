@@ -503,4 +503,78 @@ describe('AccountRotator', () => {
     expect(tried).toEqual(['acc2', 'acc1']);
     expect(accountUsed).toBe('acc1');
   });
+
+  test('orderPoolPortKeys supports round-robin, requestsPerTurn, least-traffic, fallback, fixed, and sticky preferredAccount', () => {
+    const scope = 'ext_model:claude-3-7-sonnet';
+    const ports = ['ext:p1', 'ext:p2', 'ext:p3'];
+
+    // 1. round-robin (1 req/turn) xoay đều qua tất cả port chứa model
+    rotator.setRotationConfig({ strategy: 'round-robin', requestsPerTurn: 1 });
+    expect(rotator.orderPoolPortKeys(scope, ports)[0]).toBe('ext:p1');
+    expect(rotator.orderPoolPortKeys(scope, ports)[0]).toBe('ext:p2');
+    expect(rotator.orderPoolPortKeys(scope, ports)[0]).toBe('ext:p3');
+    expect(rotator.orderPoolPortKeys(scope, ports)[0]).toBe('ext:p1');
+
+    // 2. Lưu lượt (requestsPerTurn = 2) giữ nguyên 1 port đủ 2 lượt trước khi xoay
+    rotator.resetTurnState();
+    rotator.setRotationConfig({ strategy: 'round-robin', requestsPerTurn: 2, tokensPerTurn: 50000 });
+    const turn1 = rotator.orderPoolPortKeys('ext_model:gpt-4o', ports);
+    expect(turn1[0]).toBe('ext:p1');
+    rotator.recordPoolPortSuccess('ext_model:gpt-4o', 'ext:p1', 100);
+    expect(rotator.orderPoolPortKeys('ext_model:gpt-4o', ports)[0]).toBe('ext:p1');
+    rotator.recordPoolPortSuccess('ext_model:gpt-4o', 'ext:p1', 100);
+    // Đủ 2 lượt -> xoay sang ext:p2
+    expect(rotator.orderPoolPortKeys('ext_model:gpt-4o', ports)[0]).toBe('ext:p2');
+
+    // 3. Sticky preferredAccount giữ nguyên ext:p3 ngay cả khi đang ở round-robin
+    expect(rotator.orderPoolPortKeys('ext_model:gpt-4o', ports, { preferredAccount: 'ext:p3' })).toEqual([
+      'ext:p3',
+      'ext:p1',
+      'ext:p2'
+    ]);
+
+    // 4. least-traffic chọn port có ít token nhất
+    rotator.setRotationConfig({ strategy: 'least-traffic', requestsPerTurn: 1 });
+    expect(
+      rotator.orderPoolPortKeys(scope, ports, {
+        tokensByKey: { 'ext:p1': 900, 'ext:p2': 100, 'ext:p3': 500 }
+      })[0]
+    ).toBe('ext:p2');
+
+    // 5. fixed ghim cứng activeProfile nếu nằm trong nhóm port chứa model
+    manager.setActiveProfile('ext:p2');
+    rotator.setRotationConfig({ strategy: 'fixed', requestsPerTurn: 1 });
+    expect(rotator.orderPoolPortKeys(scope, ports)).toEqual(['ext:p2']);
+
+    // Rút cáp ext:p2 -> fixed trả rỗng (không nhảy sang p1/p3)
+    rotator.toggleProfileDisabled('ext:p2', true);
+    expect(rotator.orderPoolPortKeys(scope, ports)).toEqual([]);
+  });
+
+  test('Google default pool excludes agy_acp and deepseek_web_session accounts', async () => {
+    storage.getSqlite().saveProfile({
+      name: 'acp-only',
+      email: 'acp@gmail.com',
+      type: 'agy_acp',
+      tokens: { access_token: 'agy_acp_session' },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    storage.getSqlite().saveProfile({
+      name: 'dsweb-only',
+      email: 'dsweb@gmail.com',
+      type: 'deepseek_web_session',
+      tokens: { access_token: 'ds_user_tok' },
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    storage.invalidateCache();
+
+    // Tạm tắt 3 tài khoản Google -> không được phép rơi xuống acp-only hoặc dsweb-only
+    rotator.toggleProfileDisabled('acc1', true);
+    rotator.toggleProfileDisabled('acc2', true);
+    rotator.toggleProfileDisabled('acc3', true);
+
+    expect(await rotator.getAvailableAccounts()).toEqual([]);
+  });
 });

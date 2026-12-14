@@ -821,7 +821,7 @@ class SqliteStorage {
     }
     getActiveProfile() {
         const active = this.getSetting('active_profile');
-        if (active && this.getProfile(active))
+        if (active && (active.startsWith('ext:') || this.getProfile(active)))
             return active;
         const all = this.getAllProfiles();
         return all.length > 0 ? all[0].name : null;
